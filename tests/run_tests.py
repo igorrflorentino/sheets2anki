@@ -1,160 +1,95 @@
 #!/usr/bin/env python3
 """
-Script to run all Sheets2Anki tests
+Runs the tests of Sheets2Anki.
 
-Usage:
-    python run_tests.py              # Run all tests
-    python run_tests.py --unit       # Unit tests only
-    python run_tests.py --integration # Integration tests only
-    python run_tests.py --coverage   # With coverage report
-    python run_tests.py --verbose    # Detailed output
-    python run_tests.py --fast       # Skip slow tests
+  python tests/run_tests.py                  all tests
+  python tests/run_tests.py --unit           only the unit tests
+  python tests/run_tests.py --integration    only the integration tests
+  python tests/run_tests.py --fast           without the tests in the web engine
+  python tests/run_tests.py --file sync      only tests/test_sync.py
+  python tests/run_tests.py --function name  only tests with this in their name
+  python tests/run_tests.py --coverage       with a coverage report
+  python tests/run_tests.py --info           lists the test files
+
+With --coverage, all tests together have to cover as much as pyproject.toml demands.
 """
 
 import argparse
-import os
+import ast
 import subprocess
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+TESTS = ROOT / "tests"
 
-def main():
-    parser = argparse.ArgumentParser(description="Run Sheets2Anki tests")
 
-    parser.add_argument("--unit", action="store_true", help="Run only unit tests")
-    parser.add_argument(
-        "--integration",
-        action="store_true",
-        help="Run only integration tests",
+def _parse(arguments: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
-        "--coverage", action="store_true", help="Generate coverage report"
-    )
-    parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
-    parser.add_argument("--fast", action="store_true", help="Skip tests marked as slow")
-    parser.add_argument("--file", "-f", type=str, help="Run specific test file")
-    parser.add_argument("--function", "-k", type=str, help="Run specific test function")
-
-    args = parser.parse_args()
-
-    # Ensure we are in the correct directory
-    project_root = Path(__file__).parent.parent
-    os.chdir(project_root)
-
-    # Build pytest command.
-    # --rootdir=tests keeps pytest from treating the repo-root __init__.py (the Anki
-    # entry point, which does ``from .src...``) as a package and trying to import it.
-    # --import-mode=importlib imports test modules in isolation. Both are required for
-    # collection to succeed; --rootdir must be on the CLI (it is resolved before addopts).
-    cmd = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "--rootdir=tests",
-        "--import-mode=importlib",
-    ]
-
-    # Add flags based on arguments
-    if args.verbose:
-        cmd.extend(["-v", "-s"])
-
-    if args.coverage:
-        cmd.extend(["--cov=src", "--cov-report=html", "--cov-report=term"])
-
-    if args.fast:
-        cmd.extend(["-m", "not slow"])
-
-    if args.unit:
-        cmd.extend(["-m", "unit"])
-    elif args.integration:
-        cmd.extend(["-m", "integration"])
-
-    if args.file:
-        test_file = Path("tests") / args.file
-        if not test_file.suffix:
-            test_file = test_file.with_suffix(".py")
-        if not str(test_file).startswith("test_"):
-            test_file = test_file.parent / f"test_{test_file.name}"
-        cmd.append(str(test_file))
-    else:
-        cmd.append("tests/")
-
-    if args.function:
-        cmd.extend(["-k", args.function])
-
-    # Default pytest settings
-    cmd.extend(
-        [
-            "--tb=short",  # Short traceback
-            "--strict-markers",  # Strict markers
-            "--disable-warnings",  # Disable verbose warnings
-        ]
-    )
-
-    print(f"🧪 Running tests with command: {' '.join(cmd)}")
-    print("=" * 60)
-
-    try:
-        # Run tests
-        result = subprocess.run(cmd, check=False)
-
-        # Final report
-        print("\n" + "=" * 60)
-        if result.returncode == 0:
-            print("✅ All tests passed!")
-
-            if args.coverage:
-                print("📊 Coverage report generated in htmlcov/index.html")
-        else:
-            print("❌ Some tests failed!")
-
-        return result.returncode
-
-    except KeyboardInterrupt:
-        print("\n🛑 Tests interrupted by user")
-        return 1
-    except FileNotFoundError:
-        print("❌ pytest not found. Install with: pip install pytest")
-        return 1
+    parser.add_argument("--unit", action="store_true")
+    parser.add_argument("--integration", action="store_true")
+    parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--file", "-f", metavar="NAME")
+    parser.add_argument("--function", "-k", metavar="NAME")
+    parser.add_argument("--coverage", action="store_true")
+    parser.add_argument("--verbose", "-v", action="store_true")
+    parser.add_argument("--info", action="store_true")
+    return parser.parse_args(arguments)
 
 
-def show_test_info():
-    """Show information about available tests."""
-    print("📋 Available Tests:")
-    print("-" * 40)
+def _test_file(name: str) -> str:
+    """Finds a test file by its name, or by the name of what it tests."""
+    return f"tests/test_{Path(name).stem.removeprefix('test_')}.py"
 
-    test_files = [
-        (
-            "test_core_logic.py",
-            "Core logic (real src) — parsing, cloze, tags, URLs, guards",
-        ),
-        ("test_data_processor.py", "TSV data processing"),
-        ("test_config_manager.py", "Settings management"),
-        ("test_utils.py", "Utility functions"),
-        ("test_student_manager.py", "Student management"),
-        ("test_integration.py", "Integration tests"),
-    ]
 
-    for filename, description in test_files:
-        test_path = Path("tests") / filename
-        status = "✅" if test_path.exists() else "❌"
-        print(f"{status} {filename:25} - {description}")
+def _selection(options: argparse.Namespace) -> list[str]:
+    """Returns the arguments for pytest that choose the tests. There are none for all."""
+    markers = [name for name in ("unit", "integration") if getattr(options, name)]
+    expression = " or ".join(markers)
+    if options.fast:
+        expression = f"({expression}) and not slow" if markers else "not slow"
+    selection = ["-m", expression] if expression else []
+    if options.function:
+        selection += ["-k", options.function]
+    if options.file:
+        selection.append(_test_file(options.file))
+    return selection
 
-    print("\n📊 Statistics:")
-    print(f"Total test files: {len(test_files)}")
 
-    existing_files = [f for f, _ in test_files if (Path("tests") / f).exists()]
-    print(f"Existing files: {len(existing_files)}")
+def pytest_command(options: argparse.Namespace) -> list[str]:
+    """Returns the command that runs the tests the options ask for."""
+    selection = _selection(options)
+    command = [sys.executable, "-m", "pytest", *selection]
+    if options.verbose:
+        command.append("--capture=no")
+    if options.coverage:
+        command += ["--cov", "--cov-report=term-missing:skip-covered"]
+        command.append("--cov-report=html")
+        if selection:
+            # A few tests cannot cover everything.
+            command.append("--cov-fail-under=0")
+    return command
 
-    print("\n🏃 Usage examples:")
-    print("  python run_tests.py --unit --verbose")
-    print("  python run_tests.py --integration --coverage")
-    print("  python run_tests.py --file data_processor --verbose")
-    print("  python run_tests.py --function test_parse_students --verbose")
+
+def list_test_files() -> None:
+    """Prints the test files with the first line of their descriptions."""
+    for path in sorted(TESTS.glob("test_*.py")):
+        description = ast.get_docstring(ast.parse(path.read_text(encoding="utf-8")))
+        print(f"{path.name:35} {(description or '').partition('\n')[0]}")
+
+
+def main(arguments: list[str] | None = None) -> int:
+    """Runs the tests and returns the exit code of pytest."""
+    options = _parse(arguments)
+    if options.info:
+        list_test_files()
+        return 0
+    command = pytest_command(options)
+    print(" ".join(command), flush=True)
+    return subprocess.run(command, cwd=ROOT, check=False).returncode
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--info":
-        show_test_info()
-    else:
-        sys.exit(main())
+    sys.exit(main())
