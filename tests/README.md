@@ -1,126 +1,97 @@
 # Sheets2Anki — Test Suite
 
-The pytest suite for the add-on. **Anki is auto-mocked**, so the tests run without an
-Anki install: `tests/conftest.py` installs an import hook that fabricates subclassable
-`aqt`/`anki` modules and registers `src` as a package, so the real `src` modules import
-and run unchanged.
+The tests run the add-on with the **real Anki libraries**: `uv sync --extra dev` installs
+`aqt`, which contains Anki's backend, its scripts for the cards, and Qt. Notes are created
+in a real collection, dialogs are real Qt dialogs, and the JavaScript of the cards runs in
+the web engine that Anki uses. No display is needed, and no Anki has to be running.
 
 ## Running the tests
-
-Use the canonical runner — it sets the two flags pytest needs (see the note below):
 
 ```bash
 python tests/run_tests.py                  # all tests
 python tests/run_tests.py --unit           # only @pytest.mark.unit
-python tests/run_tests.py --fast           # skip @pytest.mark.slow
+python tests/run_tests.py --integration    # only @pytest.mark.integration
+python tests/run_tests.py --fast           # without the tests in the web engine
+python tests/run_tests.py --file sync      # only tests/test_sync.py
+python tests/run_tests.py --function empty # only tests with "empty" in their name
 python tests/run_tests.py --coverage       # coverage report → htmlcov/
-python tests/run_tests.py --info           # list available tests
-python tests/run_tests.py --file core_logic
-python tests/run_tests.py --file core_logic --function test_duplicate_ids_detected
+python tests/run_tests.py --info           # what each test file is about
 ```
 
-Supported runner flags: `--unit`, `--integration`, `--fast`, `--coverage`, `--verbose`,
-`--file <name>`, `--function <name>`. (`--info`, which just lists the available tests,
-must be passed on its own — it is not combinable with the other flags.)
-
-### Running pytest directly
-
-If you invoke pytest yourself, **both** of these flags are required:
+The options can be combined. `python -m pytest` with its own options works, too, from any
+folder:
 
 ```bash
-python -m pytest --rootdir=tests --import-mode=importlib tests/
-python -m pytest --rootdir=tests --import-mode=importlib tests/test_core_logic.py::TestUrls
+python -m pytest tests/test_core_logic.py::TestUrls
+python -m pytest -x       # stop at the first failure
+python -m pytest -l       # show local variables
+python -m pytest --pdb    # start the debugger at a failure
 ```
 
-> **Why:** pytest configuration lives only in `pyproject.toml`
-> `[tool.pytest.ini_options]` (there is no `pytest.ini`). Without `--rootdir=tests`,
-> pytest builds a `Package` node for the repo-root `__init__.py` — the Anki entry point,
-> which does `from .src…` — and fails to import it. `tests/run_tests.py` passes both
-> flags automatically.
+On Linux, Qt needs a few system libraries. The job "Tests and coverage" in
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) lists them.
 
-Coverage is **opt-in** via `--coverage` (it is not always-on).
+## Coverage
 
-## Test modules
+The tests have to cover at least **95 %** of `src/` and `scripts/`, including both ways out
+of every condition (branch coverage). `--coverage` fails below that if all tests run, and so
+does the CI. The limit is `fail_under` in `pyproject.toml`, `[tool.coverage.report]`.
 
-| File | Covers |
+## What is replaced
+
+`conftest.py` only replaces what would leave the test process. These fixtures are active in
+every test:
+
+| Fixture | Replaces |
 | :--- | :--- |
-| `test_core_logic.py` | URL conversion, note keying, duplicate-ID detection, core helpers |
-| `test_data_processor.py` | TSV parsing, validation, Cloze detection, `RemoteDeck` |
-| `test_config_manager.py` | Settings CRUD and persistence |
-| `test_student_manager.py` | Multi-student filtering and subdecks |
-| `test_utils.py` | URL / hash / validation utilities |
-| `test_url_simplification.py` | Edit-URL → TSV export-URL conversion |
-| `test_deck_configurations.py` | Deck-option handling |
-| `test_search_fix.py` | Note-search edge cases |
-| `test_sanity_check_isolation.py` | Assertions on evaluated templates / imported prompt dicts |
-| `conftest.py` | Anki mock-finder, `src` package registration, shared fixtures |
-| `run_tests.py` | The test runner (adds the required flags) |
+| `mw` | Anki's main window. Its methods have the signatures of the real ones. |
+| `web` | The network. It serves the spreadsheets a test defines, and refuses the rest. |
+| `dialogs` | The user. It answers modal dialogs, and remembers what they said. |
+| `addon_dir` | The folder of the add-on: `meta.json` and the logs go to a temporary one. |
+| `no_waiting` | The time windows need until they are painted. |
 
-### Markers
-
-`@pytest.mark.unit`, `@pytest.mark.integration`, `@pytest.mark.slow`,
-`@pytest.mark.requires_anki` (declared in `pyproject.toml`; `--strict-markers` is on, so
-unknown markers fail).
-
-## Fixtures (`conftest.py`)
+These have to be asked for:
 
 | Fixture | Provides |
 | :--- | :--- |
-| `sample_tsv_content` | A TSV string with the English headers (`ID`, `QUESTION`, `ANSWER`, …) |
-| `sample_tsv_data` | The same data parsed into a list of row dicts |
-| `sample_students` | A list of student names for multi-student tests |
-| `sample_edit_url` | An example Google Sheets **edit** URL |
-| `temp_config_file` | A temporary config path under pytest's `tmp_path` |
-| `mock_mw` | A mock of Anki's main window (`mw`) |
+| `col` | A real, empty collection, open in the main window. |
+| `connect` | A connected spreadsheet: `deck = connect()`, then `deck.sync([...])` and `deck.notes()`. |
+| `students` | Enables students: `students("Ana", "Bia")`. |
+| `add_basic` | Adds a note that belongs to the user, not to the add-on. |
+| `study` | Gives a card a review history. |
+| `card_page` | Shows cards in the web engine, on a computer or a phone, with or without a connection. |
+| `click` | Clicks a button of a dialog: `click(dialog, "Save")`. |
+| `wait_until` | Lets Qt work until something is true. |
+| `read_only` | Makes it impossible to write `meta.json`. |
+| `js_hook` | Anki's hook for messages from the cards. |
 
-> The schema is **English** (`ID`, `QUESTION`, `ANSWER`, `STUDENTS`, `SYNC`, …) — the old
-> Portuguese headers (`PERGUNTA`, `ALUNOS`) are no longer used.
+## Markers
+
+`@pytest.mark.unit`, `@pytest.mark.integration` and `@pytest.mark.slow` are declared in
+`pyproject.toml`; unknown markers are errors. Tests that use `card_page` are marked as slow
+automatically.
 
 ## Writing tests
 
-Import from `src` (registered as a package by `conftest.py`) and follow
-Arrange-Act-Assert:
+Import from `src`, which `conftest.py` registers as a package:
 
 ```python
 import pytest
 
-from src.utils import convert_edit_url_to_tsv
+pytestmark = pytest.mark.integration
 
 
-@pytest.mark.unit
-class TestUrlConversion:
-    def test_edit_url_becomes_tsv_export(self, sample_edit_url):
-        result = convert_edit_url_to_tsv(sample_edit_url)
-        assert "export?format=tsv" in result
+def test_a_removed_row_removes_its_note(connect):
+    deck = connect()
+    deck.sync(["1", "question", "answer"], ["2", "question", "answer"])
+
+    stats = deck.sync(["1", "question", "answer"])
+
+    assert stats.deleted == 1
+    assert set(deck.notes()) == {"[MISSING_STUDENT]_1"}
 ```
 
-Guidelines: test behavior rather than implementation, cover edge cases (empty / `None` /
-malformed input), keep fixtures for shared data, and don't test the vendored `libs/`.
-
-## Coverage
-
-```bash
-python tests/run_tests.py --coverage
-open htmlcov/index.html          # or: xdg-open / start
-```
-
-Coverage is configured in `pyproject.toml` (`[tool.coverage.*]`): source is `src`,
-`libs/` and `tests/` are omitted, branch coverage is on.
-
-## Debugging tests
-
-```bash
-python -m pytest --rootdir=tests --import-mode=importlib tests/ -x      # stop on first failure
-python -m pytest --rootdir=tests --import-mode=importlib tests/ -l      # show locals on failure
-python -m pytest --rootdir=tests --import-mode=importlib tests/ -s      # don't capture stdout
-python -m pytest --rootdir=tests --import-mode=importlib tests/ --pdb   # drop into the debugger
-```
-
-If imports fail with a collection error on the repo-root `__init__.py`, you almost
-certainly dropped the `--rootdir=tests` flag — use `python tests/run_tests.py` instead.
-
-## CI
-
-The suite runs in GitHub Actions on every push to `main` and on pull requests
-(`.github/workflows/ci.yml`), via `python tests/run_tests.py`. `ruff` and `black` run as
-**blocking** lint gates in the same workflow; `mypy` is advisory.
+- Test what the user or the collection sees, not how the code gets there. A test that
+  repeats the code it is about, or that only checks a replacement, finds nothing.
+- When you correct an error, first write the test that fails because of it.
+- The vendored code in `libs/` is not tested.

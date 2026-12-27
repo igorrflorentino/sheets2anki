@@ -7,7 +7,7 @@ how a sync flows end to end, and how to set up, test, build, and debug it.
 - For **setup and the contribution workflow**, see [`CONTRIBUTING.md`](../CONTRIBUTING.md).
 - For the **end-user manual**, see the root [`README.md`](../README.md).
 
-> **Requirements:** Anki **25.x or newer** (Qt6, PyQt6), Python **3.13**. There is no
+> **Requirements:** Anki **25.07 or newer** (Qt6, PyQt6), Python **3.13**. There is no
 > Qt5 fallback and no support for older Anki versions — this is v3.0.0+.
 
 ## Table of contents
@@ -22,6 +22,7 @@ how a sync flows end to end, and how to set up, test, build, and debug it.
 - [Configuration: config.json vs meta.json](#configuration-configjson-vs-metajson)
 - [Development setup](#development-setup)
 - [Testing](#testing)
+- [Quality checks](#quality-checks)
 - [Building & packaging](#building--packaging)
 - [Debugging](#debugging)
 - [Conventions](#conventions)
@@ -33,144 +34,197 @@ Sheets2Anki is an **Anki add-on**, not a standalone application. The repository 
 `Tools → Sheets2Anki` menu, binds keyboard shortcuts, and wires the card webview hooks.
 There is no server and no `main()` — all code runs inside Anki's Python/Qt6 process.
 
-The architecture is **function-oriented**, organized around a handful of cohesive
-modules plus a few small types (`RemoteDeck`, `DebugManager`). It is *not* a class-based
-MVC framework; sync is driven by module-level functions such as `syncDecks()` and
-`create_or_update_notes()`.
+The architecture is **function-oriented**: modules with one purpose each, whose functions
+call each other directly, and a few classes for things that have a state (`RemoteDeck`,
+`NoteSync`, `DeckNoteTypes`, `DebugManager`, the dialogs). It is *not* a class-based MVC
+framework.
 
 ## System architecture
 
-Three layers, from the outside in:
+Four layers, from the outside in:
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│  Anki integration  (__init__.py)                                       │
-│  • Tools → Sheets2Anki menu     • 12 keyboard shortcuts (Ctrl+Shift+…) │
-│  • webview_did_receive_js_message hook (AI button pycmd messages)      │
+│  Anki integration  (__init__.py → src/menu.py)                       │
+│  • Tools → Sheets2Anki menu and its shortcuts (Ctrl+Shift+…)         │
+│  • webview_did_receive_js_message hook (AI buttons of the cards)     │
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼──────────────────────────────────────┐
-│  Add-on logic  (src/)                                                   │
-│  • sync engine / data processing  • config & student management        │
-│  • dialogs (src/ui/)              • AI, backup, AnkiWeb, images         │
-│  • compat.py — the single Qt/Anki gateway                              │
+│  Windows  (src/ui/)  and menu actions  (deck_manager.py)             │
+│  • ask the user, show progress and results, save settings            │
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼──────────────────────────────────────┐
-│  Vendored libraries  (libs/)  — added to sys.path at runtime           │
-│  • beautifulsoup4 (+ soupsieve)  • chardet  • org_to_anki              │
+│  Logic  (src/)                                                       │
+│  • synchronization   • note types, decks   • backups   • AI, images  │
+└───────────────────────────────┬──────────────────────────────────────┘
+                                │
+┌───────────────────────────────▼──────────────────────────────────────┐
+│  Access to what is outside of the add-on                             │
+│  • compat.py: Qt and Anki's window     • anki_ops.py: collection     │
+│  • config_manager.py: settings         • background.py: threads      │
 └──────────────────────────────────────────────────────────────────────┘
 ```
+
+**The add-on needs no other packages** than what Anki brings. `libs/` contains the libraries
+that earlier versions added to `sys.path`. Nothing uses them any more, and they are not in
+the packages.
 
 **`src/compat.py` is the Qt/Anki gateway.** All Qt and Anki UI imports must go through
 `compat.py` (which re-exports widgets and defines Qt6 enum constants), never directly
 from `aqt`/`aqt.qt`. When you need a new Qt symbol, add it to `compat.py`.
 
-**Dual-context imports.** `src/` modules are imported two ways: as a package inside Anki
-(relative imports) and by the test suite (which registers `src` as a package). Most
-modules therefore use the pattern:
+**Dual-context imports.** Anki and the tests import `src/` as a package, so modules use
+relative imports. Some older modules also have a fallback for importing them directly:
 
 ```python
 try:
-    from .compat import mw
-except ImportError:
-    from compat import mw
+    from .debug import add_debug_message
+except ImportError:  # pragma: no cover - direct import
+    from debug import add_debug_message
 ```
 
-Preserve this pattern when editing `src/`.
+It exists in `ankiweb_sync`, `backup_system`, `config_manager`, `deck_options`,
+`styled_messages` and `sync_report`. Preserve this pattern when editing them.
 
 ## Project structure
 
 ```
 sheets2anki/
-├── __init__.py                 # Anki entry point: menu, shortcuts, webview hooks
+├── __init__.py                 # Anki entry point, starts src/menu.py
 ├── config.json                 # Default settings (committed)
 ├── manifest.json               # Add-on metadata (version lives here + pyproject.toml)
 ├── meta.json                   # User settings + connected decks (gitignored; runtime)
+├── pyproject.toml              # Dependencies, and the limits of all quality checks
 ├── src/                        # All add-on logic (see module map below)
-│   └── ui/                     # Qt dialogs (12 modules)
-├── libs/                       # Vendored third-party deps — never edit or lint
-├── tests/                      # pytest suite (Anki is mocked; no Anki install needed)
-├── scripts/                    # Build/packaging tooling for .ankiaddon files
-├── tools/js-harnesses/         # Manual JS/HTML harnesses for card-template work
-└── docs/                       # This guide, the changelog, and the AnkiWeb listing
+│   └── ui/                     # Windows and dialogs
+├── libs/                       # Vendored libraries, no longer used — never edit or lint
+├── tests/                      # pytest suite, which runs with the real Anki libraries
+├── scripts/                    # Packaging, and the check of file lengths
+├── tools/js-harnesses/         # Old card pages, replaced by tests/test_card_javascript.py
+├── docs/                       # This guide, the changelog, and the AnkiWeb listing
+└── .github/workflows/ci.yml    # Checks for pull requests, merges and releases
 ```
 
-### Facade-split modules
+### Facade modules
 
 Several large modules were decomposed but keep a **back-compat facade** (the original
-module re-exports the moved names), so `from .<module> import X` — including lazy
-imports — keeps working. When grepping for a definition, the real code may live in the
-split-out module:
+module re-exports the moved names), so `from .<module> import X` keeps working. When
+grepping for a definition, the real code may live in another module:
 
-| Original (facade) | Split-out module(s) |
+| Facade | Code lives in |
 | :--- | :--- |
-| `utils.py` | `errors.py`, `debug.py` (`DebugManager`, `add_debug_message`), `deck_options.py` |
-| `sync.py` | `sync_report.py` (sync-summary HTML) |
-| `config_manager.py` | `ai_prompts.py` (AI prompt dictionaries) |
-| `templates_and_definitions.py` | `card_assets.py` (card CSS/HTML/JS strings) |
+| `utils.py` | `debug.py`, `deck_options.py`, `decks.py`, `naming.py`, `sheet_url.py` |
+| `data_processor.py` | `sheet_url.py`, `remote_deck.py`, `cloze.py`, `note_sync.py` |
+| `sync.py` | `sync_report.py` (the summary's HTML; `sync.py` itself has the steps of a sync) |
+| `config_manager.py` | `ai_prompts.py` (the prompts; `config_manager.py` has the settings) |
+| `templates_and_definitions.py` | `card_assets.py` (CSS/HTML/JS of the cards) |
+
+New code imports from the module that has the definition.
 
 ## Module map
 
-### Sync & data
-- **`sync.py`** — orchestrates a sync run (`syncDecks()`): iterates the selected decks,
-  delegates per-deck work, aggregates stats, and renders the summary
-  (HTML in **`sync_report.py`**).
-- **`data_processor.py`** — downloads and parses the spreadsheet
-  (`getRemoteDeck()`, `parse_tsv_data()`, `build_remote_deck_from_tsv()` → a
-  `RemoteDeck`) and applies changes to the collection
-  (`create_or_update_notes()`); detects Cloze cards (`has_cloze_deletion()`).
-- **`deck_manager.py`** — deck CRUD and the selection entry point
-  (`syncDecksWithSelection()`).
-- **`student_manager.py`** — multi-student logic: per-student subdecks, filtering,
-  and the composite note key.
-- **`name_consistency_manager.py`** — keeps dynamically-created note-type names in sync
-  when a deck is renamed.
+Each module starts with a docstring that says what it does and which rules it follows.
 
-### Configuration & utilities
-- **`config_manager.py`** — the only module that reads/writes `meta.json`/`config.json`
-  (`get_meta()` / `save_meta()`); AI prompt defaults live in **`ai_prompts.py`**.
-- **`utils.py`** — URL conversion (`convert_edit_url_to_tsv()`,
-  `get_spreadsheet_id_from_url()`), note-type naming (`get_note_type_name()`), and other
-  helpers; errors/debug/deck-options were split into **`errors.py`**, **`debug.py`**,
-  **`deck_options.py`**.
-- **`templates_and_definitions.py`** — column definitions (`ALL_AVAILABLE_COLUMNS`,
-  `REQUIRED_HEADERS`), note-type/model construction (`create_model()`), and the card
-  template assembly; the large CSS/HTML/JS strings live in **`card_assets.py`**.
+### Synchronization
+- **`deck_manager.py`** — the menu actions: add, synchronize, disconnect
+  (`syncDecksWithSelection()`, `addNewDeck()`, `removeRemoteDeck()`).
+- **`sync.py`** — `syncDecks()`: the order of the steps, progress, and what happens if one
+  of them fails.
+- **`sheet_url.py`** — Google Sheets links, and downloads (`convert_edit_url_to_tsv()`,
+  `download_tsv_data()`, `fetch_spreadsheet_title()`).
+- **`remote_deck.py`** — from the TSV export to rows and tags (`RemoteDeck`,
+  `getRemoteDeck()`).
+- **`note_sync.py`** — `NoteSync`: creates, updates and removes the notes of one deck.
+- **`cloze.py`** — recognizes cloze markup the way Anki does.
+- **`sync_stats.py`**, **`sync_report.py`** — what happened, and the HTML of the summary.
 
-### Features & integrations
-- **`ai_service.py`** — desktop AI calls (`call_ai_api_async()`) to Gemini / Claude /
-  OpenAI.
-- **`ankiweb_sync.py`** — optional AnkiWeb auto-sync after changes.
-- **`backup_system.py`** — configuration/deck backup & restore.
-- **`image_processor.py`** + **`image_processor_script.py`** — the in-Anki image
-  workflow (a Google Apps Script Web App; see
+### Anki's collection
+- **`anki_ops.py`** — finds and removes decks, notes and cards **by id**. Never use Anki's
+  search with deck or note type names, nor `col.decks.get(id)`: the first one treats `_`
+  and `*` as wildcards, the second one returns the *Default* deck for an unknown id.
+- **`decks.py`** — the local deck of a spreadsheet: connecting, finding, renaming.
+- **`note_types.py`** — the note types of a deck: creating, finding, renaming, and updating
+  their templates.
+- **`naming.py`** — builds and parses the names of note types, options groups and decks.
+- **`deck_options.py`** — the options groups (presets) of the decks.
+- **`student_manager.py`** — finds students in the spreadsheets, and removes their data.
+
+### Settings and files
+- **`config_manager.py`** — all settings and connected decks (`get_meta()` / `save_meta()`).
+- **`meta_store.py`** — reads and writes `meta.json` safely; only for `config_manager.py`.
+- **`paths.py`** — where the files of the add-on are.
+- **`backup_system.py`** — creates and restores backups.
+- **`debug.py`** — the debug log.
+
+### Cards and AI
+- **`templates_and_definitions.py`** — the columns (`ALL_AVAILABLE_COLUMNS`,
+  `REQUIRED_HEADERS`), and the templates of the cards.
+- **`card_assets.py`** — CSS, HTML and JavaScript of the timer and the AI buttons.
+- **`ai_requests.py`** — receives the messages of the AI buttons, and returns the answers.
+- **`ai_service.py`** — calls Gemini, Claude and OpenAI.
+- **`ai_prompts.py`** — the default prompts, by language.
+
+### Other
+- **`menu.py`** — the menu with its shortcuts, the hook for the cards, and the message for
+  unexpected errors.
+- **`background.py`** — runs downloads and other slow calls on a worker thread.
+- **`ankiweb_sync.py`** — optional AnkiWeb sync at the end.
+- **`image_processor.py`**, **`image_processor_script.py`** — the client of the Image
+  Processor, and its Google Apps Script (see
   [`scripts/IMAGE_PROCESSOR_README.md`](../scripts/IMAGE_PROCESSOR_README.md)).
-- **`compat.py`**, **`styled_messages.py`** — the Qt/Anki gateway and styled dialogs.
+- **`compat.py`**, **`theme.py`**, **`styled_messages.py`** — the Qt/Anki gateway, colors
+  and styles, and message boxes.
 
-### UI (`src/ui/`)
-Twelve Qt dialogs (add deck, sync, disconnect, backup, debug, global-student config,
-deck-options config, AnkiWeb config, AI-assistance config, image-processor config,
-timer config, data-removal confirmation). Modules in `src/ui/` import siblings one level
-up (`from ..compat import …`).
+### Windows (`src/ui/`)
+One module per dialog, and the parts they share: `option_dialog.py` (dialogs with one choice
+out of a few), `deck_list.py` (lists of connected decks), `after_saving.py`,
+`secret_input.py`. Modules in `src/ui/` import siblings one level up
+(`from ..compat import …`).
 
 ## Sync data flow
 
-`deck_manager.syncDecksWithSelection()` → `sync.syncDecks()` orchestrates everything.
-Per deck:
+`deck_manager.syncDecksWithSelection()` → `sync.syncDecks()` orchestrates everything:
 
-1. **URL → TSV.** A Google Sheets **edit URL** is converted to a TSV export URL
-   (`.../export?format=tsv`) — `utils.convert_edit_url_to_tsv()` /
-   `get_spreadsheet_id_from_url()`. Downloads are restricted to Google hosts.
-2. **Download & parse.** `data_processor.getRemoteDeck()` downloads the TSV, runs
-   `parse_tsv_data()` and `build_remote_deck_from_tsv()`, and returns a `RemoteDeck`
-   (which tracks `valid_note_lines`, `invalid_note_lines`, etc.).
-3. **Apply changes.** `data_processor.create_or_update_notes()` creates, updates, and
-   deletes Anki notes to match the sheet.
+1. **Ask** before the data of students who were disabled is deleted, if the user turned
+   that on. Declining ends the sync, and changes nothing.
+2. **Back up**, if automatic backups are on. If that fails, the user decides whether to go
+   on.
+3. **Prepare:** update the card templates, and remove the data from step 1.
+4. **For each deck:**
+   1. The Image Processor turns new images into links, if it is on.
+   2. The **edit URL** becomes a TSV export URL (`.../export?format=tsv`), and is downloaded
+      on a worker thread. `sheet_url.py` only talks to Google.
+   3. `remote_deck.getRemoteDeck()` turns the TSV into a `RemoteDeck`.
+   4. If the title of the spreadsheet changed, the deck and its note types follow
+      (`decks.apply_remote_title()`).
+   5. `note_sync.NoteSync` creates, updates and deletes notes.
+5. **Finish:** remove subdecks that became empty, and apply the deck options.
+6. **Show the summary**, then sync with AnkiWeb, if the user turned that on.
 
-> **Safety guard:** if a parsed sheet has `valid_note_lines == 0` (e.g. an empty or
-> failed fetch), the deletion pass is skipped so a transient blank download can't wipe
-> a deck.
+A deck that fails is reported, and the others go on.
+
+### What a sync may touch
+
+This is the most important rule of the code, because breaking it costs users their review
+history:
+
+- **Notes are found by their note type and their `ID` field**, never by the names of decks
+  or note types. The ids of the note types are stored for each connected deck.
+- **Notes of other note types are never changed or deleted.** They belong to the user, or to
+  another spreadsheet.
+- **Cards that the user moved** out of the add-on's decks are updated where they are.
+- **If a question gets its first cloze**, or loses its last one, the existing note changes
+  its type. It is not created again.
+
+### Protection against mass deletion
+
+- A sheet without any valid row deletes nothing, since it is more likely to be a mistake or
+  a failed download.
+- If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes, the
+  add-on asks first (`note_sync.is_mass_deletion()`).
+- A page that is not a TSV export with the required columns is an error, not an empty deck.
 
 ## Column model & note keying
 
@@ -179,49 +233,70 @@ Per deck:
   headers** (`REQUIRED_HEADERS = ID, QUESTION, ANSWER`). `ID` is the stable per-row key
   — never regenerate it.
 - **Multi-student.** The `STUDENTS` column duplicates a row into per-student subdecks.
-  Notes are matched/tracked by a composite **`{student}_{note_id}`** key. The
-  `[MISSING_STUDENT]` and other `[MISSING_*]` sentinels are real values handled
-  specially (matching is suffix-aware so an underscore in a student name can't corrupt
-  the key).
+  Notes are matched/tracked by a composite **`{student}_{note_id}`** key, with `_REV` at
+  the end for reverse notes. The `[MISSING_STUDENT]` and other `[MISSING_*]` sentinels are
+  real values. An underscore in a name or ID can make a key ambiguous:
+  `note_sync.split_key()` lists all ways to read it.
 - **Note types (models)** are created dynamically, one set per
-  `Sheets2Anki - {deck} - {student} - Basic|Cloze|Reverse`
-  (`utils.get_note_type_name()`, `templates_and_definitions.create_model()`).
-  `name_consistency_manager.py` keeps these names aligned when a deck is renamed.
-- **Cloze** cards are auto-detected from `{{c1::…}}` patterns
-  (`data_processor.has_cloze_deletion()`).
+  `Sheets2Anki - {deck} - {student} - Basic|Cloze|Reverse` (`note_types.DeckNoteTypes`).
+  Names may contain ` - ` themselves, so only `naming.py` builds and parses them.
+- **Cloze** cards are detected from `{{c1::…}}` in `QUESTION` (`cloze.has_cloze_deletion()`).
 - **Deck hierarchy:**
   `Sheets2Anki::{deck}::{student}::{importance}::{topic}::{subtopic}::{concept}`.
-- **Tags:** hierarchical `sheets2anki::…` derived from the categorization columns.
+- **Tags:** hierarchical `sheets2anki::…` derived from the categorization columns. All other
+  tags of a note belong to the user, and stay.
+
+> **AnkiWeb:** changing the type of a note, deleting a note type or an options group, and
+> adding fields to a note type force Anki into a one-way sync, in which one side is lost.
+> Creating and renaming note types, and changing templates, do not. If a change of yours can
+> cause this, tell the user (`ankiweb_sync.one_way_sync_warning()` before it, or
+> `one_way_sync_notice()` after it).
 
 ## Card-side features & the AI layer
 
 `templates_and_definitions.py` / `card_assets.py` hold the CSS/JS rendered into card
 HTML: the study **timer** and the **AI Help / AI Ask / AI Checker** buttons. The AI
-layer has two execution paths that must stay in sync:
+layer has two execution paths:
 
-- **Desktop:** card JS calls `pycmd(...)` → handled in `__init__.py`
-  (`sheets2anki_ai_help/ask/checker:` messages) → `ai_service.call_ai_api_async()`.
-- **Mobile / Web (AnkiMobile, AnkiWeb):** `pycmd` is unavailable, so the JS calls the
-  provider API directly using config embedded into the template
-  (`AI_HELP_JS_MOBILE_TEMPLATE`, with base64-encoded prompts).
+- **Desktop:** card JS calls `pycmd(...)` → `ai_requests.on_js_message()`
+  (`sheets2anki_ai_help/ask/checker:` messages) → `ai_service.call_ai_api()` on a worker
+  thread → the card shows the answer.
+- **Phones / Web (AnkiMobile, AnkiDroid, AnkiWeb):** the add-on does not run there, so the
+  JS calls the provider directly, with the settings embedded into the template
+  (`AI_HELP_JS_MOBILE_TEMPLATE`). This includes the API key, and only happens if the user
+  enabled mobile support.
 
-The two JS blocks (`AI_HELP_JS_DESKTOP`, `AI_HELP_JS_MOBILE_TEMPLATE`) share their
-identical parts via single-source `_AI_JS_*` constants; only genuinely-divergent
-functions are duplicated.
+Both scripts are made of the same parts. `AI_HELP_JS_DESKTOP` is `_AI_JS_CORE` (buttons,
+window, display of the answer), `_AI_JS_ADD_ON`, `_AI_JS_SEND_DESKTOP` and `_AI_JS_START`.
+`AI_HELP_JS_MOBILE_TEMPLATE` has `_AI_JS_PROVIDERS` and `_AI_JS_SEND_MOBILE` instead of
+`_AI_JS_SEND_DESKTOP`. So only the calls to the providers exist twice, in JavaScript and in
+`ai_service.py`: **change both**. The tests check that both send the same requests.
 
-> **Card-JS changes are render-sensitive.** Verify any template edit by byte-diffing the
-> *rendered* strings against a pre-edit snapshot — see the card-JS note in
-> [`CLAUDE.md`](../CLAUDE.md). The AI output is sanitized (`escapeHtml`/`sanitizeHtml`)
-> before it is injected into the webview.
+The answer of an AI is not trusted: `copySafely()` only keeps harmless elements and
+attributes, and no images, which would tell other servers what is on the card.
+
+> **Card-JS changes are render-sensitive.** The scripts are part of card templates, where
+> `{{` starts a field and `</script>` ends the script. `test_card_javascript.py` runs the
+> rendered cards in Anki's web engine, on a computer and on a phone.
 
 ## Configuration: config.json vs meta.json
 
-- **`config.json`** (committed) — default settings only.
+- **`config.json`** (committed) — default settings only. They are the same as
+  `config_manager.DEFAULT_CONFIG`; a test compares them.
 - **`meta.json`** (gitignored, auto-created by Anki in the add-on dir) — **the source of
   truth** for user settings and all connected remote decks.
 
 Both are managed *exclusively* through `config_manager.py` (`get_meta()` /
 `save_meta()`). Never read or write these files directly from other modules.
+
+- Change only the settings you own, on a freshly read `meta`: `update_settings()` and
+  `update_deck_info()` do that. Writing back a copy that was read earlier undoes what other
+  steps stored in the meantime.
+- Losing `meta.json` means losing the connection between notes and rows. So
+  `meta_store.py` replaces it atomically, keeps the last good version as `meta.json.bak`,
+  and never overwrites a damaged file with defaults (`MetaStoreError`).
+- A new setting needs a default in both places. If it is a key or a password, also add it to
+  `SECRET_SETTINGS`, so that backups leave it out.
 
 ## Development setup
 
@@ -240,90 +315,92 @@ ln -s "$(pwd)" ~/.local/share/Anki2/addons21/sheets2anki_dev   # Linux
 # macOS: ~/Library/Application Support/Anki2/addons21/
 ```
 
+Use a profile for development, with cards you can afford to lose. In the repository,
+`IS_DEVELOPMENT_MODE` adds **Import Test Deck** (`Ctrl+Shift+Y`) to the menu, which connects
+the public template.
+
 ## Testing
 
-Anki is **auto-mocked** by `tests/conftest.py` (an import hook fabricates subclassable
-`aqt`/`anki` modules and registers `src` as a package), so the suite runs without an
-Anki install. Use the canonical runner — it sets the flags pytest needs:
+The tests use the **real Anki libraries**, a real collection and real Qt dialogs. Only the
+network, the main window and the user are replaced. `tests/conftest.py` registers `src` as a
+package and provides the fixtures.
 
 ```bash
 python tests/run_tests.py                  # all tests
 python tests/run_tests.py --unit           # only @pytest.mark.unit
-python tests/run_tests.py --fast           # skip @pytest.mark.slow
+python tests/run_tests.py --fast           # without the tests in the web engine
 python tests/run_tests.py --coverage       # coverage report → htmlcov/
 python tests/run_tests.py --file core_logic --function test_duplicate_ids_detected
+python tests/run_tests.py --info           # what each test file is about
 ```
 
-Running pytest directly **requires** two flags (the runner adds them automatically):
+`python -m pytest` works, too. The configuration is in `pyproject.toml`,
+`[tool.pytest.ini_options]`. See [`tests/README.md`](../tests/README.md) for the fixtures
+and how to write tests.
 
-```bash
-python -m pytest --rootdir=tests --import-mode=importlib tests/
-```
+## Quality checks
 
-> **Why the flags matter:** pytest config lives only in `pyproject.toml`
-> `[tool.pytest.ini_options]` (the old `pytest.ini` was removed). Without
-> `--rootdir=tests`, pytest builds a `Package` node for the repo-root `__init__.py`
-> (the Anki entry point, which does `from .src…`) and fails to import it.
+The CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs for every pull
+request, every merge into `main`, and every release:
 
-Current test modules:
-
-| File | Covers |
+| Job | Checks |
 | :--- | :--- |
-| `test_core_logic.py` | URL conversion, note keying, duplicate-ID detection, core helpers |
-| `test_data_processor.py` | TSV parsing, validation, Cloze detection, `RemoteDeck` |
-| `test_config_manager.py` | Settings CRUD and persistence |
-| `test_student_manager.py` | Multi-student filtering and subdecks |
-| `test_utils.py` | URL/hash/validation utilities |
-| `test_url_simplification.py` | Edit-URL → TSV conversion |
-| `test_deck_configurations.py` | Deck-option handling |
-| `test_search_fix.py` | Note-search edge cases |
-| `test_sanity_check_isolation.py` | Template/prompt assertions on evaluated assets |
-| `conftest.py` / `run_tests.py` | Mock-finder + fixtures / the test runner |
+| Tests and coverage | All tests; at least 95 % of `src/` and `scripts/` are covered. |
+| Lint, complexity, file length and types | `ruff` (with a cyclomatic complexity of at most 10), `black`, `check_loc.py` (at most 3000 lines per file), `mypy`. |
+| Packages | Both packages can be built and are valid. |
+| Attach the packages to the release | Only for releases, after the others: the tag is the version, and the packages are attached. |
+
+All limits are in `pyproject.toml`. [`CONTRIBUTING.md`](../CONTRIBUTING.md#checks) lists the
+commands to run the checks yourself.
 
 ## Building & packaging
 
 ```bash
-python scripts/build_packages.py        # interactive menu (recommended)
-# or run a specific builder:
-python scripts/create_ankiweb_package.py
-python scripts/create_standalone_package.py
+python scripts/build_packages.py        # interactive menu
+python scripts/build_packages.py both   # or: ankiweb, standalone
 python scripts/validate_packages.py build/sheets2anki.ankiaddon
 ```
 
-The builders produce `build/*.ankiaddon` ZIPs. AnkiWeb requires: files at the **ZIP
-root** (no parent folder), a valid `manifest.json`, and **no `__pycache__`/`.pyc`** — the
-scripts enforce and verify all three. The AnkiWeb variant strips the manifest to
-mandatory fields; the standalone keeps the full manifest. See
-[`scripts/README.md`](../scripts/README.md) for details.
+This produces `build/*.ankiaddon` ZIPs. AnkiWeb requires files at the **ZIP root** (no parent
+folder), a valid `manifest.json`, and **no `__pycache__`/`.pyc`**. The packages contain a
+fixed list of files, and are checked after they are built. The AnkiWeb variant has a manifest
+with the mandatory fields and the version; the standalone has the full manifest. See
+[`scripts/README.md`](../scripts/README.md) for details, and for how to release a version.
 
 > **`IS_DEVELOPMENT_MODE`** is defined `True` in `templates_and_definitions.py` and is
-> left `True` in the repo (it gates the "Import Test Deck" menu item). The build scripts
-> rewrite it to `False` in the packaged copy.
+> left `True` in the repo. The build script rewrites it to `False` in the packaged copy.
 
 ## Debugging
 
-The add-on writes a debug log to **`debug_sheets2anki.log`** in the add-on directory.
-Emit messages through `src/debug.py`:
+While **Debug Mode** is on (`Ctrl+Shift+L`), the add-on writes a log to
+**`debug_sheets2anki.log`** in the add-on directory. The same window shows it. Emit messages
+through `src/debug.py`:
 
 ```python
 from .debug import add_debug_message
-add_debug_message("Consistency check started", "NAME_CONSISTENCY")
+add_debug_message("Deck renamed", "DECKS")
 ```
 
-A **Debug Mode** dialog (`Ctrl+Shift+L`) lets you toggle debug mode, view the log, and
-reset configuration from inside Anki. `DebugManager` (in `src/debug.py`) owns the log
-file's lifecycle.
+`debug.redact()` hides the ids of spreadsheets, and API keys in web addresses, so that users
+can share the log. Do not log anything else that is secret. When the log reaches 5 MB, it is
+renamed to `debug_sheets2anki.log.old`, and a new one starts.
 
 ## Conventions
 
 - **Qt6 only.** Import Qt/Anki symbols through `compat.py`; do not reintroduce Qt5
   fallbacks or version-detection.
-- **Dual-import pattern** in every `src/` module (see above).
+- **Dual-import pattern**: preserve it where it exists (see above).
+- **The main thread owns Anki's collection.** Only pure functions run on worker threads, and
+  the network is only accessed there (`background.py`).
+- **Report failures.** An error must not be swallowed, nor be reported as a success. The
+  menu shows what a module raises.
+- **Text from outside is not HTML.** Names, questions and error messages are escaped before
+  they are shown.
 - **Vendored `libs/`** is never edited, linted, or reformatted.
-- **Formatting & lint:** `black` (line length 88) and `ruff` are **blocking** CI gates;
-  `mypy` is advisory. The ruff config intentionally tolerates camelCase Anki-API names
-  (`syncDecks`, `getRemoteDeck`) and the dual-import pattern — see `[tool.ruff.lint]` in
-  `pyproject.toml`. Run them (or the pre-commit hooks) before pushing.
+- **Formatting, lint and types:** `black` (line length 88), `ruff` and `mypy` are
+  **blocking** CI gates. The ruff config intentionally tolerates camelCase Anki-API names
+  (`syncDecks`, `getRemoteDeck`) — see `[tool.ruff.lint]` in `pyproject.toml`. Run them (or
+  the pre-commit hooks) before pushing.
 - **Version** is `3.0.3` in both `manifest.json` and `pyproject.toml`; keep them in sync
   on release.
 

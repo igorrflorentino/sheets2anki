@@ -1,79 +1,89 @@
 # 📸 Sheets2Anki Image Processor
 
-Automatically processes embedded images in your Google Sheets spreadsheet:
+Anki cannot read images that are placed in the cells of a spreadsheet. The Image Processor
+turns them into links before each synchronization:
 
-- Detects in-cell images in the **"IMAGE"** column of the "Notes" sheet
-- Uploads them to ImgBB (free image hosting)
-- Writes HTML `<img>` tags into the matching **"HTML IMAGE"** cell
-- Smart detection: skips already-processed images, reprocesses changed ones
-- **Never deletes** your original images from the spreadsheet
+- It finds the images in the **"IMAGE"** column of the tab that is synchronized.
+- It uploads them to ImgBB, a free image host.
+- It writes an `<img>` tag for each of them into the **"HTML IMAGE"** column.
+- It never changes or deletes your original images.
 
-## Quick Setup (One Time)
+> Everybody who knows the link of an image on ImgBB can open it. Do not use it for images
+> that have to stay private.
 
-### 1. Get an ImgBB API Key
+## Setup (once for all your spreadsheets)
 
-1. Go to [https://api.imgbb.com](https://api.imgbb.com)
-2. Create a free account
-3. Copy your API key
+### 1. Get an ImgBB API key
 
-### 2. Deploy the Google Apps Script
+1. Go to [api.imgbb.com](https://api.imgbb.com) and create a free account.
+2. Copy your API key.
 
-You only need to do this **once** — the same script works with **all** your spreadsheets.
+### 2. Install the script in your Google account
 
-1. In Anki, open **Sheets2Anki → Configure Image Processor**
-2. Click **📋 Copy Script to Clipboard**
-3. Go to [https://script.google.com](https://script.google.com)
-4. Click **New project**
-5. Delete any existing code in the editor and **paste** (Ctrl+V)
-6. Rename the project to "Sheets2Anki Image Processor" (optional)
-7. Click **Save** (💾 icon or Ctrl+S)
-8. Click **Deploy → New deployment**
-9. Configure:
+1. In Anki, open **Tools → Sheets2Anki → Configure Image Processor** (`Ctrl+Shift+M`).
+2. Enter the **ImgBB API key**.
+3. Click **Copy Script to Clipboard**. The script only accepts requests with the key you
+   entered, so that nobody else can use it.
+4. Go to [script.google.com](https://script.google.com) and click **New project**.
+5. Replace the code in the editor with the script, and save it.
+6. Click **Deploy → New deployment** and choose:
    - **Type**: Web app
    - **Execute as**: Me
    - **Who has access**: Anyone
-10. Click **Deploy**
-11. Authorize the script when prompted (it needs access to your spreadsheets)
-12. **Copy the Web App URL** (it looks like `https://script.google.com/macros/s/.../exec`)
+7. Click **Deploy**, and authorize the script. It needs access to your spreadsheets.
+8. Copy the **Web App URL**. It looks like `https://script.google.com/macros/s/.../exec`.
 
-### 3. Configure in Anki
+### 3. Finish the configuration in Anki
 
-1. Back in the Image Processor configuration dialog
-2. Paste your **ImgBB API key**
-3. Paste your **Web App URL**
-4. Enable **automatic image processing**
-5. Click **Test Configuration** to verify
-6. Click **Save Configuration**
+1. Paste the **Web App URL**.
+2. Click **Test Configuration**.
+3. Check **Enable automatic image processing**, and save.
 
-That's it! The addon will automatically process images on every sync for any spreadsheet.
+## Using it
 
-## How It Works
+1. Add the columns `IMAGE` and `HTML IMAGE` to the first row of your tab, if they are
+   missing. The template has both.
+2. Insert images with **Insert → Image → Image in cell** into the `IMAGE` column.
+3. Synchronize in Anki.
 
-During each sync, the addon:
+Rows whose `HTML IMAGE` cell is filled are skipped, so each image is uploaded once. To
+process an image again, for example because you replaced it, clear that cell.
 
-1. Extracts the spreadsheet ID from the deck URL
-2. Sends a POST to your deployed script with the ID + ImgBB key
-3. The script opens the spreadsheet and scans the "IMAGE" column for in-cell images
-4. Uploads new images to ImgBB and writes HTML tags into the "HTML IMAGE" column
-5. Returns a summary to the addon
+The script works for up to 90 seconds in each synchronization. If there are more images,
+the next synchronization goes on with the rest.
 
-## Important Notes
+## Updating the script
 
-- **One deployment for all spreadsheets** — no need to install per sheet
-- **Only the "IMAGE" column** is scanned — floating images and other columns are ignored
-- **Images are never deleted** from your spreadsheet — only HTML tags are added
-- **Already-processed images are skipped** — no duplicate uploads
-- **Changed images are reprocessed** — if you replace an image, it gets re-uploaded
-- The Web App URL should be kept private
-- If you update the script, go to Deploy → Manage deployments → Edit → select "New version" → Deploy
+The script does not update itself. **Test Configuration** tells whether another version is
+installed. You also have to update it when you change the ImgBB API key.
+
+1. In Anki, open **Configure Image Processor** and click **Copy Script to Clipboard**.
+2. Open your project at [script.google.com](https://script.google.com), replace the code
+   with the new script, and save it.
+3. Click **Deploy → Manage deployments → Edit**, choose **Version: New version**, and click
+   **Deploy**. The Web App URL stays the same.
+
+> A new deployment, instead of a new version of the existing one, gets another URL. The old
+> URL then keeps running the old script.
+
+## How it works
+
+Before a deck is downloaded, the add-on sends the script the id of the spreadsheet, the tab
+that is synchronized, and the ImgBB API key. The script opens the spreadsheet with your
+Google account, uploads the new images and writes their links. The add-on reports what it
+could not process as a warning, and synchronizes the deck anyway.
+
+The code of the script is in [`src/image_processor_script.py`](../src/image_processor_script.py).
 
 ## Troubleshooting
 
-| Issue | Solution |
-| ----- | -------- |
-| "Web App URL not configured" | Paste the URL in Sheets2Anki → Configure Image Processor |
-| "Cannot open spreadsheet" | Make sure you have access to the spreadsheet |
-| "Failed to connect to Web App" | Check your internet connection and verify the URL |
-| Script timeout | Google Apps Script has a 6-minute execution limit; process fewer images at once |
-| Images not detected | Ensure images are in cells of the "IMAGE" column (Insert → Image → Image in cell) |
-| "Missing imgbb_api_key" | Enter your ImgBB API key in the addon configuration |
+| Message or problem | Solution |
+| :--- | :--- |
+| "Another version of the script is installed" | See [Updating the script](#updating-the-script). |
+| "The script only accepts the ImgBB API key it was copied with" | Copy the script again and update it, as described above. |
+| "The Google account of the script cannot open the spreadsheet" | The account in which you installed the script needs permission to edit the spreadsheet. |
+| "The tab … has images, but no column 'HTML IMAGE'" | Add this column to the first row of the tab. |
+| "The reply is not in the expected format" | The Web App has to be deployed with **Who has access: Anyone**. |
+| "ImgBB: …" | ImgBB refused the image. The text after the colon says why. |
+| An image is not found | Insert it with **Insert → Image → Image in cell**. Images that float over the cells cannot be found. |
+| An old image is still shown | Clear the `HTML IMAGE` cell of the row, and synchronize. |

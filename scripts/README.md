@@ -1,87 +1,69 @@
-# Scripts Directory
+# Scripts
 
-Build and packaging tooling for the Sheets2Anki `.ankiaddon` packages.
+Tools for developers. They only need Python 3.13, no other packages.
 
-> **📸 Image processing is an in-Anki feature, not a script here.** It runs as a Google
-> Apps Script Web App that you configure from **Sheets2Anki → Configure Image
-> Processor** inside Anki (the add-on copies the script to your clipboard). The full
-> setup guide is [`IMAGE_PROCESSOR_README.md`](IMAGE_PROCESSOR_README.md). There is no
-> standalone command-line image tool.
+| Script | Purpose |
+| :--- | :--- |
+| `build_packages.py` | Builds the `.ankiaddon` packages. |
+| `create_ankiweb_package.py` | Shortcut for `build_packages.py ankiweb`. |
+| `create_standalone_package.py` | Shortcut for `build_packages.py standalone`. |
+| `validate_packages.py` | Checks existing packages. |
+| `check_loc.py` | Fails if a source file has more lines than allowed. |
 
-## 🔧 Build and Packaging Scripts
+> **📸 Image processing is a feature inside Anki, not a script here.** It uses a Google Apps
+> Script that the add-on copies to the clipboard. See
+> [`IMAGE_PROCESSOR_README.md`](IMAGE_PROCESSOR_README.md).
 
-Python scripts to build and validate Sheets2Anki add-on packages.
-
-## Available Scripts
-
-### `build_packages.py`
-**Main script and most recommended for general use.**
-
-Unified interactive menu that allows you to:
-- Build package for AnkiWeb (`.ankiaddon`)
-- Build standalone package (`.ankiaddon` with complete manifest)
-- Validate existing packages
-- Clean up temporary files
+## Building packages
 
 ```bash
-python scripts/build_packages.py
+python scripts/build_packages.py             # asks which package to build
+python scripts/build_packages.py ankiweb     # build/sheets2anki.ankiaddon
+python scripts/build_packages.py standalone  # build/sheets2anki-standalone.ankiaddon
+python scripts/build_packages.py both
 ```
 
-### `create_ankiweb_package.py`
-Specifically builds the package for AnkiWeb upload.
+- `--output FOLDER` writes the packages somewhere else than to `build/`.
+- `--tag vX.Y.Z` fails if the version of the add-on is another one. The CI uses it for
+  releases.
 
-- Removes optional fields from the manifest (keeps only mandatory ones)
-- Cleans all cache files (`__pycache__`, `.pyc`, `.pyo`)
-- Generates `build/sheets2anki.ankiaddon` ready for upload
-- Validates the package structure
+The **AnkiWeb** package is for the upload at
+[ankiweb.net](https://ankiweb.net/shared/addons/), and the **standalone** package for
+`Tools → Add-ons → Install from file…`. They only differ in their manifest: AnkiWeb itself
+supplies what Anki needs to know, so its package contains only the name and the version.
 
-```bash
-python scripts/create_ankiweb_package.py
-```
+Both contain `__init__.py`, `manifest.json`, `config.json`, `README.md`, `LICENSE`, and the
+`.py` files in `src/`, and nothing else. So caches, logs and the settings of the developer
+with their API keys (`meta.json`) can never end up in a package. If the add-on needs another
+file, add it to `ROOT_FILES` in `validate_packages.py`.
 
-### `create_standalone_package.py`
-Builds a standalone package for independent distribution.
+In the packaged copy, `IS_DEVELOPMENT_MODE` is `False`. In the repository it stays `True`.
 
-- Keeps the complete manifest with all fields
-- Cleans cache files
-- Generates `build/sheets2anki-standalone.ankiaddon`
-- Validates the package structure
+Every package is checked right after it was built. The exit code is 1 if something is wrong.
 
-```bash
-python scripts/create_standalone_package.py
-```
-
-### `validate_packages.py`
-Validates existing `.ankiaddon` packages.
-
-- Verifies ZIP structure
-- Validates manifest.json
-- Verifies absence of cache files
-- Lists all included files
+## Checking packages
 
 ```bash
 python scripts/validate_packages.py build/sheets2anki.ankiaddon
 ```
 
-## Recommended Workflow
+This finds everything that makes Anki or AnkiWeb refuse a package (such as a parent folder,
+`__pycache__`, or an incomplete manifest), and files that must not be given to others.
 
-1. **For development and testing**: Use `build_packages.py` for quick access to all functions
-2. **For AnkiWeb upload**: Use `create_ankiweb_package.py` or the corresponding menu option
-3. **For independent distribution**: Use `create_standalone_package.py` or the corresponding menu option
-4. **For validation**: Use `validate_packages.py` or the corresponding menu option
+## Checking the length of files
 
-## Package Structure
+```bash
+python scripts/check_loc.py
+```
 
-The scripts ensure that `.ankiaddon` packages follow AnkiWeb specifications:
+The limit is `max-file-lines` in the section `[tool.sheets2anki]` of `pyproject.toml`.
 
-- ✅ Files at the root of the ZIP (no parent folder)
-- ✅ Valid and present `manifest.json`
-- ✅ Absence of `__pycache__`, `.pyc`, `.pyo` files
-- ✅ Preserved directory structure (`src/`, `libs/`, etc.)
+## Releasing a version
 
-## Requirements
-
-- Python 3.13 (the project's pinned version)
-- Standard library only: `json`, `zipfile`, `os`, `shutil`, `tempfile`
-
-All scripts are self-contained and do not require external dependencies.
+1. Enter the new version in `manifest.json` and `pyproject.toml`, and run `uv lock`.
+2. In `docs/CHANGELOG.md`, turn "Unreleased" into the new version.
+3. Merge this into `main`.
+4. Publish a release on GitHub with the tag `vX.Y.Z`. The CI runs all checks again, compares
+   the tag with the version, and attaches both packages to the release.
+5. Upload `sheets2anki.ankiaddon` from the release to AnkiWeb. The range of Anki versions is
+   entered there, too: the package itself does not contain it.

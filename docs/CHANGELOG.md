@@ -4,6 +4,140 @@
 
 ---
 
+## 🚧 **Unreleased**
+
+A complete audit of the add-on. It corrects errors that could delete notes or reset their
+review history, and introduces automatic checks for every change to the code.
+
+### ⚠️ Before you update
+- **Anki 25.07 or newer is required.**
+- **Some shortcuts changed**, because they were also shortcuts of Anki. If two actions share a
+  shortcut, neither of them works:
+
+  | Action | Before | Now |
+  | :--- | :--- | :--- |
+  | Add New Remote Deck | `Ctrl+Shift+A` | `Ctrl+Shift+R` |
+  | Disconnect a Remote Deck | `Ctrl+Shift+D` | `Ctrl+Shift+K` |
+  | Configure Timer | `Ctrl+Shift+I` | `Ctrl+Shift+E` |
+  | Configure Image Processor | `Ctrl+Shift+P` | `Ctrl+Shift+M` |
+
+- **Backups of earlier versions contain your API keys** as plain text. By default, they are in
+  `Documents/Sheets2Anki/AutoBackups`. Delete those you do not need, and do not give them to
+  others.
+- **Image Processor:** copy the script to your Google account again to get its corrections (see
+  [`scripts/IMAGE_PROCESSOR_README.md`](../scripts/IMAGE_PROCESSOR_README.md)). The old one
+  goes on working, but only for a tab called "Notes".
+- Notes that an earlier version deleted or created again do not come back by themselves. Use a
+  backup of Anki (`File → Switch Profile → Open Backup`) if you miss some.
+
+### 🛡️ Notes that were deleted
+- Disconnecting a deck that no longer existed in Anki deleted all cards of the *Default* deck,
+  if "Delete local data" was selected, as it was by default.
+- `_` in the name of a deck matched any character: synchronizing "Bio_1" deleted the notes of
+  "Bio 1".
+- A cell that starts with `"` swallowed the rows below it, and their notes were deleted.
+- "Full Restore" with a backup that only contains settings deleted the decks, and reported
+  success. A failed export of the decks was still reported as a successful backup.
+- A spreadsheet with the name of a deck that already existed took it over, and deleted its
+  notes.
+- Removing the data of a disabled student also deleted notes outside of the add-on's decks, if
+  a deck there had the same name.
+- Disconnecting "Bio" could delete the notes of "Bio - Advanced".
+- A damaged `meta.json` was treated like an empty one, and overwritten: all connected decks and
+  settings were lost. Writing it is atomic now, there is a copy of the last good version, and a
+  damaged file is never overwritten.
+- **New:** the add-on asks before a sync deletes a large part of a deck. A sheet without any
+  valid row deletes nothing.
+
+### 🧠 Review history that was reset
+In these cases, notes were deleted and created again, and all their cards were new:
+
+- Students with ` - ` in their name, in every sync.
+- Several decks in the same sync, if one of them was renamed or created again.
+- Renaming a deck whose name is part of the name of a student.
+- Adding a cloze to a question, or removing the last one.
+- Moving the deck to another place in Anki.
+
+### 🐛 Other corrections
+**Cards and AI buttons**
+- The AI answered questions about the first card of the session, whatever card was shown.
+- Cloze cards never showed the column `ANSWER`, and clozes that contain LaTeX such as
+  `{{c1::\(x^{2}\)}}` were not recognized. Clozes only count in `QUESTION` now: in `ANSWER`
+  alone, they led to cards without a question.
+- The Claude models in the list no longer existed, and the current models of OpenAI were
+  hidden. Models are now loaded from the provider. The prices shown with an answer were wrong.
+- The add-on discarded the replies of other add-ons to the buttons on their cards.
+
+**Synchronization**
+- "Cancel" only closed the window. Now it stops the sync. What was already synchronized stays,
+  and the rest follows next time.
+- The window of the sync no longer freezes while a spreadsheet is being downloaded.
+- Your own tags, and `leech`, were removed from notes. They stay now.
+- An error while searching for notes created all of them a second time.
+- If the title of a spreadsheet could not be read, its deck was renamed to a part of its id.
+- A sheet without the column `QUESTION` emptied all questions. It is reported now.
+- Links with `/u/0/` were refused, and the tab in a link was ignored. New decks use the tab whose
+  link you paste. Decks that are already connected still use the first tab.
+- `SYNC` also understands TRUE in Portuguese, Spanish, French, Italian and German.
+- Notes with some accented letters were updated in every sync, and cards in a filtered deck
+  became inconsistent.
+
+**Settings**
+- Several defaults had no effect until the matching window was opened and saved. For example,
+  there was no automatic backup on new installations.
+- In the mode "individual", your own options group could be renamed.
+- `max_sync_retries` and `sync_timeout_seconds` had no effect. `auto_sync_on_startup` had none
+  either, and was removed.
+- The Image Processor reported success if it did not find the tab "Notes". It uses the tab that
+  is synchronized now, and reports what it could not process.
+
+### 🔒 Security and privacy
+- Answers of the AI could run scripts in the card (`<svg onload=…>`). Only harmless formatting
+  is kept now, and no images, since loading them would tell other servers about the card.
+- Turning off the AI buttons or their mobile support removes the API key from the cards at once,
+  not only in the next sync.
+- Backups no longer contain API keys, and debug logs no longer contain complete links of
+  spreadsheets.
+- The script of the Image Processor only accepts requests with your own ImgBB key.
+- The text sent to the AI no longer contains the timer and the labels of the buttons.
+
+### 🔧 Changed behavior
+- Only for users who never saved the matching window: rows without a student are synchronized,
+  and there is an automatic backup before each sync.
+- "Delete local data" is not selected any more when you disconnect a deck. If you connect the
+  spreadsheet again, it continues with the same deck and its history.
+- If the automatic backup fails, the add-on asks whether to go on. If you decline to delete the
+  data of a disabled student, the sync ends without changes.
+- A new deck is synchronized right after it was added. Its name is the title of the spreadsheet,
+  and links that end with `/view` are accepted, too.
+- Each AI provider has its own API key. A question typed for "AI Ask" is kept if it fails. Your
+  AI settings, the position of the timer and the deck options take effect at once.
+- The summary tells when the next AnkiWeb sync cannot merge both sides, and what to do.
+- Unexpected errors are shown with details that can be copied for a report.
+
+### ✅ Quality checks
+The CI runs for every pull request, every merge into `main`, and every release:
+
+- **Tests** with the real Anki libraries instead of replacements, and a **coverage** of at least
+  95 % of `src/` and `scripts/`.
+- **Cyclomatic complexity** of at most 10 per function.
+- **File length** of at most 3000 lines.
+- `ruff`, `black` and `mypy` for the whole repository.
+- Both packages are built and checked, and attached to a release only if everything passes.
+
+### 🗂️ For developers
+- `sync.py` (3096 lines), `data_processor.py`, `deck_manager.py`, `utils.py` and the entry point
+  `__init__.py` were split into modules with one purpose each. `docs/README.md` has a map.
+- Four ways to rename note types became one, which uses their ids.
+- The facades still export the functions that exist. Unused functions were removed, as well as
+  those that found decks or notes by name: `errors.py`, `name_consistency_manager.py`,
+  `ui/url_helpers.py`.
+- The packages contain a fixed list of files, and no longer `libs/`, which nothing uses any
+  more. It also replaced Anki's own version of `bs4` for all add-ons.
+- Tests that only checked functions defined in the tests themselves were replaced.
+
+---
+
 ## 🔧 **v3.0.3** - June 2026 *(Maintenance)*
 
 The last two audit follow-ups, done in parallel. No new features.
@@ -397,12 +531,12 @@ Users upgrading from v2.x should:
 
 ## 📊 **Project Snapshot**
 
-- **Compatibility**: Anki 25.x+ only (Qt6 / PyQt6)
+- **Compatibility**: Anki 25.07+ only (Qt6 / PyQt6)
 - **Python**: 3.13
 - **Platforms**: Windows, macOS, Linux
-- **Quality gates**: `ruff` + `black` enforced in CI; the test suite runs against the
-  real `src` modules with Anki mocked. Coverage is opt-in
-  (`python tests/run_tests.py --coverage`).
+- **Quality gates**, enforced in CI: tests with the real Anki libraries, a coverage of at
+  least 95 %, a cyclomatic complexity of at most 10, at most 3000 lines per file, `ruff`,
+  `black` and `mypy`. See [`CONTRIBUTING.md`](../CONTRIBUTING.md#checks).
 
 ---
 
@@ -449,4 +583,4 @@ This project is licensed under the **MIT License** - see the [`LICENSE`](../LICE
 
 ---
 
-*Last updated: June 2026*
+*Last updated: December 2026*
