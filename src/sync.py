@@ -1,3096 +1,459 @@
-"""
-Main synchronization functions for the Sheets2Anki addon.
+"""Synchronizes connected decks with their spreadsheets.
 
-This module contains the core functions for synchronizing
-decks with remote sources, using the new configuration system.
-It also includes classes for statistics management and finalization.
+This module only knows the order of the steps, shows what is going on, and reports what
+happened. What a sync does to the notes of a deck is up to ``note_sync``.
+
+1. Ask before the data of disabled students is deleted. "No" ends the sync.
+2. Create the automatic backup.
+3. Update the card templates, and remove the data of those students.
+4. For each deck: download the spreadsheet, follow its title, update the notes.
+5. Remove empty subdecks and apply the deck options.
+
+A step or a deck that fails is reported, and the others go on. Only without the backup
+the user asked for, they decide whether to go on.
 """
 
-import time
 import traceback
-from dataclasses import dataclass
-from dataclasses import field
+from collections.abc import Callable
+from collections.abc import Iterable
 from typing import Any
 
-from .backup_system import SimplifiedBackupManager
-from .compat import AlignRight
-from .compat import MessageBox_Yes
-from .compat import Palette_Window
-from .compat import QDialog
-from .compat import QGroupBox
-from .compat import QLabel
-from .compat import QProgressBar
-from .compat import QPushButton
-from .compat import Qt
-from .compat import QTextEdit
-from .compat import QVBoxLayout
+from . import anki_ops
+from .ankiweb_sync import execute_ankiweb_sync_if_configured
+from .ankiweb_sync import one_way_sync_notice
+from .background import OperationCancelled
+from .background import run_off_thread
+from .background import wait_until_painted
+from .backup_system import create_auto_backup
 from .compat import mw
-from .compat import safe_exec_dialog
-from .config_manager import get_meta
+from .config_manager import get_auto_backup_config
+from .config_manager import get_deck_id
+from .config_manager import get_image_processor_config
 from .config_manager import get_remote_decks
-from .config_manager import save_remote_decks
-from .config_manager import sync_note_type_names_robustly
-from .config_manager import update_note_type_names_in_meta
-from .data_processor import create_or_update_notes
-from .data_processor import getRemoteDeck
-from .student_manager import get_selected_students_for_deck
+from .config_manager import update_deck_sync_status
+from .config_manager import update_student_sync_history
+from .debug import add_debug_message
+from .debug import clear_debug_messages
+from .debug import initialize_debug_log
+from .deck_options import apply_automatic_deck_options_system
+from .decks import apply_remote_title
+from .decks import ensure_local_deck
+from .image_processor import ImageProcessorError
+from .image_processor import process_images
+from .note_sync import NoteSync
+from .note_types import update_existing_note_type_templates
+from .remote_deck import RemoteDeck
+from .remote_deck import getRemoteDeck
+from .sheet_url import RemoteDeckError
+from .sheet_url import download_settings_for
+from .sheet_url import fetch_spreadsheet_title
+from .student_manager import count_student_notes
+from .student_manager import get_students_to_remove
+from .student_manager import remove_student_data
 from .styled_messages import StyledMessageBox
-from .sync_report import _generate_changes_list_html  # noqa: F401
-from .sync_report import _generate_details_list_html  # noqa: F401
+from .sync_report import generate_detailed_html_view  # noqa: F401  (facade)
+from .sync_report import generate_errors_view  # noqa: F401  (facade)
+from .sync_report import generate_simplified_view  # noqa: F401  (facade)
+from .sync_stats import DeckSyncResult
+from .sync_stats import SyncReport
+from .sync_stats import SyncStats
+from .ui.data_removal_confirmation import confirm_data_removal
+from .ui.sync_progress_dialog import SyncProgressDialog
+from .ui.sync_summary_dialog import SyncSummaryDialog
 
-# --- Re-exported from sync_report (split out of this file) ---
-from .sync_report import _generate_metrics_table_html  # noqa: F401
-from .sync_report import generate_deck_detailed_metrics  # noqa: F401
-from .sync_report import generate_detailed_html_view  # noqa: F401
-from .sync_report import generate_errors_view  # noqa: F401
-from .sync_report import generate_simplified_view  # noqa: F401
-from .templates_and_definitions import DEFAULT_STUDENT
-from .templates_and_definitions import update_existing_note_type_templates
-from .utils import SyncError
+# Length of the progress bar for one deck, and for everything after the last one
+_BAR_PER_DECK = 100
 
-
-class SyncAborted(Exception):
-    """Exception raised when user aborts synchronization."""
-
-    pass
+_is_running = False
 
 
-from .name_consistency_manager import NameConsistencyManager
-from .utils import add_debug_message
-from .utils import capture_deck_note_type_ids
-from .utils import clear_debug_messages
-from .utils import get_spreadsheet_id_from_url
-from .utils import remove_empty_subdecks
-from .utils import validate_url
-
-# ========================================================================================
-# SYNC STATISTICS CLASSES (consolidated from sync_stats.py)
-# ========================================================================================
-
-
-@dataclass
-class SyncStats:
-    """Statistics of a synchronization."""
-
-    created: int = 0
-    updated: int = 0
-    deleted: int = 0
-    ignored: int = 0
-    errors: int = 0
-    unchanged: int = 0
-    skipped: int = 0
-
-    # Detailed metrics of the remote deck - REFACTORED
-    # 1. Total table lines (regardless of content)
-    remote_total_table_lines: int = 0
-
-    # 2. Total lines with valid notes (ID filled)
-    remote_valid_note_lines: int = 0
-
-    # 3. Total invalid lines (empty ID)
-    remote_invalid_note_lines: int = 0
-
-    # 10. Total ghost rows (ignored)
-    remote_ignored_ghost_rows: int = 0
-
-    # 4. Total lines marked for sync (SYNC = true)
-    remote_sync_marked_lines: int = 0
-
-    # 5. Potential total notes to be created in Anki (ID × students + [MISSING STUDENTS])
-    remote_total_potential_anki_notes: int = 0
-
-    # 6. Potential total notes for specific students
-    remote_potential_student_notes: int = 0
-
-    # 7. Potential total notes for [MISSING STUDENTS]
-    remote_potential_missing_students_notes: int = 0
-
-    # 8. Total unique students found
-    remote_unique_students_count: int = 0
-
-    # 9. Potential total notes per student (detailed)
-    remote_notes_per_student: dict[str, int] = field(default_factory=dict)
-
-    error_details: list[str] = field(default_factory=list)
-    # Fields for structured details
-    update_details: list[dict[str, Any]] = field(default_factory=list)
-    creation_details: list[dict[str, Any]] = field(default_factory=list)
-    deletion_details: list[dict[str, Any]] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
-
-    def add_error(self, error_msg: str) -> None:
-        """Adds an error to the statistics."""
-        self.errors += 1
-        self.error_details.append(error_msg)
-
-    def add_update_detail_structured(self, detail: dict[str, Any]) -> None:
-        """Adds a structured update detail."""
-        self.update_details.append(detail)
-
-    def add_creation_detail(self, detail: dict[str, Any]) -> None:
-        """Adds a creation detail."""
-        self.creation_details.append(detail)
-
-    def add_deletion_detail(self, detail: dict[str, Any]) -> None:
-        """Adds a deletion detail."""
-        self.deletion_details.append(detail)
-
-    def merge(self, other: "SyncStats") -> None:
-        """Merge with other statistics."""
-        self.created += other.created
-        self.updated += other.updated
-        self.deleted += other.deleted
-        self.ignored += other.ignored
-        self.errors += other.errors
-        self.unchanged += other.unchanged
-        self.skipped += other.skipped
-
-        # Aggregate metrics from the remote deck - REFACTORED
-        self.remote_total_table_lines += other.remote_total_table_lines
-        self.remote_valid_note_lines += other.remote_valid_note_lines
-        self.remote_invalid_note_lines += other.remote_invalid_note_lines
-        self.remote_ignored_ghost_rows += other.remote_ignored_ghost_rows
-        self.remote_sync_marked_lines += other.remote_sync_marked_lines
-        self.remote_total_potential_anki_notes += (
-            other.remote_total_potential_anki_notes
-        )
-        self.remote_potential_student_notes += other.remote_potential_student_notes
-        self.remote_potential_missing_students_notes += (
-            other.remote_potential_missing_students_notes
-        )
-        self.remote_unique_students_count = max(
-            self.remote_unique_students_count, other.remote_unique_students_count
-        )
-
-        # Merge student notes dictionaries - SUM values
-        for student, count in other.remote_notes_per_student.items():
-            if student in self.remote_notes_per_student:
-                # Sum instead of taking max to have correct aggregate total
-                self.remote_notes_per_student[student] += count
-            else:
-                self.remote_notes_per_student[student] = count
-
-        self.error_details.extend(other.error_details)
-        self.update_details.extend(other.update_details)
-        self.creation_details.extend(other.creation_details)
-        self.deletion_details.extend(other.deletion_details)
-        self.warnings.extend(other.warnings)
-
-    def get_total_operations(self) -> int:
-        """Returns the total number of operations performed."""
-        return self.created + self.updated + self.deleted + self.ignored
-
-    def has_changes(self) -> bool:
-        """Checks if there were changes."""
-        return self.created > 0 or self.updated > 0 or self.deleted > 0
-
-    def has_errors(self) -> bool:
-        """Checks if there were errors."""
-        return self.errors > 0
-
-
-@dataclass
-class DeckSyncResult:
-    """Result of specific deck synchronization."""
-
-    deck_name: str
-    deck_key: str
-    deck_url: str
-    success: bool
-    stats: SyncStats
-    was_new_deck: bool = False  # If the deck was new (never synced before)
-    error_message: str | None = None
-
-    def __post_init__(self):
-        """Initialization after creation."""
-        if self.stats is None:
-            self.stats = SyncStats()
-
-
-class SyncStatsManager:
-    """Sync statistics manager."""
-
-    def __init__(self):
-        self.total_stats = SyncStats()
-        self.deck_results: list[DeckSyncResult] = []
-
-    def add_deck_result(self, result: DeckSyncResult) -> None:
-        """Adds synchronization result of a deck."""
-        self.deck_results.append(result)
-        self.total_stats.merge(result.stats)
-
-    def create_deck_result(
-        self, deck_name: str, deck_key: str, deck_url: str = ""
-    ) -> DeckSyncResult:
-        """Creates a new deck result."""
-        return DeckSyncResult(
-            deck_name=deck_name,
-            deck_key=deck_key,
-            deck_url=deck_url,
-            success=False,
-            stats=SyncStats(),
-        )
-
-    def get_successful_decks(self) -> list[DeckSyncResult]:
-        """Returns successfully synchronized decks."""
-        return [r for r in self.deck_results if r.success]
-
-    def get_failed_decks(self) -> list[DeckSyncResult]:
-        """Returns decks that failed synchronization."""
-        return [r for r in self.deck_results if not r.success]
-
-    def get_summary(self) -> dict[str, Any]:
-        """Returns a summary of statistics."""
-        successful = len(self.get_successful_decks())
-        failed = len(self.get_failed_decks())
-
-        return {
-            "total_decks": len(self.deck_results),
-            "successful_decks": successful,
-            "failed_decks": failed,
-            "total_stats": self.total_stats,  # Return SyncStats object directly
-            "has_changes": self.total_stats.has_changes(),
-            "has_errors": self.total_stats.has_errors(),
-        }
-
-    def reset(self) -> None:
-        """Resets all statistics."""
-        self.total_stats = SyncStats()
-        self.deck_results.clear()
-
-
-# ========================================================================================
-# SYNC FINALIZATION FUNCTIONS (consolidated from sync_finalization.py)
-# ========================================================================================
-
-
-def _finalize_sync_cleanup(progress):
+def syncDecks(
+    selected_deck_names: Iterable[str] | None = None,
+    selected_deck_urls: Iterable[str] | None = None,
+) -> SyncReport | None:
     """
-    Performs final cleanup operations for synchronization.
+    Synchronizes connected decks, and shows the result.
 
     Args:
-        progress: QProgressDialog instance to update status
+        selected_deck_names: Names of local decks.
+        selected_deck_urls: Links of spreadsheets. They take precedence over the names.
+            Without either, all connected decks are synchronized.
 
     Returns:
-        int: Number of removed subdecks
+        What happened, or None if there was nothing to do or the user declined.
     """
-    if hasattr(progress, "appendMessage"):
-        progress.appendMessage("🧹 Cleaning up empty subdecks...")
-    else:
-        progress.setLabelText("🧹 Cleaning up empty subdecks...")
-
-    mw.app.processEvents()
-
-    from .config_manager import get_remote_decks
-    from .utils import apply_automatic_deck_options_system
-
-    # Remove empty subdecks
-    remote_decks = get_remote_decks()
-    removed_subdecks = remove_empty_subdecks(remote_decks)
-
-    # Apply automatic deck options system
-    if hasattr(progress, "appendMessage"):
-        progress.appendMessage("⚙️ Configuring deck options...")
-    else:
-        progress.setLabelText("⚙️ Configuring deck options...")
-    mw.app.processEvents()
-
-    options_result = apply_automatic_deck_options_system()
-    add_debug_message(
-        f"✅ apply_automatic_deck_options_system() returned: {options_result}", "SYNC"
-    )
-
-    if options_result and options_result.get("success"):
-        if (
-            options_result.get("root_deck_updated")
-            or options_result.get("remote_decks_updated", 0) > 0
-        ):
-            count = options_result.get("remote_decks_updated", 0)
-            root_txt = "Root + " if options_result.get("root_deck_updated") else ""
-            if hasattr(progress, "appendMessage"):
-                progress.appendMessage(
-                    f"   ✅ Options applied: {root_txt}{count} decks"
-                )
-        else:
-            if hasattr(progress, "appendMessage"):
-                progress.appendMessage("   ✅ Options verification: OK")
-
-    add_debug_message("🎬 Synchronization cleanup finished", "SYSTEM")
-
-    # Update Anki interface to show changes
-    if hasattr(progress, "appendMessage"):
-        progress.appendMessage("🔄 Refreshing interface...")
-    else:
-        progress.setLabelText("🔄 Refreshing interface...")
-    mw.app.processEvents()
-
-    ensure_interface_refresh()
-
-    # Wait a moment to show the cleanup message
-    time.sleep(0.5)
-
-    return removed_subdecks
-
-
-def _show_sync_summary_new(
-    sync_errors,
-    total_stats,
-    decks_synced,
-    total_decks,
-    removed_subdecks=0,
-    cleanup_result=None,
-    missing_cleanup_result=None,
-    ankiweb_result=None,
-    on_close_callback=None,
-    deck_results=None,
-    new_deck_mode=False,
-):
-    """
-    Shows synchronization summary using scrolled interface.
-
-    Args:
-        on_close_callback (callable, optional): Function to be called when the dialogue is closed
-        deck_results (list, optional): List of DeckSyncResult for per-deck visualization
-    """
-
-    summary = []
-
-    # Main statistics
-    if sync_errors or total_stats.errors > 0:
-        summary.append("❌ Synchronization completed with problems!")
-        summary.append(
-            f"📊 Decks: {decks_synced}/{total_decks} successfully synchronized"
-        )
-    else:
-        summary.append("✅ Synchronization completed successfully!")
-        summary.append(f"📊 Decks: {decks_synced}/{total_decks} synchronized")
-
-    # Summary statistics in header
-    if total_stats.created > 0:
-        # Check if any of the decks were new (based on robust detection by last_sync)
-        new_decks_detected = False
-        if deck_results:
-            new_decks_detected = any(
-                result.was_new_deck for result in deck_results if result.success
-            )
-
-        if new_decks_detected:
-            if total_decks == 1:
-                summary.append(
-                    f"➕ {total_stats.created} notes created (new deck added)"
-                )
-            else:
-                summary.append(
-                    f"➕ {total_stats.created} notes created (includes new decks)"
-                )
-        else:
-            summary.append(f"➕ {total_stats.created} notes created")
-
-    if total_stats.updated > 0:
-        summary.append(f"✏️ {total_stats.updated} notes updated")
-
-    if total_stats.deleted > 0:
-        summary.append(f"🗑️ {total_stats.deleted} notes deleted")
-
-    if total_stats.ignored > 0:
-        summary.append(f"⏭️ {total_stats.ignored} notes ignored")
-
-    # Cleanups
-    if removed_subdecks > 0:
-        summary.append(f"🧹 {removed_subdecks} empty subdecks removed")
-
-    if cleanup_result and cleanup_result.get("disabled_students_count", 0) > 0:
-        summary.append(
-            f"🧹 {cleanup_result['disabled_students_count']} disabled students removed"
-        )
-
-    if missing_cleanup_result:
-        summary.append(f"🧹 {DEFAULT_STUDENT} data removed")
-
-    # AnkiWeb synchronization
-    if ankiweb_result is not None:
-        if ankiweb_result.get("success", False):
-            summary.append(
-                "🔄 AnkiWeb: Synchronization started (automatically detecting changes)"
-            )
-        elif "error" in ankiweb_result:
-            summary.append(
-                f"❌ AnkiWeb: Synchronization failed - {ankiweb_result['error']}"
-            )
-    else:
-        # Check if configured but not executed
-        try:
-            from .config_manager import get_ankiweb_sync_mode
-
-            sync_mode = get_ankiweb_sync_mode()
-            if sync_mode == "disabled":
-                summary.append("⏹️ AnkiWeb: Automatic synchronization disabled")
-        except Exception:
-            pass
-
-    # Errors
-    sync_errors = sync_errors or []
-    total_errors = total_stats.errors + len(sync_errors)
-    if total_errors > 0:
-        summary.append(f"⚠️ {total_errors} errors found")
-
-    if total_stats.warnings:
-        summary.append(f"⚠️ {len(total_stats.warnings)} warnings found")
-
-    # Always use scrolled interface
-    _show_sync_summary_with_scroll(
-        summary,
-        total_stats,
-        removed_subdecks,
-        cleanup_result,
-        missing_cleanup_result,
-        sync_errors,
-        ankiweb_result,
-        on_close_callback,
-        deck_results,
-    )
-
-
-def _show_sync_summary_with_scroll(
-    base_summary,
-    total_stats,
-    removed_subdecks=0,
-    cleanup_result=None,
-    missing_cleanup_result=None,
-    sync_errors=None,
-    ankiweb_result=None,
-    on_close_callback=None,
-    deck_results=None,
-):
-    """
-    Shows synchronization summary with a modern, user-friendly scrolled interface.
-
-    Args:
-        on_close_callback (callable, optional): Function to be called when the dialogue is closed
-        deck_results (list, optional): List of DeckSyncResult for per-deck visualization
-    """
-    from .compat import Palette_Window
-    from .compat import QButtonGroup
-    from .compat import QFrame
-    from .compat import QHBoxLayout
-    from .compat import QRadioButton
-
-    # Create custom dialog
-    dialog = QDialog()
-    dialog.setWindowTitle("Synchronization Summary")
-    dialog.setMinimumSize(850, 650)
-    dialog.resize(950, 750)
-
-    # Connect callback to closing if provided
-    if on_close_callback and callable(on_close_callback):
-        dialog.finished.connect(on_close_callback)
-
-    # Detect dark mode based on system default window background color
-    palette = dialog.palette()
-    bg_color = palette.color(Palette_Window)
-    is_dark_mode = bg_color.lightness() < 128
-
-    # Define color scheme based on theme
-    if is_dark_mode:
-        colors = {
-            "bg": "#1e1e1e",
-            "card_bg": "#2d2d2d",
-            "header_bg": "#363636",
-            "text": "#ffffff",
-            "text_secondary": "#b0b0b0",
-            "border": "#404040",
-            "accent_success": "#4CAF50",
-            "accent_warning": "#FF9800",
-            "accent_error": "#f44336",
-            "accent_info": "#2196F3",
-            "accent_purple": "#9C27B0",
-            "button_bg": "#3d3d3d",
-            "button_hover": "#4a4a4a",
-            "toggle_active": "#4CAF50",
-            "toggle_inactive": "#555555",
-        }
-    else:
-        colors = {
-            "bg": "#f5f5f5",
-            "card_bg": "#ffffff",
-            "header_bg": "#e8e8e8",
-            "text": "#1a1a1a",
-            "text_secondary": "#666666",
-            "border": "#d0d0d0",
-            "accent_success": "#4CAF50",
-            "accent_warning": "#FF9800",
-            "accent_error": "#e53935",
-            "accent_info": "#1976D2",
-            "accent_purple": "#7B1FA2",
-            "button_bg": "#e0e0e0",
-            "button_hover": "#d0d0d0",
-            "toggle_active": "#4CAF50",
-            "toggle_inactive": "#9e9e9e",
-        }
-
-    # Determine overall status
-    has_errors = (sync_errors and len(sync_errors) > 0) or total_stats.errors > 0
-
-    # Apply general dialog style
-    dialog.setStyleSheet(f"""
-        QDialog {{
-            background-color: {colors['bg']};
-            color: {colors['text']};
-        }}
-        QGroupBox {{
-            font-weight: bold;
-            font-size: 14pt;
-            border: 1px solid {colors['border']};
-            border-radius: 8px;
-            margin-top: 18px;
-            padding: 12px;
-            padding-top: 12px;
-            background-color: {colors['card_bg']};
-        }}
-        QGroupBox::title {{
-            subcontrol-origin: margin;
-            subcontrol-position: top left;
-            left: 12px;
-            top: 6px;
-            padding: 2px 10px;
-            background-color: {colors['card_bg']};
-            border-radius: 4px;
-            color: {colors['text_secondary']};
-        }}
-        QRadioButton {{
-            font-size: 12pt;
-            padding: 8px 15px;
-            spacing: 8px;
-        }}
-        QRadioButton::indicator {{
-            width: 18px;
-            height: 18px;
-        }}
-    """)
-
-    main_layout = QVBoxLayout()
-    main_layout.setSpacing(15)
-    main_layout.setContentsMargins(20, 15, 20, 15)
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # HEADER SECTION - Status banner with icon
-    # ═══════════════════════════════════════════════════════════════════════════
-    header_frame = QFrame()
-    header_frame.setFrameShape(QFrame.Shape.StyledPanel)
-
-    # Choose header style based on status
-    if has_errors:
-        status_icon = "⚠️"
-        status_text = "Synchronization Completed with Issues"
-        header_color = colors["accent_warning"]
-        header_bg = (
-            "rgba(255, 152, 0, 0.15)" if not is_dark_mode else "rgba(255, 152, 0, 0.2)"
-        )
-    else:
-        status_icon = "✅"
-        status_text = "Synchronization Completed Successfully"
-        header_color = colors["accent_success"]
-        header_bg = (
-            "rgba(76, 175, 80, 0.12)" if not is_dark_mode else "rgba(76, 175, 80, 0.18)"
-        )
-
-    header_frame.setObjectName("syncReportHeader")
-    header_frame.setStyleSheet(f"""
-        QFrame#syncReportHeader {{
-            background: {header_bg};
-            border: 2px solid {header_color};
-            border-radius: 12px;
-            padding: 5px;
-        }}
-    """)
-
-    header_layout = QHBoxLayout(header_frame)
-    header_layout.setContentsMargins(20, 15, 20, 15)
-
-    # Status icon (large)
-    icon_label = QLabel(status_icon)
-    icon_label.setStyleSheet("font-size: 28pt; background: transparent;")
-    header_layout.addWidget(icon_label)
-
-    # Status text
-    status_label = QLabel(status_text)
-    status_label.setStyleSheet(f"""
-        font-size: 16pt;
-        font-weight: bold;
-        color: {header_color};
-        background: transparent;
-        padding-left: 10px;
-    """)
-    header_layout.addWidget(status_label)
-    header_layout.addStretch()
-
-    main_layout.addWidget(header_frame)
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # STATISTICS CARDS - Visual summary of key metrics
-    # ═══════════════════════════════════════════════════════════════════════════
-    stats_frame = QFrame()
-    stats_frame.setObjectName("statsContainer")
-    stats_frame.setStyleSheet("""
-        QFrame#statsContainer {
-            background: transparent;
-            border: none;
-        }
-    """)
-    stats_layout = QHBoxLayout(stats_frame)
-    stats_layout.setSpacing(10)
-    stats_layout.setContentsMargins(0, 8, 0, 8)
-
-    def create_stat_card(value, label, icon, accent_color, card_id):
-        """Creates a statistics card widget with unique styling."""
-        card = QFrame()
-        card.setObjectName(card_id)
-        card.setStyleSheet(f"""
-            QFrame#{card_id} {{
-                background-color: {colors['card_bg']};
-                border: 1px solid {colors['border']};
-                border-radius: 8px;
-                border-left: 4px solid {accent_color};
-                padding: 8px;
-            }}
-            QFrame#{card_id} QLabel {{
-                background: transparent;
-                border: none;
-            }}
-        """)
-
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(12, 8, 12, 8)
-        card_layout.setSpacing(2)
-
-        # Combined icon and value on same line
-        value_label = QLabel(f"{icon}  {value}")
-        value_label.setStyleSheet(f"""
-            font-size: 18pt;
-            font-weight: bold;
-            color: {accent_color};
-        """)
-        value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(value_label)
-
-        # Label below
-        label_lbl = QLabel(label)
-        label_lbl.setStyleSheet(f"""
-            font-size: 12pt;
-            color: {colors['text_secondary']};
-        """)
-        label_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(label_lbl)
-
-        return card
-
-    # Calculate total decks info
-    total_decks = len(deck_results) if deck_results else 0
-    successful_decks = (
-        len([r for r in deck_results if r.success]) if deck_results else 0
-    )
-
-    # Add statistic cards with unique IDs
-    stats_layout.addWidget(
-        create_stat_card(
-            total_stats.created,
-            "Created",
-            "➕",
-            colors["accent_success"],
-            "cardCreated",
-        )
-    )
-    stats_layout.addWidget(
-        create_stat_card(
-            total_stats.updated, "Updated", "✏️", colors["accent_info"], "cardUpdated"
-        )
-    )
-    stats_layout.addWidget(
-        create_stat_card(
-            total_stats.deleted, "Deleted", "🗑️", colors["accent_purple"], "cardDeleted"
-        )
-    )
-    stats_layout.addWidget(
-        create_stat_card(
-            total_stats.skipped,
-            "Skipped",
-            "⏸️",
-            "#888888" if is_dark_mode else "#666666",
-            "cardSkipped",
-        )
-    )
-    stats_layout.addWidget(
-        create_stat_card(
-            total_stats.errors + len(sync_errors or []),
-            "Errors",
-            "⚠️",
-            colors["accent_error"],
-            "cardErrors",
-        )
-    )
-    if total_decks > 0:
-        stats_layout.addWidget(
-            create_stat_card(
-                f"{successful_decks}/{total_decks}",
-                "Decks",
-                "📚",
-                colors["accent_info"],
-                "cardDecks",
-            )
-        )
-
-    main_layout.addWidget(stats_frame)
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # VIEW MODE TOGGLE - Modern toggle buttons
-    # ═══════════════════════════════════════════════════════════════════════════
-    view_group = QGroupBox("View Mode")
-    view_layout = QHBoxLayout()
-    view_layout.setSpacing(8)
-
-    # Create styled radio buttons for view modes
-    simplified_radio = QRadioButton("📊 Summary")
-    detailed_radio = QRadioButton("📑 Full Details")
-    errors_radio = QRadioButton("⚠️ Errors Only")
-
-    simplified_radio.setChecked(True)
-
-    # Style the radio buttons as toggle buttons
-    radio_style = f"""
-        QRadioButton {{
-            background-color: {colors['button_bg']};
-            border: 1px solid {colors['border']};
-            border-radius: 6px;
-            padding: 10px 18px;
-            font-size: 12pt;
-            color: {colors['text']};
-        }}
-        QRadioButton:hover {{
-            background-color: {colors['button_hover']};
-        }}
-        QRadioButton:checked {{
-            background-color: {colors['accent_success']};
-            color: white;
-            border-color: {colors['accent_success']};
-            font-weight: bold;
-        }}
-        QRadioButton::indicator {{
-            width: 0;
-            height: 0;
-        }}
-    """
-
-    simplified_radio.setStyleSheet(radio_style)
-    detailed_radio.setStyleSheet(radio_style)
-    errors_radio.setStyleSheet(radio_style)
-
-    # Group radiobuttons
-    radio_group = QButtonGroup()
-    radio_group.addButton(simplified_radio)
-    radio_group.addButton(detailed_radio)
-    radio_group.addButton(errors_radio)
-
-    view_layout.addWidget(simplified_radio)
-    view_layout.addWidget(detailed_radio)
-    view_layout.addWidget(errors_radio)
-    view_layout.addStretch()
-
-    view_group.setLayout(view_layout)
-    main_layout.addWidget(view_group)
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # DETAILS TEXT AREA - Scrollable content area
-    # ═══════════════════════════════════════════════════════════════════════════
-    details_group = QGroupBox("Details")
-    details_layout = QVBoxLayout()
-    details_layout.setContentsMargins(10, 10, 10, 10)
-
-    details_text = QTextEdit()
-    details_text.setReadOnly(True)
-    details_text.setStyleSheet(f"""
-        QTextEdit {{
-            font-family: 'SF Mono', 'Monaco', 'Consolas', 'Courier New', monospace;
-            font-size: 12pt;
-            line-height: 1.5;
-            padding: 15px;
-            border-radius: 6px;
-            border: 1px solid {colors['border']};
-            background-color: {colors['card_bg']};
-            color: {colors['text']};
-            selection-background-color: {colors['accent_info']};
-        }}
-        QScrollBar:vertical {{
-            background: {colors['bg']};
-            width: 10px;
-            border-radius: 5px;
-        }}
-        QScrollBar::handle:vertical {{
-            background: {colors['border']};
-            border-radius: 5px;
-            min-height: 20px;
-        }}
-        QScrollBar::handle:vertical:hover {{
-            background: {colors['text_secondary']};
-        }}
-    """)
-
-    def update_details_view():
-        """Updates details view based on radiobutton selection."""
-        details_content = ""
-
-        if simplified_radio.isChecked():
-            details_content = generate_simplified_view(
-                total_stats, sync_errors, deck_results
-            )
-        elif detailed_radio.isChecked():
-            details_content = generate_detailed_html_view(
-                total_stats, sync_errors, deck_results
-            )
-        else:
-            details_content = generate_errors_view(
-                total_stats, sync_errors, deck_results
-            )
-
-        # Inject CSS and set HTML
-        # Using the colors dictionary defined in the outer scope
-
-        css_content = f"""
-        <style>
-            body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: {colors['text']}; background-color: {colors['card_bg']}; margin: 0; padding: 10px; }}
-            h2 {{ color: {colors['text']}; border-bottom: 2px solid {colors['border']}; padding-bottom: 5px; margin-top: 20px; font-size: 1.2em; }}
-            h3 {{ color: {colors['text_secondary']}; margin-top: 15px; margin-bottom: 8px; font-size: 1.1em; }}
-            h4 {{ color: {colors['text']}; margin-top: 10px; margin-bottom: 5px; font-size: 1.0em; font-weight: 600; }}
-            
-            .metrics-container {{ display: flex; flex-wrap: wrap; gap: 20px; margin-bottom: 20px; }}
-            .metrics-table {{ border-collapse: collapse; width: 100%; max-width: 600px; }}
-            .metric-row td {{ padding: 6px 8px; border-bottom: 1px solid {colors['border']}; }}
-            .metric-row:last-child td {{ border-bottom: none; }}
-            .zero-value {{ opacity: 0.5; }}
-            
-            .icon-col {{ width: 24px; text-align: center; }}
-            .label-col {{ font-weight: 500; }}
-            .value-col {{ text-align: right; font-family: monospace; font-weight: bold; }}
-            
-            .stat-value {{ padding: 2px 6px; border-radius: 4px; }}
-            .success {{ color: {colors['accent_success']}; }}
-            .success-bold {{  background-color: {colors['accent_success']}; padding: 2px 8px; color: white !important; font-weight: bold; display: inline-block; }}
-            .error {{ color: {colors['accent_error']}; }}
-            .error-bold {{ background-color: {colors['accent_error']}; padding: 2px 8px; color: white !important; font-weight: bold; display: inline-block; }}
-            .warning {{ color: {colors['accent_warning']}; }}
-            .warning-bold {{ background-color: {colors['accent_warning']}; padding: 2px 8px; color: black !important; font-weight: bold; display: inline-block; }}
-            .info {{ color: {colors['accent_info']}; }}
-            .muted {{ color: {colors['text_secondary']}; }}
-            
-            .separator-row td {{ padding: 10px 0; border: none; }}
-            .separator-row hr {{ border: 0; height: 1px; background: {colors['border']}; opacity: 0.5; }}
-            .info-row td {{ border-bottom: none; }}
-            
-            .students-section {{ margin-top: 15px; }}
-            .student-tags {{ margin-top: 5px; line-height: 1.8; }}
-            .student-tag {{ background: {colors['bg']}; border: 1px solid {colors['border']}; padding: 4px 8px; border-radius: 12px; font-size: 0.9em; margin-right: 8px; display: inline-block; }}
-            
-            .details-block {{ margin-top: 20px; }}
-            .details-block ul {{ list-style-type: none; padding-left: 0; }}
-            .details-block li {{ padding: 4px 0; border-bottom: 1px solid {colors['border']}; }}
-            
-            .changes-block {{ margin-top: 20px; }}
-            .changes-table {{ width: 100%; border-collapse: collapse; }}
-            .changes-table td {{ padding: 8px; vertical-align: top; border-bottom: 1px solid {colors['border']}; }}
-            .index-col {{ width: 30px; color: {colors['text_secondary']}; }}
-            .note-col {{ }}
-            .note-extract {{ display: block; margin-top: 4px; font-style: italic; color: {colors['text_secondary']}; font-size: 0.9em; }}
-            .changes-list {{ margin-top: 5px; padding-left: 20px; margin-bottom: 0; color: {colors['text_secondary']}; font-size: 0.9em; }}
-            
-            .section-header {{ background: {colors['bg']}; padding: 10px; border-radius: 6px; margin-bottom: 15px; border-left: 5px solid {colors['accent_info']}; }}
-            .section-header h2 {{ margin: 0; border: none; }}
-            
-            .deck-block {{ margin-bottom: 40px; border: 1px solid {colors['border']}; border-bottom: 5px solid {colors['border']}; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }}
-            .deck-header {{ padding: 10px 15px; background: {colors['header_bg']}; border-bottom: 1px solid {colors['border']}; font-weight: bold; font-size: 1.1em; display: flex; align-items: center; color: {colors['text']}; }}
-            .deck-icon {{ margin-right: 10px; }}
-            .tag-new {{ background: {colors['accent_success']}; color: white; padding: 2px 6px; border-radius: 4px; font-size: 0.7em; margin-left: 10px; vertical-align: middle; }}
-            .success-deck {{ border-left: 4px solid {colors['accent_success']}; }}
-            .fail-deck {{ border-left: 4px solid {colors['accent_error']}; }}
-            
-            .error-banner {{ background: {colors['accent_error']}; color: white; padding: 10px; margin: 10px; border-radius: 4px; }}
-            .deck-metrics-subsection {{ padding: 15px; }}
-            
-            .deck-separator-visual {{ text-align: center; margin: 40px 0; color: {colors['border']}; font-size: 24px; letter-spacing: 10px; }}
-            .separator-dot {{ color: {colors['border']}; opacity: 0.6; }}
-            
-            .no-changes-info {{ text-align: center; padding: 40px; color: {colors['text_secondary']}; opacity: 0.8; }}
-            .no-changes-info ul {{ display: inline-block; text-align: left; margin-top: 15px; }}
-            .no-changes-info h3 {{ color: {colors['text']}; }}
-        </style>
-        """
-
-        full_html = css_content + details_content
-        details_text.setHtml(full_html)
-
-    # Connect radiobutton changes to view update
-    simplified_radio.toggled.connect(update_details_view)
-    detailed_radio.toggled.connect(update_details_view)
-    errors_radio.toggled.connect(update_details_view)
-
-    # Set initial content
-    update_details_view()
-
-    details_layout.addWidget(details_text)
-    details_group.setLayout(details_layout)
-    main_layout.addWidget(details_group)
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # ACTION BUTTONS - Close and optional actions
-    # ═══════════════════════════════════════════════════════════════════════════
-    button_layout = QHBoxLayout()
-    button_layout.setContentsMargins(0, 10, 0, 0)
-
-    # Spacer to push button to the right
-    button_layout.addStretch()
-
-    # Close button with accent styling
-    close_button = QPushButton("✓ Close")
-    close_button.setMinimumWidth(140)
-    close_button.setStyleSheet(f"""
-        QPushButton {{
-            background-color: {colors['accent_success']};
-            color: white;
-            font-size: 12pt;
-            font-weight: bold;
-            padding: 12px 30px;
-            border: none;
-            border-radius: 8px;
-        }}
-        QPushButton:hover {{
-            background-color: #45a049;
-        }}
-        QPushButton:pressed {{
-            background-color: #3d8b40;
-        }}
-    """)
-    close_button.clicked.connect(dialog.accept)
-    button_layout.addWidget(close_button)
-
-    main_layout.addLayout(button_layout)
-
-    dialog.setLayout(main_layout)
-    safe_exec_dialog(dialog)
-
-
-# ========================================================================================
-# INTERFACE UPDATE FUNCTIONS (consolidated from interface_updater.py)
-# ========================================================================================
-
-
-def refresh_deck_list():
-    """
-    Specifically updates the deck list on the main screen.
-    """
-    if not mw or not hasattr(mw, "deckBrowser"):
-        return
-
-    try:
-        add_debug_message("📂 Updating deck list", "INTERFACE_UPDATE")
-        mw.deckBrowser.refresh()
-    except Exception as e:
-        add_debug_message(f"❌ Error updating deck list: {e}", "INTERFACE_UPDATE")
-
-
-def refresh_counts():
-    """
-    Updates card counters across all interfaces.
-    """
-    if not mw:
-        return
-
-    try:
-        add_debug_message("🔢 Updating card counters", "INTERFACE_UPDATE")
-
-        # Force recalculation of counts in collection
-        if mw.col:
-            mw.col.sched.reset()
-
-        # Update deck browser
-        if hasattr(mw, "deckBrowser") and mw.deckBrowser:
-            mw.deckBrowser.refresh()
-
-        # Update reviewer if active
-        if hasattr(mw, "reviewer") and mw.reviewer and mw.state == "review":
-            if hasattr(mw.reviewer, "_updateCounts"):
-                mw.reviewer._updateCounts()
-
-    except Exception as e:
-        add_debug_message(f"❌ Error updating counters: {e}", "INTERFACE_UPDATE")
-
-
-def ensure_interface_refresh():
-    """
-    Ensures the interface is updated, using multiple strategies.
-
-    This function uses different methods to ensure the interface
-    is updated regardless of Anki's current state.
-    """
-    if not mw:
-        return
-
-    try:
-        add_debug_message("🎯 Running full interface update", "INTERFACE_UPDATE")
-
-        # Method 1: Collection reset (most complete)
-        if mw.col:
-            mw.col.reset()
-
-        # Method 2: Main interface reset
-        if hasattr(mw, "reset"):
-            mw.reset()
-
-        # Method 3: Component-specific update
-        refresh_deck_list()
-        refresh_counts()
-
-        add_debug_message("✅ Full interface update completed", "INTERFACE_UPDATE")
-
-    except Exception as e:
-        add_debug_message(f"❌ Error in full update: {e}", "INTERFACE_UPDATE")
-
-
-# ========================================================================================
-# MAIN SYNCHRONIZATION FUNCTIONS
-# ========================================================================================
-
-
-def _is_anki_ready():
-    """Checks if Anki is ready for operations."""
-    return mw and hasattr(mw, "col") and mw.col
-
-
-def _is_anki_decks_ready():
-    """Checks if Anki is ready for deck operations."""
-    return _is_anki_ready() and hasattr(mw.col, "decks")
-
-
-def syncDecks(selected_deck_names=None, selected_deck_urls=None, new_deck_mode=False):
-    """
-    Synchronizes all remote decks with their sources.
-
-    This is the main synchronization function that:
-    1. Checks if there are disabled students who need to have their data removed
-    2. Downloads data from remote decks
-    3. Processes and validates data
-    4. Updates Anki database
-    5. Shows progress to user
-    6. Automatically updates names if configured
-
-    Args:
-        selected_deck_names: List of deck names to synchronize.
-                           If None, synchronizes all decks.
-        selected_deck_urls: List of deck URLs to synchronize.
-                          If provided, takes precedence over selected_deck_names.
-        new_deck_mode: If True, indicates this synchronization is for a newly added deck.
-    """
-    # Check if mw.col is available
-    if not _is_anki_ready():
+    global _is_running
+    if _is_running:
+        return None
+    if not mw or not mw.col:
         StyledMessageBox.warning(
             None,
             "Anki Not Ready",
             "Anki is not ready. Please try again in a few moments.",
         )
-        return
+        return None
+    _is_running = True
+    try:
+        return _sync_and_report(selected_deck_names, selected_deck_urls)
+    finally:
+        _is_running = False
 
-    col = mw.col
 
-    remote_decks = get_remote_decks()
-
-    # Clear previous debug messages and initialize log file
-    from .utils import initialize_debug_log
-
+def _sync_and_report(
+    names: Iterable[str] | None, urls: Iterable[str] | None
+) -> SyncReport | None:
     clear_debug_messages()
     initialize_debug_log()
+    names = None if names is None else list(names)
+    deck_keys = _select_decks(names, urls)
+    if not deck_keys:
+        _show_no_decks_message(names)
+        return None
 
-    # Determine which decks to synchronize (needed to setup progress dialog)
-    deck_keys = _get_deck_keys_to_sync(
-        remote_decks, selected_deck_names, selected_deck_urls
-    )
-    total_decks = len(deck_keys)
-
-    # Check if there are decks to synchronize
-    if total_decks == 0:
-        _show_no_decks_message(selected_deck_names)
-        return
-
-    # Check if backup is enabled (affects progress steps)
-    meta_config = get_meta().get("config", {})
-    backup_enabled = meta_config.get("auto_backup_enabled", False)
-
-    # Setup and show progress bar (includes backup step if enabled)
-    progress = _setup_progress_dialog(total_decks, include_backup=backup_enabled)
-    status_msgs = []
-    sync_errors = []
-
-    # Step 0: Backup before sync (if enabled)
-    if backup_enabled:
-        status_msgs.append("💾 Creating backup...")
-        _update_progress_text(progress, status_msgs)
-        progress.setValue(0)
-        mw.app.processEvents()
-
-        add_debug_message(
-            "💾 Creating automatic backup before synchronization...", "SYNC"
-        )
-        try:
-            backup_manager = SimplifiedBackupManager()
-            backup_success = backup_manager.create_auto_backup()
-            if backup_success:
-                add_debug_message("✅ Automatic backup created", "SYNC")
-                status_msgs.append("✅ Automatic backup created")
-            else:
-                add_debug_message("⚠️ Failed to create automatic backup", "SYNC")
-                status_msgs.append("⚠️ Backup skipped")
-        except Exception as e:
-            add_debug_message(f"⚠️ Error creating automatic backup: {e}", "SYNC")
-            status_msgs.append("⚠️ Backup error (continuing...)")
-            sync_errors.append(f"Backup Error: {str(e)}")
-
-        _update_progress_text(progress, status_msgs)
-        progress.setValue(1)
-        mw.app.processEvents()
-
-    # Update existing note type templates before synchronization
-    status_msgs.append("🎨 Updating card templates...")
-    _update_progress_text(progress, status_msgs)
-    mw.app.processEvents()
-
+    run = _SyncRun(deck_keys)
     try:
-        add_debug_message("🔄 Updating existing note type templates...", "SYNC")
-        updated_count = update_existing_note_type_templates(col, [])
-        add_debug_message(f"✅ {updated_count} note types successfully updated", "SYNC")
-
-        status_msgs.append(f"✅ Templates updated ({updated_count} types)")
-        _update_progress_text(progress, status_msgs)
-
-    except Exception as e:
-        add_debug_message(f"⚠️ Error updating templates: {e}", "SYNC")
-
-        status_msgs.append("⚠️ Template update failed (continuing...)")
-        sync_errors.append(f"Template Update Error: {str(e)}")
-        _update_progress_text(progress, status_msgs)
-        # Continue synchronization even if template update failed
-
-    # Manage cleanups in a consolidated way to avoid multiple confirmations.
-    # Initialize first so the "no cleanup needed" check below stays safe even
-    # if _handle_consolidated_cleanup raises before assigning them.
-    missing_cleanup_result = None
-    cleanup_result = None
-    try:
-        missing_cleanup_result, cleanup_result = _handle_consolidated_cleanup(
-            remote_decks
-        )
-
-        if missing_cleanup_result:
-            status_msgs.append("🧹 Removed [MISSING S.] data")
-            _update_progress_text(progress, status_msgs)
-
-        if cleanup_result:
-            count = cleanup_result.get("disabled_students_count", 0)
-            status_msgs.append(f"🧹 Removed data for {count} disabled student(s)")
-            _update_progress_text(progress, status_msgs)
-
-    except SyncAborted:
-        add_debug_message("🛑 SYNC: User aborted synchronization.", "SYNC")
-        progress.close()
-        return
-
-    except Exception as e:
-        add_debug_message(f"⚠️ Error during cleanup verification: {e}", "SYNC")
-        status_msgs.append("⚠️ Cleanup verification failed (continuing...)")
-        sync_errors.append(f"Cleanup Error: {str(e)}")
-        _update_progress_text(progress, status_msgs)
-
-    # Check if no cleanup was needed and report it (Explicit feedback)
-    if not missing_cleanup_result and not cleanup_result:
-        status_msgs.append("🧹 Cleanup verification: OK")
-        _update_progress_text(progress, status_msgs)
-
-    # Initialize statistics system
-    stats_manager = SyncStatsManager()
-    # sync_errors already initialized above
-
-    # Add initial debug message
-    add_debug_message(f"🎬 DEBUG SYSTEM ACTIVATED - Total decks: {total_decks}", "SYNC")
-    _update_progress_text(progress, status_msgs)
-
-    # Start step counter (1 if backup was done, 0 otherwise)
-    step = 1 if backup_enabled else 0
-    try:
-        # Synchronize each deck
-        for deckKey in deck_keys:
-            try:
-                step, deck_sync_increment, current_stats = _sync_single_deck(
-                    remote_decks,
-                    deckKey,
-                    progress,
-                    status_msgs,
-                    step,
-                    debug_messages=[],
-                )
-
-                # Create deck result
-                deck_name = remote_decks[deckKey].get("local_deck_name", "Unknown")
-                deck_url = remote_decks[deckKey].get("remote_deck_url", "")
-
-                # Check if the deck was new and update sync status
-                from .config_manager import update_deck_sync_status
-
-                was_new_deck = update_deck_sync_status(deck_url, success=True)
-
-                # Check for NON-CRITICAL errors captured in stats (that didn't raise exception)
-                has_errors = current_stats.has_errors()
-
-                deck_result = DeckSyncResult(
-                    deck_name=deck_name,
-                    deck_key=deckKey,
-                    deck_url=deck_url,
-                    success=not has_errors,  # Fail if there are any errors
-                    stats=current_stats,
-                    was_new_deck=was_new_deck,
-                    error_message="Completed with errors" if has_errors else None,
-                )
-                stats_manager.add_deck_result(deck_result)
-
-                if has_errors:
-                    add_debug_message(
-                        f"⚠️ Deck completed with ERRORS: {deckKey}", "SYNC"
-                    )
-                    # Explicitly state deck sync finished with errors
-                    status_msgs.append(
-                        f"⚠️ {deck_name}: Finished with {current_stats.errors} error(s)"
-                    )
-
-                    # Add to main errors list so it appears in the header
-                    sync_errors.append(
-                        f"{deck_name}: {current_stats.errors} error(s) during processing"
-                    )
-                else:
-                    add_debug_message(f"✅ Deck completed: {deckKey}", "SYNC")
-                    # Explicitly state deck sync is finished
-                    status_msgs.append(f"✅ {deck_name}: Synchronization finished")
-
-                _update_progress_text(progress, status_msgs)
-
-            except SyncError as e:
-                step, sync_errors = _handle_sync_error(
-                    e, deckKey, remote_decks, progress, status_msgs, sync_errors, step
-                )
-
-                # Add failure result
-                deck_name = remote_decks[deckKey].get("local_deck_name", "Unknown")
-                deck_url = remote_decks[deckKey].get("remote_deck_url", "")
-                failed_result = DeckSyncResult(
-                    deck_name=deck_name,
-                    deck_key=deckKey,
-                    deck_url=deck_url,
-                    success=False,
-                    stats=SyncStats(),
-                    error_message=str(e),
-                )
-                failed_result.stats.add_error(str(e))
-                stats_manager.add_deck_result(failed_result)
-                continue
-
-            except Exception as e:
-                step, sync_errors = _handle_unexpected_error(
-                    e, deckKey, remote_decks, progress, status_msgs, sync_errors, step
-                )
-
-                # Add unexpected error result
-                deck_name = remote_decks[deckKey].get("local_deck_name", "Unknown")
-                deck_url = remote_decks[deckKey].get("remote_deck_url", "")
-                failed_result = DeckSyncResult(
-                    deck_name=deck_name,
-                    deck_key=deckKey,
-                    deck_url=deck_url,
-                    success=False,
-                    stats=SyncStats(),
-                    error_message=f"Unexpected error: {str(e)}",
-                )
-                failed_result.stats.add_error(f"Unexpected error: {str(e)}")
-                stats_manager.add_deck_result(failed_result)
-                continue
-
-        # Get statistics summary
-        summary = stats_manager.get_summary()
-        successful_decks = len(stats_manager.get_successful_decks())
-        deck_results = stats_manager.deck_results  # Get results per deck
-
-        add_debug_message(
-            f"🎯 Calling _finalize_sync_cleanup - successful_decks: {successful_decks}, total_decks: {total_decks}",
-            "SYNC",
-        )
-
-        # Finalize cleanup
-        removed_subdecks = _finalize_sync_cleanup(progress)
-
-        # Define callback for AnkiWeb sync (to be called after summary window closes)
-        def execute_ankiweb_sync_after_close():
-            """Callback to execute AnkiWeb synchronization after the user closes the summary window"""
-            add_debug_message(
-                "🔄 Checking AnkiWeb synchronization configuration...", "SYNC"
-            )
-            try:
-                from .ankiweb_sync import execute_ankiweb_sync_if_configured
-
-                ankiweb_result = execute_ankiweb_sync_if_configured()
-
-                if ankiweb_result:
-                    if ankiweb_result["success"]:
-                        add_debug_message(
-                            f"✅ AnkiWeb sync: {ankiweb_result['message']}", "SYNC"
-                        )
-                    else:
-                        add_debug_message(
-                            f"❌ AnkiWeb sync failed: {ankiweb_result['error']}", "SYNC"
-                        )
-                else:
-                    add_debug_message("⏹️ AnkiWeb sync disabled", "SYNC")
-            except Exception as ankiweb_error:
-                add_debug_message(
-                    f"❌ AnkiWeb synchronization error: {ankiweb_error}", "SYNC"
-                )
-
-        # Define callback to open summary window (to be called after progress bar closes)
-        def open_summary_window():
-            _show_sync_summary_new(
-                sync_errors,
-                summary["total_stats"],
-                successful_decks,
-                total_decks,
-                removed_subdecks,
-                cleanup_result,
-                missing_cleanup_result,
-                ankiweb_result=None,
-                on_close_callback=execute_ankiweb_sync_after_close,
-                deck_results=deck_results,
-                new_deck_mode=new_deck_mode,
-            )
-
-        # Set the action to perform when progress dialog is closed
-        on_close_action = open_summary_window
-
+        has_result = run.execute()
     finally:
-        # Show completion status with Close button (dialog stays open)
-        if progress.isVisible():
-            _show_sync_completion(
-                progress,
-                status_msgs,
-                total_decks,
-                successful_decks if "successful_decks" in dir() else 0,
-                sync_errors if "sync_errors" in dir() else None,
-                on_close_callback=(
-                    on_close_action if "on_close_action" in locals() else None
-                ),
-            )
+        run.dialog.dismiss()
+    if not has_result:
+        return None
+    summary = SyncSummaryDialog(run.report, mw)
+    summary.exec()
+    summary.deleteLater()
+    if not run.report.was_cancelled:
+        execute_ankiweb_sync_if_configured()
+    return run.report
 
 
-def _get_deck_keys_to_sync(remote_decks, selected_deck_names, selected_deck_urls=None):
-    """
-    Determines which deck keys should be synchronized.
-    Now works with hash keys from the new structure.
-
-    Args:
-        remote_decks: Dictionary of remote decks (hash_key -> deck_info)
-        selected_deck_names: Names of selected decks or None
-        selected_deck_urls: URLs of selected decks or None
-
-    Returns:
-        list: List of hash keys to be synchronized
-    """
-
-    # If specific URLs were provided, convert to spreadsheet IDs
-    if selected_deck_urls is not None:
-        filtered_keys = []
-        for url in selected_deck_urls:
-            # Extract spreadsheet ID
-            spreadsheet_id = get_spreadsheet_id_from_url(url)
-
-            if spreadsheet_id in remote_decks:
-                filtered_keys.append(spreadsheet_id)
-        return filtered_keys
-
-    # Check if mw.col and mw.col.decks are available
-    if not _is_anki_decks_ready():
-        return []
-
-    assert mw.col is not None  # Type hint for checker
-
-    # Create name to hash key mapping
-    name_to_key = {}
-    for hash_key, deck_info in remote_decks.items():
-        # Check if deck still exists
-        local_deck_id = deck_info.get("local_deck_id")
-        deck = mw.col.decks.get(local_deck_id) if local_deck_id is not None else None
-
-        if deck:
-            # Use current deck name
-            actual_deck_name = deck["name"]
-            name_to_key[actual_deck_name] = hash_key
-
-            # Also map config name if different
-            config_deck_name = deck_info.get("local_deck_name")
-            if config_deck_name and config_deck_name != actual_deck_name:
-                name_to_key[config_deck_name] = hash_key
-
-    # If specific names were selected, filter by them
-    if selected_deck_names is not None:
-        filtered_keys = []
-        for deck_name in selected_deck_names:
-            if deck_name in name_to_key:
-                filtered_keys.append(name_to_key[deck_name])
-        return filtered_keys
-
-    # Otherwise, return all hash keys
-    return list(remote_decks.keys())
+def _select_decks(names: list[str] | None, urls: Iterable[str] | None) -> list[str]:
+    """Returns the keys of the decks to synchronize, each once."""
+    remote_decks = get_remote_decks()
+    if urls is not None:
+        keys = dict.fromkeys(get_deck_id(url) for url in urls)
+        return [key for key in keys if key in remote_decks]
+    if names is None:
+        return list(remote_decks)
+    keys_by_name = []
+    for key, info in remote_decks.items():
+        deck = anki_ops.own_deck(mw.col, info.get("local_deck_id"))
+        if info.get("local_deck_name") in names or (deck and deck["name"] in names):
+            keys_by_name.append(key)
+    return keys_by_name
 
 
-def _show_no_decks_message(selected_deck_names):
-    """Shows message when there are no decks to synchronize."""
-    if selected_deck_names is not None:
+def _show_no_decks_message(names: list[str] | None) -> None:
+    if get_remote_decks():
         StyledMessageBox.warning(
-            None,
+            mw,
             "Decks Not Found",
             "None of the selected decks were found in the configuration.",
-            detailed_text=f"Selected decks: {', '.join(selected_deck_names)}",
+            detailed_text=f"Selected decks: {', '.join(names)}" if names else "",
         )
     else:
         StyledMessageBox.information(
-            None, "No Remote Decks", "No remote decks configured for synchronization."
+            mw,
+            "No Remote Decks",
+            "No remote decks configured for synchronization.",
         )
 
 
-class LogProgressDialog(QDialog):
-    """
-    Custom progress dialog with a scrollable log area.
-    Mimics QProgressDialog interface used in this module.
-    """
-
-    def __init__(self, title, message, min_val, max_val, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("📚 Deck Synchronization")
-
-        layout = QVBoxLayout(self)
-        layout.setSpacing(10)
-
-        # Title/Status label
-        self.label = QLabel(title)
-        self.label.setWordWrap(True)
-        # Detect dark mode
-        palette = self.palette()
-        bg_color = palette.color(Palette_Window)
-        is_dark_mode = bg_color.lightness() < 128
-
-        # Define colors based on theme
-        if is_dark_mode:
-            colors = {
-                "bg": "#2d2d2d",
-                "text": "#ffffff",
-                "input_bg": "#1e1e1e",
-                "input_text": "#e0e0e0",
-                "border": "#3d3d3d",
-                "progress_bg": "#404040",
-                "btn_bg": "#505050",
-                "btn_hover": "#606060",
-                "title": "#ffffff",
-            }
-        else:
-            colors = {
-                "bg": "#f5f5f5",
-                "text": "#1a1a1a",
-                "input_bg": "#ffffff",
-                "input_text": "#1a1a1a",
-                "border": "#d0d0d0",
-                "progress_bg": "#e0e0e0",
-                "btn_bg": "#e0e0e0",
-                "btn_hover": "#d0d0d0",
-                "title": "#1a1a1a",
-            }
-
-        # Title/Status label style
-        self.label.setStyleSheet(
-            f"font-weight: bold; font-size: 14pt; color: {colors['title']};"
-        )
-        layout.addWidget(self.label)
-
-        # Progress bar
-        self.bar = QProgressBar()
-        self.bar.setRange(min_val, max_val)
-        self.bar.setValue(0)
-        self.bar.setTextVisible(True)
-        layout.addWidget(self.bar)
-
-        # Scrollable log area
-        self.log_area = QTextEdit()
-        self.log_area.setReadOnly(True)
-        layout.addWidget(self.log_area)
-
-        # Cancel/Close button
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.clicked.connect(self.reject)
-        layout.addWidget(self.cancel_btn, 0, AlignRight)
-
-        # Initial sizing
-        self.resize(600, 450)
-
-        # Apply style
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {colors['bg']};
-                color: {colors['text']};
-                font-size: 12pt;
-            }}
-            QLabel {{
-                color: {colors['text']};
-                border: none;
-            }}
-            QTextEdit {{
-                background-color: {colors['input_bg']};
-                color: {colors['input_text']};
-                border: 1px solid {colors['border']};
-                border-radius: 4px;
-                font-family: monospace;
-                font-size: 11pt;
-            }}
-            QProgressBar {{
-                border: none;
-                border-radius: 4px;
-                background-color: {colors['progress_bg']};
-                height: 24px;
-                text-align: center;
-                color: {colors['text']};
-                font-weight: bold;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #4CAF50, stop:1 #8BC34A);
-                border-radius: 4px;
-            }}
-            QPushButton {{
-                background-color: {colors['btn_bg']};
-                color: {colors['text']};
-                border: none;
-                border-radius: 4px;
-                padding: 8px 16px;
-                min-width: 80px;
-            }}
-            QPushButton:hover {{
-                background-color: {colors['btn_hover']};
-            }}
-        """)
-
-    def setValue(self, val):
-        self.bar.setValue(val)
-
-    def maximum(self):
-        return self.bar.maximum()
-
-    def setLabelText(self, text):
-        import html
-
-        # Formatting to increase spacing
-        lines = text.split("\n")
-        html_parts = []
-        for line in lines:
-            if not line:
-                continue
-            escaped = html.escape(line)
-            # Use div with margin and line-height for spacing
-            html_parts.append(
-                f"<div style='margin-bottom: 6px; line-height: 1.45;'>{escaped}</div>"
-            )
-
-        full_html = "".join(html_parts)
-        self.log_area.setHtml(full_html)
-
-        # Scroll to bottom
-        cursor = self.log_area.textCursor()
-        from .compat import QTextCursor
-
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        self.log_area.setTextCursor(cursor)
-
-    def setCancelButton(self, btn):
-        if btn is None:
-            self.cancel_btn.hide()
-        else:
-            self.layout().replaceWidget(self.cancel_btn, btn)
-            self.cancel_btn.deleteLater()
-            self.cancel_btn = btn
-            self.cancel_btn.show()
-
-    def setCancelButtonText(self, text):
-        self.cancel_btn.setText(text)
-
-    def setTitle(self, text):
-        """Updates the title label."""
-        self.label.setText(text)
-
-    def appendMessage(self, text):
-        """Appends a message to the log area without clearing history."""
-        import html
-
-        escaped = html.escape(text)
-        # Create styled HTML block
-        html_block = (
-            f"<div style='margin-bottom: 6px; line-height: 1.45;'>{escaped}</div>"
-        )
-        self.log_area.append(html_block)
-
-        # Scroll to bottom
-        cursor = self.log_area.textCursor()
-        from .compat import QTextCursor
-
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        self.log_area.setTextCursor(cursor)
-
-    def setAutoClose(self, b):
-        pass
-
-    def setAutoReset(self, b):
-        pass
-
-    def setMinimumDuration(self, ms):
-        pass
-
-
-def _setup_progress_dialog(total_decks, include_backup=False):
-    """
-    Configures and returns a modern, user-friendly progress dialog with scrollable log.
-
-    Args:
-        total_decks: Total number of decks to calculate bar maximum
-        include_backup: If True, adds 1 step for the backup phase
-
-    Returns:
-        LogProgressDialog: Configured progress dialog
-    """
-    # Calculate total steps: backup (if enabled) + deck steps
-    backup_steps = 1 if include_backup else 0
-    total_steps = backup_steps + (total_decks * 3)
-
-    initial_message = "🔄 Synchronizing..."
-
-    progress = LogProgressDialog(initial_message, "", 0, total_steps, mw)
-    progress.show()
-    mw.app.processEvents()
-    return progress
-
-
-def _show_sync_completion(
-    progress,
-    status_msgs,
-    total_decks,
-    successful_decks,
-    errors=None,
-    on_close_callback=None,
-):
-    """
-    Shows sync completion status and adds a Close button.
-
-    Args:
-        progress: The progress dialog
-        status_msgs: List of status messages
-        total_decks: Total decks attempted
-        successful_decks: Number of successful syncs
-        errors: List of errors (if any)
-        on_close_callback: Optional function to call when dialog is closed
-    """
-    # Set progress to maximum
-    progress.setValue(progress.maximum())
-
-    # Build completion status
-    if successful_decks == total_decks:
-        completion_icon = "✅"
-        completion_status = "Synchronization Complete!"
-    elif successful_decks > 0:
-        completion_icon = "⚠️"
-        completion_status = "Synchronization Completed with Issues"
-    else:
-        completion_icon = "❌"
-        completion_status = "Synchronization Failed"
-
-    # Update title to show completion status
-    if hasattr(progress, "setTitle"):
-        progress.setTitle(f"{completion_icon} {completion_status}")
-
-    # Append simple finish message to log instead of replacing it
-    if hasattr(progress, "appendMessage"):
-        progress.appendMessage("-" * 40)
-        progress.appendMessage(f"Status: {completion_status}")
-        progress.appendMessage(
-            f"Results: {successful_decks}/{total_decks} decks synchronized."
-        )
-        progress.appendMessage("-" * 40)
-    else:
-        # Fallback if somehow using standard dialog
-        completion_msg = f"{completion_icon} {completion_status}\n\n"
-        completion_msg += f"📊 Results: {successful_decks}/{total_decks} decks synchronized successfully"
-        if errors:
-            completion_msg += f"\n⚠️ {len(errors)} error(s) occurred"
-        progress.setLabelText(completion_msg)
-
-    # Add Close button
-    from .compat import QPushButton
-
-    close_btn = QPushButton("Close")
-
-    def on_close_click():
-        progress.close()
-        if on_close_callback:
-            on_close_callback()
-
-    close_btn.clicked.connect(on_close_click)
-
-    progress.setCancelButton(close_btn)
-    progress.setCancelButtonText("Close")
-
-    mw.app.processEvents()
-
-
-def _update_progress_text(
-    progress, status_msgs, max_lines=None, debug_messages=None, show_debug=False
-):
-    """
-    Updates progress bar log with all messages.
-
-    Args:
-        progress: LogProgressDialog instance
-        status_msgs: List of status messages
-        max_lines: Ignored (kept for compatibility)
-        debug_messages: List of debug messages
-        show_debug: If True, shows debug messages in interface
-    """
-    all_text_lines = []
-
-    # Add all status messages
-    if status_msgs:
-        all_text_lines.extend(status_msgs)
-
-    # Add debug messages if provided AND requested
-    if debug_messages and show_debug:
-        all_text_lines.append("")
-        all_text_lines.append("=== DEBUG MESSAGES ===")
-        all_text_lines.extend(debug_messages)
-
-    # Join all lines
-    text = "\n".join(all_text_lines)
-
-    # Update log area (no manual wrapping needed as QTextEdit handles it)
-    progress.setLabelText(text)
-
-    # Force interface update
-    mw.app.processEvents()
-
-
-def _sync_single_deck(
-    remote_decks, deckKey, progress, status_msgs, step, debug_messages=None
-):
-    """
-    Synchronizes a single deck.
-
-    Args:
-        remote_decks: Remote decks dictionary
-        deckKey: Deck key to synchronize
-        progress: Progress dialog
-        status_msgs: List of status messages
-        step: Current progress step
-
-    Returns:
-        tuple: (step, deck_sync_increment, current_stats)
-    """
-    from .deck_manager import DeckNameManager
-    from .deck_manager import DeckRecreationManager
-
-    # Check if mw.col and mw.col.decks are available
-    if not _is_anki_decks_ready():
-        raise SyncError("Anki is not ready. Please try again in a few moments.")
-
-    assert mw.col is not None  # Type hint for checker
-
-    currentRemoteInfo = remote_decks[deckKey]
-    local_deck_id = currentRemoteInfo["local_deck_id"]
-    remote_deck_url = currentRemoteInfo["remote_deck_url"]
-    add_debug_message(f"📋 Local Deck ID: {local_deck_id}", "SYNC")
-    add_debug_message(f"🔗 Remote URL: {remote_deck_url}", "SYNC")
-
-    # Check if deck exists or needs to be recreated
-    was_recreated, current_deck_id, current_deck_name = (
-        DeckRecreationManager.recreate_deck_if_missing(currentRemoteInfo)
-    )
-
-    if was_recreated and current_deck_id is not None and current_deck_name is not None:
-        # Capture old ID before update for correct logging
-        old_deck_id = local_deck_id
-
-        # Update info in configuration
-        DeckRecreationManager.update_deck_info_after_recreation(
-            currentRemoteInfo, current_deck_id, current_deck_name
-        )
-
-        # IMPORTANT: Save local_deck_id changes immediately after recreation
-        # This ensures the new ID is persisted even if a subsequent error occurs
-        save_remote_decks(remote_decks)
-        add_debug_message(
-            f"[CONFIG_SAVE] local_deck_id updated and saved after recreation: {old_deck_id} -> {current_deck_id}",
-            "SYNC",
-        )
-
-        # Update local variables
-        local_deck_id = current_deck_id
-
-        # Inform about recreation
-        msg = f"♻️ Recreating deck: '{current_deck_name}'"
-        status_msgs.append(msg)
-        _update_progress_text(progress, status_msgs)
-
-        step += 1
-        progress.setValue(step)
-        mw.app.processEvents()
-
-    # Get current deck (can be original or recreated)
-    if local_deck_id is None:
-        raise ValueError("Local deck ID is None")
-
-    # Ensure ID is the correct type for Anki
-    from anki.decks import DeckId
-
-    deck_id: DeckId = DeckId(local_deck_id)
-    deck = mw.col.decks.get(deck_id)
-    if not deck:
-        raise ValueError(f"Failed to get deck: {deck_id}")
-
-    deckName = deck["name"]
-    add_debug_message(f"📋 Current deck: '{deckName}' (ID: {deck_id})", "SYNC")
-
-    # Update info in configuration with actual name used
-    currentRemoteInfo["local_deck_name"] = deckName
-
-    # Validate URL before trying to sync and get TSV URL for download
-    tsv_url = validate_url(remote_deck_url)
-
-    # 1. Download
-    msg = f"📥 {deckName}: Downloading data..."
-    status_msgs.append(msg)
-    _update_progress_text(progress, status_msgs)
-
-    # Get list of enabled students for this deck
-    enabled_students = get_selected_students_for_deck(remote_deck_url)
-    add_debug_message(
-        f"🎓 Enabled students for this deck: {list(enabled_students)}",
-        "STUDENTS",
-    )
-
-    # Process images if enabled (before downloading TSV)
-    try:
-        from .config_manager import get_image_processor_auto_process
-        from .config_manager import get_image_processor_enabled
-
-        if get_image_processor_enabled() and get_image_processor_auto_process():
-            msg = f"📸 {deckName}: Processing images..."
-            status_msgs.append(msg)
-            _update_progress_text(progress, status_msgs)
-
-            from .image_processor import process_images_for_sync
-
-            success, image_msg = process_images_for_sync(remote_deck_url)
-
-            if success:
-                status_msgs.append(f"  ✅ {image_msg}")
-            else:
-                status_msgs.append(f"  ⚠️ Image processing: {image_msg}")
-
-            _update_progress_text(progress, status_msgs)
-            mw.app.processEvents()
-    except Exception as img_error:
-        # Don't fail sync if image processing fails
-        add_debug_message(f"⚠️ Image processing error: {img_error}", "IMAGE_PROCESSOR")
-        status_msgs.append("  ⚠️ Image processing failed (continuing sync)")
-        _update_progress_text(progress, status_msgs)
-
-    remoteDeck = getRemoteDeck(tsv_url, enabled_students=list(enabled_students))
-
-    # NEW: Debug to check loaded notes
-    notes_count = (
-        len(remoteDeck.notes)
-        if hasattr(remoteDeck, "notes") and remoteDeck.notes
-        else 0
-    )
-    add_debug_message(f"📊 Notes loaded from remote deck: {notes_count}", "REMOTE_DECK")
-
-    step += 1
-    progress.setValue(step)
-    mw.app.processEvents()
-
-    # Update remote_deck_name with name extracted from URL
-    new_remote_name_from_url = DeckNameManager.extract_remote_name_from_url(
-        remote_deck_url
-    )
-    stored_remote_name = currentRemoteInfo.get("remote_deck_name")
-
-    # Check if we could extract a valid name from URL
-    if not new_remote_name_from_url:
-        add_debug_message(
-            f"[NAME_EXTRACT_ERROR] Could not extract name from URL: {remote_deck_url}",
-            "SYNC",
-        )
-        # Use stored name as fallback
-        new_remote_name_from_url = stored_remote_name or "Untitled Deck"
-
-    # Defensive initialization of current_remote_name
-    current_remote_name = stored_remote_name or new_remote_name_from_url
-
-    # IMPORTANT: Improved logic to resolve conflicts dynamically
-    # Check if remote name changed and re-evaluate conflict resolution
-    should_update = False
-    if stored_remote_name != new_remote_name_from_url:
-        # Check if stored name has conflict suffix
-        if stored_remote_name and " #conflict" in stored_remote_name:
-            # Name has conflict suffix - check if still necessary
-            add_debug_message(
-                f"[CONFLICT_REEVALUATE] Re-evaluating conflict: '{stored_remote_name}' vs new name '{new_remote_name_from_url}'",
-                "SYNC",
-            )
-
-            # Use centralized DeckNameManager for conflict resolution
-            resolved_new_name = DeckNameManager.resolve_remote_name_conflict(
-                remote_deck_url, new_remote_name_from_url
-            )
-
-            # If resolved name equals original name, there is no more conflict
-            if resolved_new_name == new_remote_name_from_url:
-                # Conflict was resolved - can use original name
-                should_update = True
-                current_remote_name = new_remote_name_from_url
-                add_debug_message(
-                    f"[CONFLICT_RESOLVED] Conflict resolved! '{stored_remote_name}' → '{new_remote_name_from_url}'",
-                    "SYNC",
-                )
-
-                # Also update local_deck_name to remove suffix
-                old_local_name = currentRemoteInfo.get("local_deck_name", "")
-                if old_local_name and " #conflict" in old_local_name:
-                    # Remove suffix from local name as well
-                    new_local_name = old_local_name.split(" #conflict")[0]
-                    add_debug_message(
-                        f"[CONFLICT_RESOLVED] Updating local_deck_name: '{old_local_name}' → '{new_local_name}'",
-                        "SYNC",
-                    )
-
-                    # Update deck name in Anki
-                    try:
-                        deck_id = currentRemoteInfo.get("local_deck_id")
-                        if deck_id and mw and mw.col:
-                            from anki.decks import DeckId
-
-                            deck = mw.col.decks.get(DeckId(deck_id))
-                            if deck:
-                                old_anki_name = deck.get("name", "")
-                                deck["name"] = new_local_name
-                                mw.col.decks.save(deck)
-                                add_debug_message(
-                                    f"[ANKI_UPDATE] Deck renamed in Anki: '{old_anki_name}' → '{new_local_name}'",
-                                    "SYNC",
-                                )
-                    except Exception as e:
-                        add_debug_message(
-                            f"[ANKI_ERROR] Error renaming deck in Anki: {e}", "SYNC"
-                        )
-
-                    # Update in configuration
-                    currentRemoteInfo["local_deck_name"] = new_local_name
-                    remote_decks[deckKey]["local_deck_name"] = new_local_name
-
-            else:
-                # Still dynamic conflict, but suffix might have changed
-                if resolved_new_name != stored_remote_name:
-                    should_update = True
-                    current_remote_name = resolved_new_name
-                    add_debug_message(
-                        f"[CONFLICT_UPDATE] Updating conflict suffix: '{stored_remote_name}' → '{resolved_new_name}'",
-                        "SYNC",
-                    )
-                else:
-                    current_remote_name = stored_remote_name  # Keep existing name
-                    add_debug_message(
-                        f"[CONFLICT_UNCHANGED] Keeping existing resolution: '{stored_remote_name}'",
-                        "SYNC",
-                    )
-
-        else:
-            # Name doesn't have conflict, apply normal resolution with DeckNameManager
-            resolved_remote_name = DeckNameManager.resolve_remote_name_conflict(
-                remote_deck_url, new_remote_name_from_url
-            )
-
-            if resolved_remote_name != stored_remote_name:
-                should_update = True
-                current_remote_name = resolved_remote_name
-                add_debug_message(
-                    f"[CONFLICT_RESOLVE] Applying resolution: '{new_remote_name_from_url}' → '{resolved_remote_name}'",
-                    "SYNC",
-                )
-            else:
-                current_remote_name = stored_remote_name  # Keep existing name
-                add_debug_message(
-                    f"[CONFLICT_KEEP] Keeping resolved name: '{stored_remote_name}'",
-                    "SYNC",
-                )
-
-    else:
-        # Name didn't change, no update needed
-        add_debug_message(
-            f"[CONFLICT_SKIP] Remote name didn't change, keeping: '{stored_remote_name}'",
-            "SYNC",
-        )
-        current_remote_name = stored_remote_name
-
-    # ROBUST APPROACH: Always recreate local_deck_name and check if it changed
-    from .deck_manager import DeckNameManager
-
-    # Recreate local_deck_name based on current remote_deck_name
-    expected_local_deck_name = DeckNameManager.generate_local_name(current_remote_name)
-    current_local_deck_name = currentRemoteInfo.get("local_deck_name", "")
-
-    add_debug_message("[DECK_NAME_CHECK] Checking name consistency:", "SYNC")
-    add_debug_message(f"[DECK_NAME_CHECK] - Remote: '{current_remote_name}'", "SYNC")
-    add_debug_message(
-        f"[DECK_NAME_CHECK] - Current local: '{current_local_deck_name}'", "SYNC"
-    )
-    add_debug_message(
-        f"[DECK_NAME_CHECK] - Expected local: '{expected_local_deck_name}'", "SYNC"
-    )
-
-    # Check if local_deck_name needs update
-    local_name_needs_update = current_local_deck_name != expected_local_deck_name
-
-    # Apply necessary updates
-    if should_update or local_name_needs_update:
-        if should_update:
-            add_debug_message("[UPDATE_REASON] remote_deck_name changed", "SYNC")
-        if local_name_needs_update:
-            add_debug_message("[UPDATE_REASON] local_deck_name inconsistent", "SYNC")
-
-        # Update local_deck_name in meta.json
-        if local_name_needs_update:
-            DeckNameManager._update_name_in_config(
-                remote_deck_url, expected_local_deck_name
-            )
-            add_debug_message(
-                f"[LOCAL_NAME_UPDATE] local_deck_name updated: '{current_local_deck_name}' -> '{expected_local_deck_name}'",
-                "SYNC",
-            )
-
-        # Sync physical deck name in Anki if necessary
-        sync_result = DeckNameManager.sync_deck_with_config(remote_deck_url)
-        if sync_result:
-            add_debug_message(
-                f"[DECK_SYNC] Physical deck synchronized: ID {sync_result[0]} -> '{sync_result[1]}'",
-                "SYNC",
-            )
-
-        # Update configuration if remote_deck_name changed
-        if should_update:
-            # IMPORTANT: Update note type names BEFORE changing remote_deck_name
-            old_remote_name_config = currentRemoteInfo.get("remote_deck_name")
-            if old_remote_name_config and old_remote_name_config != current_remote_name:
-                try:
-                    from .config_manager import get_deck_note_type_ids
-                    from .utils import update_note_type_names_for_deck_rename
-
-                    # Detect actual name present in note types
-                    note_types_config = get_deck_note_type_ids(remote_deck_url)
-                    actual_old_name = None
-
-                    if note_types_config:
-                        # Look for common pattern in note types to extract actual name
-                        for note_type_name in note_types_config.values():
-                            # Format: "Sheets2Anki - {remote_name} - {student} - {type}"
-                            if " - " in note_type_name:
-                                parts = note_type_name.split(" - ")
-                                if len(parts) >= 4 and parts[0] == "Sheets2Anki":
-                                    # Reconstruct remote name (can have multiple hyphens)
-                                    # Get everything between "Sheets2Anki - " and " - {student}"
-                                    start_idx = note_type_name.find(
-                                        "Sheets2Anki - "
-                                    ) + len("Sheets2Anki - ")
-                                    # Find last occurrence of " - {student} - {type}"
-                                    last_dash_student = note_type_name.rfind(
-                                        " - " + parts[-2] + " - " + parts[-1]
-                                    )
-                                    if last_dash_student > start_idx:
-                                        potential_name = note_type_name[
-                                            start_idx:last_dash_student
-                                        ]
-                                        actual_old_name = potential_name
-                                        break
-
-                    # If detection failed, use name from configuration
-                    old_name_to_use = (
-                        actual_old_name if actual_old_name else old_remote_name_config
-                    )
-
-                    add_debug_message(
-                        f"[NOTE_TYPE_DETECT] old_remote_name_config: '{old_remote_name_config}'",
-                        "SYNC",
-                    )
-                    add_debug_message(
-                        f"[NOTE_TYPE_DETECT] actual_old_name detected: '{actual_old_name}'",
-                        "SYNC",
-                    )
-                    add_debug_message(
-                        f"[NOTE_TYPE_DETECT] using for update: '{old_name_to_use}' → '{current_remote_name}'",
-                        "SYNC",
-                    )
-
-                    updated_count = update_note_type_names_for_deck_rename(
-                        remote_deck_url,
-                        old_name_to_use,
-                        current_remote_name,
-                        debug_messages,
-                    )
-                    add_debug_message(
-                        f"[NOTE_TYPE_UPDATE] {updated_count} note types updated to new remote_deck_name",
-                        "SYNC",
-                    )
-
-                    # Sync note types in Anki with updated names
-                    if updated_count > 0:
-                        try:
-                            from .utils import sync_note_type_names_with_config
-
-                            sync_result = sync_note_type_names_with_config(
-                                mw.col, remote_deck_url, debug_messages
-                            )
-                            if (
-                                sync_result
-                                and sync_result.get("renamed_in_anki", 0) > 0
-                            ):
-                                add_debug_message(
-                                    f"[NOTE_TYPE_ANKI_SYNC] {sync_result['renamed_in_anki']} note types renamed in Anki",
-                                    "SYNC",
-                                )
-                            else:
-                                add_debug_message(
-                                    "[NOTE_TYPE_ANKI_SYNC] No note types renamed in Anki",
-                                    "SYNC",
-                                )
-                        except Exception as anki_sync_error:
-                            add_debug_message(
-                                f"[NOTE_TYPE_ANKI_ERROR] Error syncing note types in Anki: {anki_sync_error}",
-                                "SYNC",
-                            )
-                except Exception as note_type_error:
-                    add_debug_message(
-                        f"[NOTE_TYPE_ERROR] Error updating note types: {note_type_error}",
-                        "SYNC",
-                    )
-
-        currentRemoteInfo["remote_deck_name"] = current_remote_name
-        remote_decks[deckKey]["remote_deck_name"] = current_remote_name
-        add_debug_message(
-            f"[REMOTE_NAME_UPDATE] remote_deck_name updated to: '{current_remote_name}'",
-            "SYNC",
-        )
-
-        # Always update local_deck_name in memory configuration
-        if local_name_needs_update:
-            currentRemoteInfo["local_deck_name"] = expected_local_deck_name
-            remote_decks[deckKey]["local_deck_name"] = expected_local_deck_name
-            add_debug_message("[MEMORY_UPDATE] In-memory configuration updated", "SYNC")
-
-        # Update local_deck_configurations_package_name if in individual mode
-        if should_update:
-            try:
-                from .config_manager import get_deck_options_mode
-
-                current_mode = get_deck_options_mode()
-                if current_mode == "individual":
-                    expected_package_name = f"Sheets2Anki - {current_remote_name}"
-                    currentRemoteInfo["local_deck_configurations_package_name"] = (
-                        expected_package_name
-                    )
-                    remote_decks[deckKey][
-                        "local_deck_configurations_package_name"
-                    ] = expected_package_name
-                    add_debug_message(
-                        f"[DECK_OPTIONS_UPDATE] local_deck_configurations_package_name updated to: '{expected_package_name}'",
-                        "SYNC",
-                    )
-            except Exception as opts_error:
-                add_debug_message(
-                    f"[DECK_OPTIONS_ERROR] Error updating deck options name: {opts_error}",
-                    "SYNC",
-                )
-
-        # IMPORTANT: Do not reload from file here to preserve in-memory updates
-        add_debug_message(
-            "[CONFIG_PRESERVE] Preserving in-memory updates (remote_deck_name, note_types, and deck_options)",
-            "SYNC",
-        )
-
-        # Save final configuration (now with updated note_types AND correct remote_deck_name)
-        save_remote_decks(remote_decks)
-        add_debug_message(
-            "[CONFIG_SAVE] Configuration saved after name update (with correct note_types)",
-            "SYNC",
-        )  # Update deck name if necessary using DeckNameManager
-    current_remote_name = currentRemoteInfo.get("remote_deck_name")
-    sync_result = DeckNameManager.sync_deck_with_config(remote_deck_url)
-
-    if sync_result:
-        sync_deck_id, updated_name = sync_result
-        if updated_name != deckName:
-            # Update deck info in configuration
-            currentRemoteInfo["local_deck_name"] = updated_name
-
-            msg = f"🏷️ {deckName} → {updated_name}: Name updated automatically"
-            deckName = updated_name
-            remoteDeck.deckName = updated_name
-
-            status_msgs.append(msg)
-            _update_progress_text(progress, status_msgs)
-        else:
-            # Name verified but no changes needed
-            msg = f"🏷️ {deckName}: Name verification OK"
-            # Optional: Uncomment if we want this verbose line, but likely too verbose for every sync?
-            # For now, per user request "no step should be silent", we add it.
-            status_msgs.append(msg)
-            _update_progress_text(progress, status_msgs)
-
-    # 2. Processing and writing to database
-    msg = f"⚙️ {deckName}: Processing data..."
-    status_msgs.append(msg)
-    _update_progress_text(progress, status_msgs)
-
-    remoteDeck.deckName = deckName
-
-    msg = f"💾 {deckName}: Saving changes..."
-    status_msgs.append(msg)
-    _update_progress_text(progress, status_msgs)
-
-    add_debug_message(
-        f"🚀 ABOUT TO CALL create_or_update_notes - remoteDeck has {len(remoteDeck.notes) if hasattr(remoteDeck, 'notes') and remoteDeck.notes else 0} notes",
-        "SYNC",
-    )
-
-    # Critical debug to verify import
-    add_debug_message(
-        f"🔧 create_or_update_notes function: {create_or_update_notes}", "SYNC"
-    )
-    add_debug_message(
-        f"🔧 mw.col: {mw.col}, remoteDeck: {remoteDeck}, local_deck_id: {local_deck_id}",
-        "SYNC",
-    )
-
-    try:
-        add_debug_message("🔧 CALLING create_or_update_notes NOW...", "SYNC")
-        deck_stats = create_or_update_notes(
-            mw.col,
-            remoteDeck,
-            local_deck_id,
-            deck_url=remote_deck_url,
-            debug_messages=debug_messages,
-        )
-        add_debug_message(f"🔧 create_or_update_notes RETURNED: {deck_stats}", "SYNC")
-    except Exception as e:
-        error_details = traceback.format_exc()
-        add_debug_message(f"❌ ERROR in create_or_update_notes call: {e}", "SYNC")
-        add_debug_message(f"❌ Stack trace: {error_details}", "SYNC")
-        # Return default stats with errors (add_error increments the counter,
-        # so start at 0 to avoid double-counting this single failure).
-        deck_stats = SyncStats(created=0, updated=0, deleted=0, errors=0, ignored=0)
-        deck_stats.add_error(f"Critical synchronization error: {e}")
-
-    add_debug_message(
-        f"✅ create_or_update_notes COMPLETED - returned: {deck_stats}", "SYNC"
-    )
-
-    # Show warnings in progress bar if any
-    if deck_stats.warnings:
-        for warning in deck_stats.warnings:
-            status_msgs.append(warning)
-        _update_progress_text(progress, status_msgs)
-
-    step += 1
-    progress.setValue(step)
-    mw.app.processEvents()
-
-    # 4. Capture and store note type IDs after successful synchronization
-    try:
-
-        add_debug_message(f"Starting note type ID capture for deck: {deckName}", "SYNC")
-
-        # Capture created/updated note type IDs
-        capture_deck_note_type_ids(
-            remote_deck_url,  # Use actual URL instead of hash key
-            currentRemoteInfo.get("remote_deck_name", "RemoteDeck"),
-            None,  # enabled_students is not needed for ID capture
-            None,  # enabled_students is not needed for ID capture
-        )
-
-        add_debug_message(
-            f"✅ Note type IDs captured and stored for deck: {deckName}",
-            "SYNC",
-        )
-
-        # NEW: Ensure automatic name consistency after synchronization
-        add_debug_message(
-            f"🔧 Starting name consistency check for: {remote_deck_url}",
-            "NAME_CONSISTENCY",
-        )
-
+def _download(settings: dict[str, Any]) -> tuple[RemoteDeck, str | None]:
+    """Returns a spreadsheet and its title. Runs on a worker thread."""
+    return getRemoteDeck(**settings), fetch_spreadsheet_title(settings["url"])
+
+
+class _Deck:
+    """A deck, and what is known about its synchronization so far."""
+
+    def __init__(self, key: str) -> None:
+        info = get_remote_decks()[key]
+        self.key = key
+        self.url = info["remote_deck_url"]
+        self.name = info["local_deck_name"]
+        self.stats = SyncStats()
+        self.was_new = False
+
+    @property
+    def info(self) -> dict[str, Any]:
+        """The stored information, which changes during a sync."""
+        return get_remote_decks()[self.key]
+
+
+class _SyncRun:
+    """One synchronization: its progress window and its report."""
+
+    def __init__(self, deck_keys: list[str]) -> None:
+        self.col = mw.col
+        self.deck_keys = deck_keys
+        self.report = SyncReport(total_decks=len(deck_keys))
+        self.dialog = SyncProgressDialog(_BAR_PER_DECK * (len(deck_keys) + 1), mw)
+
+    def execute(self) -> bool:
+        """
+        Runs all steps, and waits until the user closes the progress window.
+
+        Returns:
+            False if there is nothing to report, because the user declined to go on or
+            closed Anki.
+        """
+        had_schema_changes = self.col.schema_changed()
+        self.dialog.show()
+        wait_until_painted()
         try:
-            consistency_result = NameConsistencyManager.ensure_consistency_during_sync(
-                deck_url=remote_deck_url,
-                remote_decks=remote_decks,
-                debug_callback=lambda msg: add_debug_message(msg, "NAME_CONSISTENCY"),
-            )
-
-            if consistency_result and not consistency_result.get("errors"):
-                # Success - log what was updated
-                updates = []
-                if consistency_result.get("deck_updated"):
-                    updates.append("deck name")
-                if consistency_result.get("note_types_updated"):
-                    updates.append(
-                        f"{len(consistency_result['note_types_updated'])} note types"
-                    )
-                if consistency_result.get("deck_options_updated"):
-                    updates.append("deck options")
-
-                if updates:
-                    add_debug_message(
-                        f"✅ Consistency applied: {', '.join(updates)} updated",
-                        "NAME_CONSISTENCY",
-                    )
-                    status_msgs.append(f"🔧 Consistency applied: {', '.join(updates)}")
-                    _update_progress_text(progress, status_msgs)
-                else:
-                    add_debug_message(
-                        "✅ Consistency verified: all names were already correct",
-                        "NAME_CONSISTENCY",
-                    )
-                    status_msgs.append("🔧 Name consistency verification: OK")
-                    _update_progress_text(progress, status_msgs)
-            elif consistency_result and consistency_result.get("errors"):
-                # Error - but don't fail synchronization
-                for error in consistency_result["errors"]:
-                    add_debug_message(
-                        f"⚠️ Name consistency error: {error}",
-                        "NAME_CONSISTENCY",
-                    )
-        except Exception as consistency_error:
-            # Don't fail synchronization due to name consistency
-            add_debug_message(
-                f"⚠️ Unexpected name consistency error: {consistency_error}",
-                "NAME_CONSISTENCY",
-            )
-
-    except Exception as e:
-        # Don't fail synchronization due to ID capture
-        add_debug_message(
-            f"❌ ERROR capturing note type IDs for {deckName}: {e}", "SYNC"
-        )
-        error_details = traceback.format_exc()
-        add_debug_message(f"Error details: {error_details}", "SYNC")
-
-    # 5. ROBUST NOTE_TYPE SYNCHRONIZATION after Anki note creation
-    add_debug_message(
-        "[NOTE_TYPE_SYNC] Starting robust note_type synchronization AFTER note creation...",
-        "SYNC",
-    )
-    try:
-        enabled_students = get_selected_students_for_deck(remote_deck_url)
-        sync_result = sync_note_type_names_robustly(
-            remote_deck_url, current_remote_name, enabled_students
-        )
-
-        if sync_result["updated_count"] > 0:
-            add_debug_message(
-                f"[NOTE_TYPE_SYNC] ✅ {sync_result['updated_count']} note_types successfully synchronized",
-                "SYNC",
-            )
-            add_debug_message(
-                f"[NOTE_TYPE_SYNC] - Renamed in Anki: {sync_result['renamed_in_anki']}",
-                "SYNC",
-            )
-            add_debug_message(
-                f"[NOTE_TYPE_SYNC] - Updated in meta.json: {sync_result['updated_in_meta']}",
-                "SYNC",
-            )
-            if sync_result.get("notes_migrated", 0) > 0:
-                add_debug_message(
-                    f"[NOTE_TYPE_SYNC] - Notes migrated: {sync_result['notes_migrated']}",
-                    "SYNC",
-                )
-
-            status_msgs.append(f"🔄 Note Types: {sync_result['updated_count']} synced")
-            _update_progress_text(progress, status_msgs)
-
+            # Everything that can be declined comes before the first change.
+            students = self._ask_for_students_to_remove()
+            if students is None or not self._create_backup():
+                return False
+            self._prepare(students)
+            for number, deck_key in enumerate(self.deck_keys):
+                self._check_cancelled()
+                self._sync_deck(_Deck(deck_key), number * _BAR_PER_DECK)
+        except OperationCancelled:
+            self.report.was_cancelled = True
         else:
-            add_debug_message(
-                "[NOTE_TYPE_SYNC] ✅ All note_types are already consistent", "SYNC"
-            )
-            status_msgs.append("🔄 Note Types verification: OK")
-            _update_progress_text(progress, status_msgs)
+            self.dialog.set_value(self.dialog.bar.maximum())
+        if mw.col is not self.col:
+            return False
+        self._finalize()
+        if notice := one_way_sync_notice(had_schema_changes):
+            self.report.notices.append(notice)
+        self.dialog.finish(self._result_title())
+        return mw.col is self.col
 
-    except Exception as e:
-        add_debug_message(
-            f"[NOTE_TYPE_SYNC] ❌ Robust synchronization error: {e}", "SYNC"
-        )
-        # Try fallback with old method
+    # -- helpers --------------------------------------------------------------
+
+    def _log(self, message: str) -> None:
+        add_debug_message(message, "SYNC")
+        self.dialog.log(message)
+
+    def _is_cancelled(self) -> bool:
+        # The collection goes away if Anki is closed while the sync waits.
+        return self.dialog.was_cancelled or mw.col is not self.col
+
+    def _check_cancelled(self) -> None:
+        if self._is_cancelled():
+            raise OperationCancelled("The synchronization was cancelled.")
+
+    def _step(self, name: str, action: Callable[[], Any]) -> None:
+        """Runs a step that belongs to no deck. If it fails, the sync goes on."""
         try:
-            enabled_students = get_selected_students_for_deck(remote_deck_url)
-            update_note_type_names_in_meta(
-                remote_deck_url, current_remote_name, enabled_students
+            action()
+        except Exception as e:
+            add_debug_message(traceback.format_exc(), "SYNC")
+            self.report.errors.append(f"{name}: {e}")
+            self._log(f"⚠️ {name} failed (continuing...)")
+
+    # -- before the decks -----------------------------------------------------
+
+    def _ask_for_students_to_remove(self) -> set[str] | None:
+        """
+        Returns the disabled students whose data is to be removed, or None if the user
+        declined.
+        """
+        students = get_students_to_remove()
+        if not students:
+            return students
+        counts = count_student_notes(self.col, students)
+        with_notes = {student: count for student, count in counts.items() if count}
+        if with_notes and not confirm_data_removal(with_notes, self.dialog):
+            return None
+        return students
+
+    def _create_backup(self) -> bool:
+        """
+        Creates the automatic backup, if it is turned on.
+
+        Returns:
+            False if it failed and the user does not want to go on without it.
+        """
+        if not get_auto_backup_config()["enabled"]:
+            return True
+        self._log("💾 Creating backup...")
+        try:
+            create_auto_backup()
+        except Exception as e:
+            add_debug_message(traceback.format_exc(), "SYNC")
+            self.report.errors.append(f"Automatic backup: {e}")
+            self._log("⚠️ Automatic backup failed")
+            return StyledMessageBox.question(
+                self.dialog,
+                "Backup Failed",
+                "The automatic backup could not be created. Synchronize without it?",
+                detailed_text=str(e),
+                yes_text="SYNCHRONIZE ANYWAY",
+                no_text="CANCEL SYNC",
+                destructive=True,
             )
-            add_debug_message("[NOTE_TYPE_SYNC] Fallback successfully applied", "SYNC")
-        except Exception as fallback_error:
-            add_debug_message(
-                f"[NOTE_TYPE_SYNC] ❌ Fallback also failed: {fallback_error}", "SYNC"
+        self._log("✅ Automatic backup created")
+        return True
+
+    def _prepare(self, students: set[str]) -> None:
+        self._step("Updating the card templates", self._update_templates)
+        self._check_cancelled()
+        self._step(
+            "Removing data of disabled students", lambda: self._remove_data(students)
+        )
+
+    def _update_templates(self) -> None:
+        self._log("🎨 Updating card templates...")
+        updated, errors = update_existing_note_type_templates(self.col)
+        self.report.errors.extend(errors)
+        self._log(f"✅ Templates updated ({updated} types)")
+
+    def _remove_data(self, students: set[str]) -> None:
+        if not students:
+            self._log("🧹 Cleanup verification: OK")
+            return
+        removed = remove_student_data(self.col, students)
+        self._log(f"🧹 Removed data for {len(students)} disabled student(s)")
+        if removed:
+            names = ", ".join(sorted(students))
+            self.report.notices.append(
+                f"Removed {removed} note(s) of disabled students: {names}"
             )
 
-    # NEW: Update student sync history (ROBUST SOLUTION)
-    # This ensures we always know which students were synchronized,
-    # regardless of manual note type renames
-    try:
-        from .config_manager import update_student_sync_history
+    # -- one deck -------------------------------------------------------------
 
-        # Get students who were synchronized in this deck
-        students_synced = get_selected_students_for_deck(remote_deck_url)
-
-        if students_synced:
-            # Update persistent history
-            update_student_sync_history(students_synced)
-            add_debug_message(
-                f"📚 HISTORY: History updated for {len(students_synced)} students",
-                "SYNC",
-            )
+    def _sync_deck(self, deck: _Deck, bar_start: int) -> None:
+        """Synchronizes a deck and adds the result to the report, however it ends."""
+        problem: str | None = None
+        try:
+            self._sync_notes(deck, bar_start)
+        except OperationCancelled:
+            problem = "Cancelled before it was finished. The rest follows next time."
+            raise
+        except RemoteDeckError as e:
+            problem = "Synchronization failed"
+            deck.stats.add_error(str(e))
+            self._log(f"❌ {deck.name}: Sync failed - {e}")
+        except Exception as e:
+            problem = "Synchronization failed"
+            add_debug_message(traceback.format_exc(), "SYNC")
+            deck.stats.add_error(f"Unexpected error: {e!r}")
+            self._log(f"🔥 {deck.name}: Unexpected error - {e!r}")
         else:
-            add_debug_message(
-                "📚 HISTORY: No students synchronized to update history", "SYNC"
+            if deck.stats.has_errors():
+                problem = "Finished with errors"
+                count = deck.stats.errors
+                self._log(f"⚠️ {deck.name}: Finished with {count} error(s)")
+            else:
+                self._log(f"✅ {deck.name}: Synchronization finished")
+        finally:
+            self.report.add_deck_result(
+                DeckSyncResult(
+                    deck_name=deck.name,
+                    deck_key=deck.key,
+                    deck_url=deck.url,
+                    success=problem is None,
+                    stats=deck.stats,
+                    was_new_deck=deck.was_new,
+                    error_message=problem,
+                )
             )
+            self.dialog.set_value(bar_start + _BAR_PER_DECK)
 
-    except Exception as history_error:
-        add_debug_message(
-            f"⚠️ HISTORY: Error updating history: {history_error}", "SYNC"
+    def _sync_notes(self, deck: _Deck, bar_start: int) -> None:
+        _, deck.name, was_recreated = ensure_local_deck(self.col, deck.key)
+        if was_recreated:
+            self._log(f"♻️ Recreating deck: '{deck.name}'")
+        self._process_images(deck)
+        remote_deck = self._download_deck(deck)
+
+        self._log(f"⚙️ {deck.name}: Processing data...")
+
+        def show_progress(done: int, total: int) -> None:
+            value = bar_start + _BAR_PER_DECK * done // total
+            if value > self.dialog.bar.value():
+                self.dialog.set_value(value)
+                self._check_cancelled()
+
+        note_sync = NoteSync(
+            self.col, remote_deck, deck.url, self._confirm_deletion, show_progress
         )
-        # Don't interrupt synchronization due to history error
+        note_sync.stats.warnings.extend(deck.stats.warnings)
+        deck.stats = note_sync.stats
+        try:
+            note_sync.run()
+        finally:
+            # Some of their notes may exist even if the rest failed.
+            update_student_sync_history(note_sync.synced_students)
+        deck.was_new = update_deck_sync_status(deck.url)
 
-    # CRITICAL: Save final configurations after name consistency
-    # This ensures NameConsistencyManager updates are persisted
-    try:
-        from .config_manager import get_meta
-        from .config_manager import save_meta
+    def _process_images(self, deck: _Deck) -> None:
+        if not get_image_processor_config()["enabled"]:
+            return
+        self._log(f"📸 {deck.name}: Processing images...")
+        try:
+            message = process_images(
+                deck.url, deck.info.get("sheet_gid"), self._is_cancelled
+            )
+            self._log(f"📸 {deck.name}: {message}")
+        except ImageProcessorError as e:
+            deck.stats.warnings.append(f"Not all images were processed. {e}")
+            self._log(f"⚠️ {deck.name}: Not all images were processed. {e}")
 
-        current_meta = get_meta()
-        save_meta(current_meta)
-        add_debug_message(
-            "💾 FINAL_SAVE: Configurations saved after consistency check", "SYNC"
+    def _download_deck(self, deck: _Deck) -> RemoteDeck:
+        """Downloads the spreadsheet. If it was renamed, the deck is renamed too."""
+        self._log(f"📥 {deck.name}: Downloading data...")
+        remote_deck: RemoteDeck
+        remote_deck, title = run_off_thread(
+            _download, download_settings_for(deck.info), is_cancelled=self._is_cancelled
         )
-    except Exception as save_error:
-        add_debug_message(
-            f"⚠️ FINAL_SAVE: Error saving final configurations: {save_error}", "SYNC"
-        )
-
-    return step, 1, deck_stats
-
-
-def _resolve_deck_name_for_error(deckKey, remote_decks):
-    """Best-effort local deck name for an error message; never raises."""
-    if not _is_anki_decks_ready():
-        return "Unknown"
-    assert mw.col is not None  # Type hint for checker
-    try:
-        deck_info = remote_decks[deckKey]
-        local_deck_id = deck_info["local_deck_id"]
-        deck = mw.col.decks.get(local_deck_id) if local_deck_id is not None else None
-        if deck:
-            return deck["name"]
-        if local_deck_id is not None:
-            # deckKey is a spreadsheet id, so resolve the name from deck_info
-            # (get_deck_local_name expects a URL and would fail on a bare id).
-            return deck_info.get("local_deck_name") or str(local_deck_id)
-        return "Unknown"
-    except Exception:
-        return "Unknown"
-
-
-def _report_deck_sync_error(message, progress, status_msgs, sync_errors, step):
-    """Records a deck error message and advances the progress bar."""
-    sync_errors.append(message)
-    status_msgs.append(message)
-    _update_progress_text(progress, status_msgs)
-    step += 3
-    progress.setValue(step)
-    mw.app.processEvents()
-    return step, sync_errors
-
-
-def _handle_sync_error(
-    e, deckKey, remote_decks, progress, status_msgs, sync_errors, step
-):
-    """Handles deck synchronization errors."""
-    deck_name = _resolve_deck_name_for_error(deckKey, remote_decks)
-    return _report_deck_sync_error(
-        f"❌ {deck_name}: Sync failed - {str(e)}",
-        progress,
-        status_msgs,
-        sync_errors,
-        step,
-    )
-
-
-def _handle_unexpected_error(
-    e, deckKey, remote_decks, progress, status_msgs, sync_errors, step
-):
-    """Handles unexpected errors during synchronization."""
-    deck_name = _resolve_deck_name_for_error(deckKey, remote_decks)
-    return _report_deck_sync_error(
-        f"🔥 {deck_name}: Unexpected error - {str(e)}",
-        progress,
-        status_msgs,
-        sync_errors,
-        step,
-    )
-
-
-def _handle_consolidated_cleanup(remote_decks):
-    """
-    Manages data cleanups in a consolidated way to avoid multiple confirmations.
-
-    This function checks if cleanup is needed for:
-    1. Disabled students
-    2. [MISSING S.] notes (when feature was disabled)
-
-    If both need cleanup, shows a single consolidated confirmation.
-    If only one needs cleanup, uses specific confirmation.
-
-    Args:
-        remote_decks (dict): Dictionary of configured remote decks
-
-    Returns:
-        tuple: (missing_cleanup_result, cleanup_result)
-    """
-    add_debug_message(
-        "🧹 CLEANUP: Starting consolidated cleanup verification...", "CLEANUP"
-    )
-
-    # Check if [MISSING S.] cleanup is needed
-    add_debug_message(
-        "📋 CLEANUP: Checking if [MISSING S.] cleanup is needed...", "CLEANUP"
-    )
-    needs_missing_cleanup = _needs_missing_students_cleanup(remote_decks)
-    add_debug_message(
-        f"   ➜ [MISSING S.] cleanup {'REQUIRED' if needs_missing_cleanup else 'NOT required'}",
-        "CLEANUP",
-    )
-
-    # Check if disabled students cleanup is needed
-    add_debug_message(
-        "📋 CLEANUP: Checking if disabled students cleanup is needed...", "CLEANUP"
-    )
-    needs_disabled_cleanup = _needs_disabled_students_cleanup(remote_decks)
-    add_debug_message(
-        f"   ➜ Student cleanup {'REQUIRED' if needs_disabled_cleanup else 'NOT required'}",
-        "CLEANUP",
-    )
-
-    if not needs_missing_cleanup and not needs_disabled_cleanup:
-        # No cleanup needed
-        add_debug_message(
-            "✅ CLEANUP: No cleanup needed, continuing synchronization...", "CLEANUP"
-        )
-        return None, None
-
-    if needs_missing_cleanup and needs_disabled_cleanup:
-        # Both cleanups needed - show consolidated confirmation
-        return _handle_consolidated_confirmation_cleanup(remote_decks)
-
-    elif needs_missing_cleanup:
-        # Only [MISSING S.] cleanup
-        missing_result = _handle_missing_students_cleanup(remote_decks)
-        return missing_result, None
-
-    else:
-        # Only disabled students cleanup
-        cleanup_result = _handle_disabled_students_cleanup(remote_decks)
-        return None, cleanup_result
-
-
-def _needs_missing_students_cleanup(remote_decks):
-    """
-    Checks if missing student data cleanup is necessary.
-
-    SIMPLIFIED LOGIC:
-    Cleanup is needed ONLY if:
-    1. sync_missing_students_notes is disabled (feature turned off)
-    2. There's a missing student placeholder in sync_history (data exists)
-
-    This correctly detects when a user has disabled the missing students feature
-    after it was previously used (and thus has data to be deleted).
-
-    Returns:
-        bool: True if cleanup is required
-    """
-    from .config_manager import get_students_with_sync_history
-    from .config_manager import is_auto_remove_disabled_students
-    from .config_manager import is_sync_missing_students_notes
-    from .templates_and_definitions import DEFAULT_STUDENT
-
-    add_debug_message(
-        "📋 CLEANUP: Checking if [MISSING S.] cleanup is needed...", "CLEANUP"
-    )
-
-    # All missing student placeholders to check
-    missing_placeholders = {
-        DEFAULT_STUDENT,  # "[MISSING STUDENT]"
-        "[MISSING STUDENTS]",
-        "[MISSING S.]",
-    }
-
-    # FIRST CHECK: If feature is enabled, no need to clean
-    if is_sync_missing_students_notes():
-        add_debug_message(
-            "🔍 [MISSING S.]: Feature ENABLED, no cleanup needed", "CLEANUP"
-        )
-        return False  # Feature enabled, no cleanup needed
-
-    # SECOND CHECK: If auto-removal is disabled, don't clean
-    if not is_auto_remove_disabled_students():
-        add_debug_message(
-            "🔍 [MISSING S.]: Feature DISABLED, but automatic removal also DISABLED - not cleaning",
-            "CLEANUP",
-        )
-        return False
-
-    # SIMPLE CHECK: Is there any missing student placeholder in sync_history?
-    # This is the ONLY condition that requires cleanup warning
-    sync_history_students = get_students_with_sync_history()
-    missing_students_with_data = missing_placeholders.intersection(
-        sync_history_students
-    )
-
-    add_debug_message(
-        f"   📚 Students in sync_history: {sorted(sync_history_students)}", "CLEANUP"
-    )
-    add_debug_message(
-        f"   🔍 Missing placeholders with data: {sorted(missing_students_with_data)}",
-        "CLEANUP",
-    )
-
-    if missing_students_with_data:
-        add_debug_message(
-            f"⚠️ [MISSING S.]: Found {sorted(missing_students_with_data)} in sync_history, cleanup required",
-            "CLEANUP",
-        )
-        return True
-    else:
-        add_debug_message(
-            "✅ [MISSING S.]: No missing student data found in sync_history, cleanup NOT required",
-            "CLEANUP",
-        )
-        return False
-
-
-def _needs_disabled_students_cleanup(remote_decks):
-    """
-    Checks if disabled students cleanup is necessary.
-
-    SIMPLIFIED LOGIC:
-    Cleanup is needed ONLY if there are students in sync_history
-    that are NOT in enabled_students.
-
-    This correctly detects when a user has disabled a student
-    that was previously synced (and thus has data to be deleted).
-
-    Returns:
-        bool: True if cleanup is required
-    """
-    from .config_manager import get_global_student_config
-    from .config_manager import get_students_with_sync_history
-    from .config_manager import is_auto_remove_disabled_students
-    from .templates_and_definitions import DEFAULT_STUDENT
-
-    add_debug_message(
-        "🔍 CLEANUP: Checking if disabled students cleanup is required...", "CLEANUP"
-    )
-
-    # FIRST CHECK: Auto-removal must be active
-    auto_remove_enabled = is_auto_remove_disabled_students()
-    add_debug_message(
-        f"   📋 Auto-removal is {'ENABLED' if auto_remove_enabled else 'DISABLED'}",
-        "CLEANUP",
-    )
-
-    if not auto_remove_enabled:
-        add_debug_message(
-            "🚫 CLEANUP: Auto-removal disabled, skipping check", "CLEANUP"
-        )
-        return False
-
-    config = get_global_student_config()
-
-    # Get currently enabled students
-    current_enabled = set(config.get("enabled_students", []))
-    add_debug_message(
-        f"   👥 Currently enabled students: {sorted(current_enabled)}", "CLEANUP"
-    )
-
-    # Get students from sync_history (these are students who have data in Anki)
-    sync_history_students = get_students_with_sync_history()
-    add_debug_message(
-        f"   📚 Students in sync_history: {sorted(sync_history_students)}", "CLEANUP"
-    )
-
-    # Filter out missing student placeholders (handled separately)
-    missing_placeholders = {DEFAULT_STUDENT, "[MISSING STUDENTS]", "[MISSING S.]"}
-    real_students_with_data = sync_history_students - missing_placeholders
-    add_debug_message(
-        f"   👤 Real students with data: {sorted(real_students_with_data)}", "CLEANUP"
-    )
-
-    # SIMPLE CHECK: Are there any students with data that are no longer enabled?
-    # This is the ONLY condition that requires cleanup warning
-    students_to_cleanup = real_students_with_data - current_enabled
-
-    if students_to_cleanup:
-        add_debug_message("🔍 CLEANUP: Students detected for cleanup:", "CLEANUP")
-        add_debug_message(
-            f"  • Students with data (sync_history): {sorted(real_students_with_data)}",
-            "CLEANUP",
-        )
-        add_debug_message(
-            f"  • Currently enabled: {sorted(current_enabled)}", "CLEANUP"
-        )
-        add_debug_message(
-            f"  • Students to remove: {sorted(students_to_cleanup)}", "CLEANUP"
-        )
-        add_debug_message("✅ CLEANUP: Cleanup is REQUIRED", "CLEANUP")
-        return True
-    else:
-        add_debug_message(
-            "✅ CLEANUP: No disabled students with data found, cleanup NOT required",
-            "CLEANUP",
-        )
-        return False
-
-
-def _handle_consolidated_confirmation_cleanup(remote_decks):
-    """
-    Shows a single confirmation for both types of cleanup and executes both if confirmed.
-
-    SIMPLIFIED LOGIC:
-    - Uses sync_history as the ONLY source of truth for students with data
-    - Students need cleanup ONLY if they are in sync_history but NOT in enabled_students
-
-    Returns:
-        tuple: (missing_cleanup_result, cleanup_result)
-    """
-    from .config_manager import get_global_student_config
-    from .config_manager import get_students_with_sync_history
-    from .student_manager import cleanup_disabled_students_data
-    from .student_manager import cleanup_missing_students_data
-    from .templates_and_definitions import DEFAULT_STUDENT
-    from .ui.data_removal_confirmation import collect_students_for_removal
-    from .ui.data_removal_confirmation import show_data_removal_confirmation_dialog
-
-    # Missing student placeholders
-    missing_placeholders = {DEFAULT_STUDENT, "[MISSING STUDENTS]", "[MISSING S.]"}
-
-    # Get configuration
-    config = get_global_student_config()
-
-    # Currently enabled students
-    current_enabled = set(config.get("enabled_students", []))
-    add_debug_message(
-        f"   👥 Currently enabled students: {sorted(current_enabled)}", "CLEANUP"
-    )
-
-    # SOURCE: sync_history (ONLY source of truth for students with data)
-    sync_history_students = get_students_with_sync_history()
-    add_debug_message(
-        f"   📚 Students in sync_history: {sorted(sync_history_students)}", "CLEANUP"
-    )
-
-    # Filter out missing student placeholders (handled separately)
-    real_students_with_data = sync_history_students - missing_placeholders
-    add_debug_message(
-        f"   👤 Real students with data: {sorted(real_students_with_data)}", "CLEANUP"
-    )
-
-    # SIMPLE CHECK: Students who have data but are no longer enabled
-    disabled_students_set = real_students_with_data - current_enabled
-    add_debug_message(
-        f"   🎯 Students to cleanup: {sorted(disabled_students_set)}", "CLEANUP"
-    )
-
-    deck_names = [
-        deck_info.get("remote_deck_name", "") for deck_info in remote_decks.values()
-    ]
-    deck_names = [name for name in deck_names if name]
-
-    # Check if [MISSING S.] should be cleaned
-    from .config_manager import is_sync_missing_students_notes
-
-    missing_functionality_disabled = not is_sync_missing_students_notes()
-
-    # Check if there's actually missing student data in sync_history
-    missing_students_in_history = missing_placeholders.intersection(
-        sync_history_students
-    )
-    should_cleanup_missing = missing_functionality_disabled and bool(
-        missing_students_in_history
-    )
-
-    # Collect all students to be removed using centralized function
-    students_to_remove = collect_students_for_removal(
-        disabled_students=list(disabled_students_set),
-        missing_functionality_disabled=should_cleanup_missing,  # Only if there's actual data
-    )
-
-    # If nothing to remove, return without showing dialog
-    if not students_to_remove:
-        return ({}, {})
-
-    # Use centralized dialog for confirmation
-    # Use centralized dialog for confirmation (returns int)
-    result = show_data_removal_confirmation_dialog(
-        students_to_remove=students_to_remove, window_title="⚠️ Confirm Data Cleanup"
-    )
-
-    if result == MessageBox_Yes:
-        add_debug_message("🧹 CLEANUP: User confirmed consolidated cleanup", "CLEANUP")
-        add_debug_message(
-            f"🧹 CLEANUP: Disabled students: {sorted(disabled_students_set)}", "CLEANUP"
-        )
-
-        # Execute both cleanups
-        if should_cleanup_missing:
-            cleanup_missing_students_data(deck_names)
-        if disabled_students_set:
-            cleanup_disabled_students_data(disabled_students_set, deck_names)
-
-        # Return results
-        missing_result = {
-            "missing_cleanup_count": 1 if should_cleanup_missing else 0,
-            "missing_cleanup_message": (
-                "[MISSING S.] data removed" if should_cleanup_missing else ""
+        self._check_cancelled()
+        if renamed := apply_remote_title(self.col, deck.url, title):
+            deck.name = deck.info["local_deck_name"]
+            self._log(f"🏷️ {renamed[0]} → {renamed[1]}: Name updated automatically")
+        return remote_deck
+
+    def _confirm_deletion(self, deck_name: str, count: int, total: int) -> bool:
+        return StyledMessageBox.question(
+            self.dialog,
+            "Many Notes Would Be Deleted",
+            f"{count} of the {total} notes in '{deck_name}' are no longer in the "
+            f"spreadsheet.\n\nDelete them, with their review history?",
+            detailed_text=(
+                "This is right if you removed those rows on purpose.\n\n"
+                "If something went wrong in the spreadsheet, keep the notes, correct "
+                "the spreadsheet and synchronize again."
             ),
-        }
-
-        cleanup_result = {
-            "disabled_students_count": len(disabled_students_set),
-            "disabled_students_names": ", ".join(sorted(disabled_students_set)),
-        }
-
-        add_debug_message("✅ CLEANUP: Consolidated cleanup completed", "CLEANUP")
-        return missing_result, cleanup_result
-
-    else:  # MessageBox_Cancel or any other response
-        add_debug_message(
-            "🛑 CLEANUP: User cancelled consolidated cleanup - ABORTING SYNC", "CLEANUP"
-        )
-        raise SyncAborted("User cancelled data cleanup")
-
-
-def _handle_missing_students_cleanup(remote_decks):
-    """
-    Manages missing student note data cleanup when feature is disabled.
-
-    SIMPLIFIED LOGIC:
-    - Only checks sync_history for missing student placeholders
-    - No Anki scanning needed (sync_history is the source of truth)
-
-    Args:
-        remote_decks (dict): Dictionary of configured remote decks
-
-    Returns:
-        dict: Cleanup statistics or None if no cleanup occurred
-    """
-    from .config_manager import get_students_with_sync_history
-    from .config_manager import is_sync_missing_students_notes
-    from .student_manager import cleanup_missing_students_data
-    from .student_manager import show_missing_cleanup_confirmation_dialog
-    from .templates_and_definitions import DEFAULT_STUDENT
-
-    # All missing student placeholders to check
-    missing_placeholders = {
-        DEFAULT_STUDENT,  # "[MISSING STUDENT]"
-        "[MISSING STUDENTS]",
-        "[MISSING S.]",
-    }
-
-    # If feature is enabled, do nothing
-    if is_sync_missing_students_notes():
-        return None  # Feature enabled, nothing to clean
-
-    # Feature disabled - check if there's missing student data in sync_history
-    add_debug_message(
-        "🔍 CLEANUP: Sync [MISSING S.] is DISABLED, checking for data to clean...",
-        "CLEANUP",
-    )
-
-    # Extract deck_names (needed for cleanup later)
-    deck_names = [
-        deck_info.get("remote_deck_name", "") for deck_info in remote_decks.values()
-    ]
-    deck_names = [name for name in deck_names if name]  # Filter empty names
-
-    # SIMPLE CHECK: Check sync_history for any missing student placeholders
-    sync_history_students = get_students_with_sync_history()
-    missing_students_with_data = missing_placeholders.intersection(
-        sync_history_students
-    )
-
-    add_debug_message(
-        f"   📚 Students in sync_history: {sorted(sync_history_students)}", "CLEANUP"
-    )
-    add_debug_message(
-        f"   🔍 Missing placeholders with data: {sorted(missing_students_with_data)}",
-        "CLEANUP",
-    )
-
-    if not missing_students_with_data:
-        add_debug_message(
-            "✅ CLEANUP: No missing student data found in sync_history", "CLEANUP"
-        )
-        return None
-
-    add_debug_message("⚠️ CLEANUP: [MISSING S.] data found for cleanup", "CLEANUP")
-
-    # Show confirmation dialog
-    # Show confirmation dialog
-    # Now returns int result
-    result = show_missing_cleanup_confirmation_dialog()
-
-    if result == MessageBox_Yes:
-        # User confirmed - execute cleanup
-        add_debug_message(
-            f"🧹 CLEANUP: Starting [MISSING S.] cleanup for decks: {deck_names}",
-            "CLEANUP",
+            yes_text=f"DELETE {count} NOTES",
+            no_text="KEEP NOTES",
+            destructive=True,
         )
 
-        cleanup_missing_students_data(deck_names)
+    # -- after the decks ------------------------------------------------------
 
-        # Simple log of completed cleanup
-        add_debug_message("✅ CLEANUP: [MISSING S.] cleanup completed", "CLEANUP")
-        return {
-            "missing_cleanup_count": 1,
-            "missing_cleanup_message": "[MISSING S.] data removed",
-        }
+    def _finalize(self) -> None:
+        """Tidies up, also after a sync that was cancelled."""
+        self._step("Removing empty subdecks", self._remove_empty_subdecks)
+        self._step("Configuring the deck options", self._apply_deck_options)
+        self._log("🔄 Refreshing interface...")
+        mw.reset()
 
-    else:  # MessageBox_Cancel or any other response
-        add_debug_message(
-            "🛑 CLEANUP: User cancelled [MISSING S.] cleanup - ABORTING SYNC", "CLEANUP"
-        )
-        raise SyncAborted("User cancelled [MISSING S.] cleanup")
+    def _remove_empty_subdecks(self) -> None:
+        self._log("🧹 Cleaning up empty subdecks...")
+        deck_ids = [info.get("local_deck_id") for info in get_remote_decks().values()]
+        anki_ops.remove_empty_subdecks(self.col, deck_ids, keep=deck_ids)
 
-
-def _handle_disabled_students_cleanup(remote_decks):
-    """
-    Manages cleanup of data for students who have been disabled.
-
-    This function:
-    1. Checks if auto-removal is enabled
-    2. Identifies disabled students
-    3. Shows security confirmation
-    4. Removes data if confirmed
-
-    Args:
-        remote_decks (dict): Dictionary of configured remote decks
-
-    Returns:
-        dict: Cleanup statistics or None if no cleanup occurred
-    """
-    from .config_manager import get_global_student_config
-    from .config_manager import is_auto_remove_disabled_students
-    from .student_manager import cleanup_disabled_students_data
-    from .student_manager import get_disabled_students_for_cleanup
-    from .student_manager import show_cleanup_confirmation_dialog
-
-    # Check if auto-removal is enabled
-    if not is_auto_remove_disabled_students():
-        return None  # Auto-removal disabled, nothing to do
-
-    add_debug_message(
-        "🔍 CLEANUP: Auto-removal is ENABLED, checking for disabled students...",
-        "CLEANUP",
-    )
-
-    # Get current configuration
-    config = get_global_student_config()
-    current_enabled = set(config.get("enabled_students", []))
-
-    # IMPROVED LOGIC for [MISSING S.]:
-    # - If [MISSING S.] functionality is active, include in current list
-    # - If functionality was disabled, [MISSING S.] will be detected as "removed"
-    #   and its notes will be cleaned
-    from .config_manager import is_sync_missing_students_notes
-
-    if is_sync_missing_students_notes():
-        current_enabled.add("[MISSING S.]")
-        add_debug_message(
-            "🔍 CLEANUP: [MISSING S.] included in current list (feature active)",
-            "CLEANUP",
-        )
-    else:
-        add_debug_message(
-            "🔍 CLEANUP: [MISSING S.] excluded from current list (feature disabled)",
-            "CLEANUP",
-        )
-        add_debug_message(
-            "          If existing [MISSING S.] notes exist, they will be detected for removal",
-            "CLEANUP",
+    def _apply_deck_options(self) -> None:
+        self._log("⚙️ Configuring deck options...")
+        result = apply_automatic_deck_options_system()
+        self.report.errors.extend(
+            f"Deck options: {error}" for error in result["errors"]
         )
 
-    # Use get_disabled_students_for_cleanup which uses sync_history as source of truth
-    disabled_students = get_disabled_students_for_cleanup(current_enabled)
-
-    if not disabled_students:
-        add_debug_message("✅ CLEANUP: No disabled students detected", "CLEANUP")
-        return None
-
-    add_debug_message(
-        f"⚠️ CLEANUP: Detected {len(disabled_students)} disabled students: {sorted(disabled_students)}",
-        "CLEANUP",
-    )
-
-    # Show confirmation dialog
-    # Show confirmation dialog (returns int)
-    result = show_cleanup_confirmation_dialog(disabled_students)
-
-    if result == MessageBox_Yes:
-        # User confirmed - execute cleanup
-        deck_names = [
-            deck_info.get("remote_deck_name", "") for deck_info in remote_decks.values()
-        ]
-        deck_names = [name for name in deck_names if name]  # Filter empty names
-
-        add_debug_message(
-            f"🧹 CLEANUP: Starting cleanup for decks: {deck_names}", "CLEANUP"
+    def _result_title(self) -> str:
+        report = self.report
+        stats = report.total_stats
+        if report.was_cancelled:
+            title = "🛑 Synchronization Cancelled"
+        elif report.is_complete:
+            title = "✅ Synchronization Complete!"
+        elif report.successful_decks or stats.has_changes() or stats.unchanged:
+            title = "⚠️ Synchronization Completed with Issues"
+        else:
+            title = "❌ Synchronization Failed"
+        return (
+            f"{title}\nResults: {report.successful_decks}/{report.total_decks} decks "
+            f"synchronized without errors."
         )
-
-        cleanup_disabled_students_data(disabled_students, deck_names)
-
-        # Simple log of completed cleanup
-        add_debug_message(
-            f"✅ CLEANUP: Cleanup completed for {len(disabled_students)} students",
-            "CLEANUP",
-        )
-        return {
-            "disabled_students_count": len(disabled_students),
-            "disabled_students_names": ", ".join(sorted(disabled_students)),
-        }
-
-    else:  # MessageBox_Cancel or any other response
-        add_debug_message(
-            "🛑 CLEANUP: User cancelled student cleanup - ABORTING SYNC", "CLEANUP"
-        )
-        raise SyncAborted("User cancelled student cleanup")

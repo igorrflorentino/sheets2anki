@@ -1,11 +1,8 @@
-"""
-Debug Mode Dialog for Sheets2Anki.
-
-This module provides a dialog for managing the debug mode,
-viewing debug logs, and clearing them.
-"""
+"""Turns Debug Mode on and off, and shows its log."""
 
 import os
+from collections.abc import Callable
+from typing import Any
 
 from ..compat import QCheckBox
 from ..compat import QDialog
@@ -16,364 +13,244 @@ from ..compat import QPushButton
 from ..compat import QTextEdit
 from ..compat import QVBoxLayout
 from ..compat import mw
+from ..compat import not_none
+from ..compat import openFolder
 from ..compat import safe_exec_dialog
-from ..config_manager import get_meta
-from ..config_manager import save_meta
 from ..config_manager import set_accumulate_logs
+from ..config_manager import set_debug_enabled
 from ..config_manager import should_accumulate_logs
+from ..debug import add_debug_message
+from ..debug import clear_debug_log
+from ..debug import get_debug_log_path
+from ..debug import is_debug_enabled
+from ..meta_store import MetaStoreError
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
 from ..theme import make_header
-from ..utils import add_debug_message
-from ..utils import clear_debug_log
-from ..utils import get_debug_log_path
-from ..utils import is_debug_enabled
+from ..theme import secondary_button_qss
+from .after_saving import show_settings_not_saved
 
 
 class DebugModeDialog(QDialog):
-    """
-    Dialog for managing debug mode and viewing logs.
+    """Settings of Debug Mode, and a view of the log file."""
 
-    Features:
-    - Toggle debug mode on/off
-    - View the debug log file contents
-    - Clear the debug log file
-    - Auto-refresh log view
-    """
-
-    def __init__(self, parent=None):
+    def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Debug Mode - Sheets2Anki")
         self.setMinimumSize(800, 600)
-        self.resize(900, 650)
+        self.resize(900, 700)
+        self.colors = get_colors()
+        self.setStyleSheet(self._stylesheet() + base_dialog_qss(self.colors))
 
-        self._setup_ui()
-        self._apply_styles()
-        self.setStyleSheet(self.styleSheet() + base_dialog_qss(get_colors()))
-        self._load_debug_status()
-        self._load_log_content()
+        close_button = self._make_button("Close", self.accept)
+        close_button.setDefault(True)
+        close_row = QHBoxLayout()
+        close_row.addStretch()
+        close_row.addWidget(close_button)
 
-    def _setup_ui(self):
-        """Sets up the user interface."""
-        layout = QVBoxLayout()
+        layout = QVBoxLayout(self)
         layout.setSpacing(15)
         layout.setContentsMargins(20, 20, 20, 20)
-
-        # Header banner (consistent with the other dialogs)
         layout.addWidget(
             make_header(
-                get_colors(),
+                self.colors,
                 "Debug Mode Configuration",
                 "Toggle debug logging and view the Sheets2Anki log.",
             )
         )
+        layout.addWidget(self._make_settings())
+        layout.addWidget(self._make_log(), 1)
+        layout.addLayout(close_row)
+        self._show_status()
+        self._show_log()
 
-        # Debug mode toggle section
-        toggle_group = QGroupBox("Debug Mode Status")
-        toggle_layout = QVBoxLayout()
+    # =========================================================================
+    # INTERFACE
+    # =========================================================================
 
-        # Status and checkbox row
-        status_row = QHBoxLayout()
-
-        self.debug_checkbox = QCheckBox("Enable Debug Mode")
-        self.debug_checkbox.setStyleSheet("font-size: 12pt; padding: 8px;")
-        self.debug_checkbox.toggled.connect(self._on_debug_toggled)
-        status_row.addWidget(self.debug_checkbox)
-
-        status_row.addStretch()
-
-        self.status_label = QLabel("")
-        self.status_label.setStyleSheet("font-size: 12pt; padding: 5px;")
-        status_row.addWidget(self.status_label)
-
-        toggle_layout.addLayout(status_row)
-
-        # Accumulate logs checkbox
-        self.accumulate_checkbox = QCheckBox(
-            "Accumulate logs over time (do not clear at each sync)"
-        )
-        self.accumulate_checkbox.setStyleSheet("font-size: 11pt; padding: 5px;")
-        self.accumulate_checkbox.toggled.connect(self._on_accumulate_toggled)
-        toggle_layout.addWidget(self.accumulate_checkbox)
-
-        # Info text
-        info_label = QLabel(
-            "ℹ️ When debug mode is enabled, detailed logs are written to a file. "
-            "This can help diagnose issues but may impact performance slightly."
-        )
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("font-size: 12pt; color: gray; padding: 5px;")
-        toggle_layout.addWidget(info_label)
-
-        toggle_group.setLayout(toggle_layout)
-        layout.addWidget(toggle_group)
-
-        # Log viewer section
-        log_group = QGroupBox("Debug Log")
-        log_layout = QVBoxLayout()
-
-        # Log file path
-        self.path_label = QLabel("")
-        self.path_label.setStyleSheet("font-size: 12pt; color: gray;")
-        self.path_label.setWordWrap(True)
-        log_layout.addWidget(self.path_label)
-
-        # Log content viewer
-        self.log_viewer = QTextEdit()
-        self.log_viewer.setReadOnly(True)
-        self.log_viewer.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
-        log_layout.addWidget(self.log_viewer)
-
-        # Log action buttons
-        log_buttons = QHBoxLayout()
-
-        self.refresh_btn = QPushButton("Refresh")
-        self.refresh_btn.clicked.connect(self._load_log_content)
-        log_buttons.addWidget(self.refresh_btn)
-
-        self.scroll_bottom_btn = QPushButton("Scroll to End")
-        self.scroll_bottom_btn.clicked.connect(self._scroll_to_bottom)
-        log_buttons.addWidget(self.scroll_bottom_btn)
-
-        log_buttons.addStretch()
-
-        self.clear_btn = QPushButton("Clear Log")
-        self.clear_btn.clicked.connect(self._clear_log)
-        log_buttons.addWidget(self.clear_btn)
-
-        self.open_folder_btn = QPushButton("Open Log Folder")
-        self.open_folder_btn.clicked.connect(self._open_log_folder)
-        log_buttons.addWidget(self.open_folder_btn)
-
-        log_layout.addLayout(log_buttons)
-
-        log_group.setLayout(log_layout)
-        layout.addWidget(log_group)
-
-        # Close button
-        close_layout = QHBoxLayout()
-        close_layout.addStretch()
-
-        self.close_btn = QPushButton("Close")
-        self.close_btn.setMinimumWidth(100)
-        self.close_btn.clicked.connect(self.accept)
-        close_layout.addWidget(self.close_btn)
-
-        layout.addLayout(close_layout)
-
-        self.setLayout(layout)
-
-    def _apply_styles(self):
-        """Applies the shared design-system theme."""
-        c = get_colors()
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {c['bg']};
-                color: {c['text']};
-            }}
-            QLabel {{
-                color: {c['text']};
-            }}
-            QGroupBox {{
-                font-weight: bold;
-                color: {c['text']};
-                border: 1px solid {c['border']};
-                border-radius: 6px;
-                margin-top: 12px;
-                padding-top: 10px;
-            }}
-            QGroupBox::title {{
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px;
-            }}
+    def _stylesheet(self) -> str:
+        c = self.colors
+        return f"""
+            QDialog {{ background-color: {c['bg']}; }}
+            QLabel, QCheckBox {{ color: {c['text']}; font-size: 12pt; }}
+            QLabel#hint {{ color: {c['text_secondary']}; font-size: 11pt; }}
+            QCheckBox {{ spacing: 8px; padding: 4px; }}
+            QCheckBox::indicator {{ width: 18px; height: 18px; }}
             QTextEdit {{
                 background-color: {c['bg']};
                 color: {c['text']};
                 border: 1px solid {c['border']};
                 border-radius: 4px;
                 font-family: 'Monaco', 'Consolas', 'Courier New', monospace;
-                font-size: 12pt;
+                font-size: 11pt;
                 padding: 8px;
             }}
-            QPushButton {{
-                background-color: {c['button_bg']};
-                color: {c['text']};
-                border: 1px solid {c['border']};
-                border-radius: 6px;
-                padding: 8px 16px;
-                font-size: 12pt;
-            }}
-            QPushButton:hover {{
-                background-color: {c['button_hover']};
-                border-color: {c['text_secondary']};
-            }}
-            QPushButton:pressed {{
-                background-color: {c['border']};
-            }}
-            QCheckBox {{
-                spacing: 8px;
-                color: {c['text']};
-            }}
-            QCheckBox::indicator {{
-                width: 18px;
-                height: 18px;
-            }}
-            """)
+        """
 
-    def _load_debug_status(self):
-        """Loads the current debug mode status."""
-        try:
-            debug_enabled = is_debug_enabled()
-            self.debug_checkbox.setChecked(debug_enabled)
-            self._update_status_display(debug_enabled)
+    def _make_button(self, text: str, function: Callable[[], Any]) -> QPushButton:
+        button = QPushButton(text)
+        button.setStyleSheet(secondary_button_qss(self.colors))
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _: function())
+        return button
 
-            accumulate_enabled = should_accumulate_logs()
-            self.accumulate_checkbox.setChecked(accumulate_enabled)
-        except Exception as e:
-            self.status_label.setText(f"⚠️ Error loading status: {e}")
+    @staticmethod
+    def _make_hint(text: str = "") -> QLabel:
+        label = QLabel(text)
+        label.setObjectName("hint")
+        label.setWordWrap(True)
+        return label
 
-    def _update_status_display(self, enabled: bool):
-        """Updates the status display."""
-        c = get_colors()
-        if enabled:
-            self.status_label.setText("✅ Debug mode is ACTIVE")
-            self.status_label.setStyleSheet(
-                f"font-size: 12pt; padding: 5px; color: {c['accent_success']};"
-                " font-weight: bold;"
+    def _make_settings(self) -> QGroupBox:
+        self.debug_checkbox = QCheckBox("Enable Debug Mode")
+        self.debug_checkbox.setChecked(is_debug_enabled())
+        self.debug_checkbox.clicked.connect(lambda _: self._save_debug_mode())
+        self.status_label = QLabel()
+        self.accumulate_checkbox = QCheckBox(
+            "Accumulate logs over time (do not clear at each sync)"
+        )
+        self.accumulate_checkbox.setChecked(should_accumulate_logs())
+        self.accumulate_checkbox.clicked.connect(lambda _: self._save_accumulation())
+
+        group = QGroupBox("Debug Mode Status")
+        layout = QVBoxLayout(group)
+        row = QHBoxLayout()
+        row.addWidget(self.debug_checkbox)
+        row.addStretch()
+        row.addWidget(self.status_label)
+        layout.addLayout(row)
+        layout.addWidget(self.accumulate_checkbox)
+        layout.addWidget(
+            self._make_hint(
+                "ℹ️ When debug mode is enabled, detailed logs are written to a file. "
+                "This can help diagnose issues but may impact performance slightly."
             )
-        else:
-            self.status_label.setText("⭕ Debug mode is INACTIVE")
-            self.status_label.setStyleSheet(
-                f"font-size: 12pt; padding: 5px; color: {c['text_muted']};"
+        )
+        return group
+
+    def _make_log(self) -> QGroupBox:
+        self.path_label = self._make_hint()
+        self.log_viewer = QTextEdit()
+        self.log_viewer.setReadOnly(True)
+        self.log_viewer.setAcceptRichText(False)
+        self.log_viewer.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+
+        group = QGroupBox("Debug Log")
+        layout = QVBoxLayout(group)
+        layout.addWidget(self.path_label)
+        layout.addWidget(self.log_viewer, 1)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._make_button("Refresh", self._show_log))
+        buttons.addWidget(self._make_button("Scroll to End", self._scroll_to_end))
+        buttons.addStretch()
+        buttons.addWidget(self._make_button("Clear Log", self._clear_log))
+        buttons.addWidget(self._make_button("Open Log Folder", self._open_folder))
+        layout.addLayout(buttons)
+        return group
+
+    # =========================================================================
+    # SETTINGS
+    # =========================================================================
+
+    def _show_status(self) -> None:
+        text, color = (
+            ("✅ Debug mode is ACTIVE", "accent_success")
+            if self.debug_checkbox.isChecked()
+            else ("⭕ Debug mode is INACTIVE", "text_secondary")
+        )
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(f"color: {self.colors[color]};")
+
+    def _save_debug_mode(self) -> None:
+        if self._save(set_debug_enabled, self.debug_checkbox):
+            self._show_status()
+            add_debug_message("🔧 Debug mode ENABLED by user")  # if it is
+            self._show_log()
+
+    def _save_accumulation(self) -> None:
+        self._save(set_accumulate_logs, self.accumulate_checkbox)
+
+    def _save(self, function: Callable[[bool], None], checkbox: QCheckBox) -> bool:
+        """Stores the state of a checkbox. If that fails, it goes back."""
+        try:
+            function(checkbox.isChecked())
+            return True
+        except MetaStoreError:
+            checkbox.setChecked(not checkbox.isChecked())
+            show_settings_not_saved(self)
+            return False
+
+    # =========================================================================
+    # LOG
+    # =========================================================================
+
+    def _show_log(self) -> None:
+        path = get_debug_log_path()
+        self.path_label.setText(f"📄 Log file: {path}")
+        scroll_bar = not_none(self.log_viewer.verticalScrollBar())
+        position = scroll_bar.value()
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        except FileNotFoundError:
+            self.log_viewer.setPlainText(
+                "(Log file does not exist yet. Enable debug mode and perform actions "
+                "to generate logs.)"
             )
-
-    def _on_debug_toggled(self, checked: bool):
-        """Handles debug mode toggle."""
-        try:
-            meta = get_meta()
-            if "config" not in meta:
-                meta["config"] = {}
-            meta["config"]["debug"] = checked
-            save_meta(meta)
-
-            self._update_status_display(checked)
-
-            if checked:
-                # Add a message to log when debug is enabled
-                add_debug_message("🔧 Debug mode ENABLED by user", "DEBUG")
-
-        except Exception as e:
-            StyledMessageBox.warning(self, "Error", f"Failed to update debug mode: {e}")
-            # Revert checkbox state
-            self.debug_checkbox.setChecked(not checked)
-
-    def _on_accumulate_toggled(self, checked: bool):
-        """Handles accumulate logs toggle."""
-        try:
-            set_accumulate_logs(checked)
-            if checked:
-                add_debug_message("📝 Log accumulation ENABLED", "DEBUG")
-            else:
-                add_debug_message(
-                    "📝 Log accumulation DISABLED (clear at each sync)", "DEBUG"
-                )
-        except Exception as e:
-            StyledMessageBox.warning(
-                self, "Error", f"Failed to update log accumulation setting: {e}"
-            )
-            # Revert checkbox state
-            self.accumulate_checkbox.setChecked(not checked)
-
-    def _load_log_content(self):
-        """Loads and displays the debug log content."""
-        try:
-            log_path = get_debug_log_path()
-            self.path_label.setText(f"📄 Log file: {log_path}")
-
-            if os.path.exists(log_path):
-                with open(log_path, encoding="utf-8") as f:
-                    content = f.read()
-
-                if content.strip():
-                    self.log_viewer.setPlainText(content)
-                    # Get file size info
-                    file_size = os.path.getsize(log_path)
-                    line_count = content.count("\n")
-                    self.path_label.setText(
-                        f"📄 Log file: {log_path}\n"
-                        f"📊 Size: {self._format_file_size(file_size)} | Lines: {line_count}"
-                    )
-                else:
-                    self.log_viewer.setPlainText("(Log file is empty)")
-            else:
-                self.log_viewer.setPlainText(
-                    "(Log file does not exist yet. Enable debug mode and perform actions to generate logs.)"
-                )
-
-        except Exception as e:
+            return
+        except OSError as e:
             self.log_viewer.setPlainText(f"Error loading log file:\n{e}")
+            return
+        self.log_viewer.setPlainText(content if content.strip() else "(Log is empty)")
+        scroll_bar.setValue(position)
+        size = _readable_size(os.path.getsize(path))
+        self.path_label.setText(
+            f"📄 Log file: {path}\n📊 Size: {size} | Lines: {len(content.splitlines())}"
+        )
 
-    def _format_file_size(self, size_bytes: int) -> str:
-        """Formats file size in a human-readable format."""
-        if size_bytes < 1024:
-            return f"{size_bytes} bytes"
-        elif size_bytes < 1024 * 1024:
-            return f"{size_bytes / 1024:.1f} KB"
-        else:
-            return f"{size_bytes / (1024 * 1024):.1f} MB"
+    def _scroll_to_end(self) -> None:
+        scroll_bar = not_none(self.log_viewer.verticalScrollBar())
+        scroll_bar.setValue(scroll_bar.maximum())
 
-    def _scroll_to_bottom(self):
-        """Scrolls the log viewer to the bottom."""
-        scrollbar = self.log_viewer.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
-
-    def _clear_log(self):
-        """Clears the debug log file after confirmation."""
-        if StyledMessageBox.question(
+    def _clear_log(self) -> None:
+        if not StyledMessageBox.question(
             self,
             "Clear Debug Log",
             "Are you sure you want to clear the debug log?",
-            detailed_text="This will delete all logged messages. This action cannot be undone.",
+            detailed_text="This will delete all logged messages. "
+            "This action cannot be undone.",
             yes_text="Clear Log",
             no_text="Cancel",
             destructive=True,
         ):
-            try:
-                clear_debug_log()
-                self._load_log_content()
-                StyledMessageBox.information(
-                    self, "Log Cleared", "The debug log has been cleared successfully."
-                )
-            except Exception as e:
-                StyledMessageBox.warning(self, "Error", f"Failed to clear log: {e}")
+            return
+        cleared = clear_debug_log()
+        self._show_log()
+        if cleared:
+            StyledMessageBox.success(
+                self, "Log Cleared", "The debug log has been cleared successfully."
+            )
+        else:
+            StyledMessageBox.critical(
+                self,
+                "Log Not Cleared",
+                "The log file could not be deleted. It may be open in another program.",
+            )
 
-    def _open_log_folder(self):
-        """Opens the folder containing the log file."""
-        try:
-            import platform
-            import subprocess
-
-            log_path = get_debug_log_path()
-            folder_path = os.path.dirname(log_path)
-
-            if platform.system() == "Darwin":  # macOS
-                subprocess.run(["open", folder_path])
-            elif platform.system() == "Windows":
-                subprocess.run(["explorer", folder_path])
-            else:  # Linux
-                subprocess.run(["xdg-open", folder_path])
-
-        except Exception as e:
-            StyledMessageBox.warning(self, "Error", f"Failed to open folder: {e}")
+    @staticmethod
+    def _open_folder() -> None:
+        openFolder(os.path.dirname(get_debug_log_path()))
 
 
-def show_debug_mode_dialog():
-    """
-    Shows the debug mode configuration dialog.
+def _readable_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} bytes"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
 
-    This is the main entry point for the debug mode feature.
-    """
-    dialog = DebugModeDialog(mw)
-    safe_exec_dialog(dialog)
+
+def show_debug_mode_dialog() -> None:
+    """Shows the dialog."""
+    safe_exec_dialog(DebugModeDialog(mw))

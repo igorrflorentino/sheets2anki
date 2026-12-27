@@ -1,0 +1,644 @@
+"""The whole synchronization, from the selected decks to the summary."""
+
+import os
+import threading
+
+import pytest
+from aqt.qt import QApplication
+from aqt.qt import QTimer
+
+from src import config_manager as cm
+from src import sync
+from src.anki_ops import own_deck
+from src.image_processor import ImageProcessorError
+from src.note_sync import NoteSync
+from src.sheet_url import RemoteDeckError
+from src.sync import syncDecks
+from src.ui.sync_progress_dialog import SyncProgressDialog
+
+pytestmark = pytest.mark.integration
+
+HEADERS = ("ID", "QUESTION", "ANSWER", "SYNC", "STUDENTS")
+
+
+@pytest.fixture
+def publish(web):
+    """Publishes a spreadsheet: ``publish("SHEET1", ("1", "q", "a"))``."""
+
+    def sheet(sheet_id, *rows, title=None):
+        defaults = ("", "", "", "true", "")
+        full = [[*row, *defaults[len(row) :]] for row in rows]
+        return web.sheet(sheet_id, [HEADERS, *full], title)
+
+    return sheet
+
+
+@pytest.fixture
+def log(monkeypatch):
+    """The messages of the progress window."""
+    messages = []
+    original = SyncProgressDialog.log
+
+    def record(dialog, message):
+        messages.append(message)
+        original(dialog, message)
+
+    monkeypatch.setattr(SyncProgressDialog, "log", record)
+    return messages
+
+
+@pytest.fixture
+def backups():
+    """The names of the automatic backups."""
+
+    def names():
+        folder = cm.get_auto_backup_directory()
+        return sorted(name for name in os.listdir(folder) if "_auto_" in name)
+
+    return names
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """Answers yes/no questions with a queued reply, and records them."""
+
+    class Questions(list):
+        replies = []
+
+        def reply(self, *answers):
+            self.replies = [*answers]
+
+    questions = Questions()
+
+    def question(_parent, title, text, detailed_text="", **_):
+        questions.append(f"{title}\n{text}\n{detailed_text}")
+        answer = questions.replies.pop(0)
+        return answer() if callable(answer) else answer
+
+    monkeypatch.setattr("src.styled_messages.StyledMessageBox.question", question)
+    return questions
+
+
+def progress_dialog() -> SyncProgressDialog:
+    """The progress window that is open right now."""
+    return next(
+        widget
+        for widget in QApplication.topLevelWidgets()
+        if isinstance(widget, SyncProgressDialog) and widget.isVisible()
+    )
+
+
+# =============================================================================
+# WHICH DECKS
+# =============================================================================
+
+
+class TestSelection:
+    def test_all_decks_by_default(self, connect, publish, mw, dialogs):
+        first, second = connect("SHEET1", "Biology"), connect("SHEET2", "Physics")
+        publish("SHEET1", ("1", "q1", "a"))
+        publish("SHEET2", ("1", "q1", "a"), ("2", "q2", "a"))
+
+        report = syncDecks()
+
+        assert report.is_complete
+        assert (report.successful_decks, report.total_decks) == (2, 2)
+        assert report.total_stats.created == 3
+        assert [r.was_new_deck for r in report.deck_results] == [True, True]
+        assert (len(first.notes()), len(second.notes())) == (1, 2)
+        assert first.info["last_sync"] and first.info["sync_count"] == 1
+        mw.reset.assert_called_once()
+        assert "✅ Synchronization Complete!" in dialogs.texts[0]
+        assert "2/2 decks synchronized without errors" in dialogs.texts[0]
+        assert "Completed Successfully" in dialogs.texts[1]
+        assert not any(dialog.isVisible() for dialog in dialogs.shown)
+
+    def test_the_selected_links(self, connect, publish):
+        first, second = connect("SHEET1", "Biology"), connect("SHEET2", "Physics")
+        publish("SHEET1", ("1", "q", "a"))
+        publish("SHEET2", ("1", "q", "a"))
+
+        # Links win over names, and the same deck is synchronized only once.
+        report = syncDecks(
+            ["Sheets2Anki::Biology"], [second.url, second.url.replace("/edit", "/view")]
+        )
+
+        assert [result.deck_key for result in report.deck_results] == ["SHEET2"]
+        assert first.notes() == {}
+
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Biology", "My biology"])
+    def test_the_selected_names(self, col, connect, publish, name):
+        deck = connect("SHEET1", "Biology")
+        connect("SHEET2", "Physics")
+        publish("SHEET1", ("1", "q", "a"))
+        # The stored name is the old one until the next sync.
+        col.decks.rename(col.decks.get(deck.deck_id), "My biology")
+
+        report = syncDecks([name])
+
+        assert [result.deck_key for result in report.deck_results] == ["SHEET1"]
+        assert deck.info["local_deck_name"] == "My biology"
+
+    def test_unknown_decks(self, connect, web, dialogs):
+        connect()
+
+        assert syncDecks(["Nope", "Nada"]) is None
+        assert "None of the selected decks were found" in dialogs.text
+        assert "Selected decks: Nope, Nada" in dialogs.text
+        assert syncDecks(selected_deck_urls=[web.url("OTHER")]) is None
+        assert syncDecks(selected_deck_urls=[]) is None
+        assert len(dialogs.shown) == 3
+        assert web.requests == []
+
+    def test_no_connected_decks(self, col, dialogs):
+        assert syncDecks() is None
+        assert "No remote decks configured" in dialogs.text
+
+    def test_no_open_collection(self, dialogs):
+        assert syncDecks() is None
+        assert "Anki is not ready" in dialogs.text
+
+    def test_a_second_sync_during_the_first(self, connect, publish, dialogs):
+        connect()
+        publish("SHEET1", ("1", "q", "a"))
+        inner = []
+        dialogs.answer(lambda _dialog: inner.append(syncDecks()))
+
+        assert syncDecks() is not None
+        assert inner == [None]
+        assert syncDecks() is not None
+
+
+# =============================================================================
+# DECKS
+# =============================================================================
+
+
+class TestDecks:
+    def test_one_failure_does_not_stop_the_others(self, connect, publish, log, dialogs):
+        gone, fine = connect("GONE", "Biology"), connect("SHEET2", "Physics")
+        publish("SHEET2", ("1", "q", "a"))
+
+        report = syncDecks()
+
+        failed, synchronized = report.deck_results
+        assert not failed.success and synchronized.success
+        assert failed.error_message == "Synchronization failed"
+        assert "does not exist" in failed.stats.error_details[0]
+        assert (report.successful_decks, report.error_count) == (1, 1)
+        assert gone.info["last_sync"] is None
+        assert len(fine.notes()) == 1
+        assert any(m.startswith("❌ Sheets2Anki::Biology: Sync failed") for m in log)
+        assert "Synchronization Completed with Issues" in dialogs.texts[0]
+        assert "1/2 decks" in dialogs.texts[0]
+
+    def test_everything_failed(self, connect, dialogs):
+        connect()
+
+        assert not syncDecks().is_complete
+        assert "❌ Synchronization Failed" in dialogs.texts[0]
+
+    def test_an_unexpected_error(self, connect, publish, log, monkeypatch):
+        connect()
+        publish("SHEET1", ("1", "q", "a"))
+        monkeypatch.setattr(NoteSync, "run", lambda self: 1 / 0)
+
+        [result] = syncDecks().deck_results
+
+        assert not result.success
+        assert "ZeroDivisionError" in result.stats.error_details[0]
+        assert any("🔥 Sheets2Anki::Biology: Unexpected error" in m for m in log)
+
+    def test_a_row_with_an_error(self, connect, publish, log):
+        deck = connect()
+        publish("SHEET1", ("1", "q1", "a"), ("1", "q2", "a"), ("2", "q3", "a"))
+
+        report = syncDecks()
+
+        [result] = report.deck_results
+        assert result.error_message == "Finished with errors"
+        assert report.successful_decks == 0
+        assert len(deck.notes()) == 2
+        assert deck.info["last_sync"], "The rest of the deck was synchronized."
+        assert "⚠️ Sheets2Anki::Biology: Finished with 1 error(s)" in log
+
+    def test_a_renamed_spreadsheet(self, col, connect, publish, log):
+        deck = connect("SHEET1", "Biology")
+        publish("SHEET1", ("1", "q", "a"), title="Zoology")
+
+        [result] = syncDecks().deck_results
+
+        assert result.deck_name == "Sheets2Anki::Zoology"
+        assert col.decks.name(deck.deck_id) == "Sheets2Anki::Zoology"
+        assert "🏷️ Biology → Zoology: Name updated automatically" in log
+
+    def test_an_unreadable_title_changes_nothing(self, col, connect, publish):
+        deck = connect("SHEET1", "Biology")
+        publish("SHEET1", ("1", "q", "a"))
+
+        syncDecks()
+
+        assert col.decks.name(deck.deck_id) == "Sheets2Anki::Biology"
+        assert deck.info["remote_deck_name"] == "Biology"
+
+    def test_a_deck_deleted_in_anki(self, col, connect, publish, add_basic, log):
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+        add_basic("Default")
+        col.decks.remove([deck.deck_id])
+
+        assert syncDecks().is_complete
+
+        assert own_deck(col, deck.deck_id)["name"] == "Sheets2Anki::Biology"
+        assert len(deck.notes()) == 1
+        assert col.decks.card_count(1, include_subdecks=False) == 1
+        assert "♻️ Recreating deck: 'Sheets2Anki::Biology'" in log
+
+    def test_syncing_again_changes_nothing(self, connect, publish, study):
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+        syncDecks()
+        card = study(deck.notes()["[MISSING_STUDENT]_1"])
+
+        report = syncDecks()
+
+        assert not report.total_stats.has_changes()
+        assert report.total_stats.unchanged == 1
+        assert not report.deck_results[0].was_new_deck
+        assert deck.notes()["[MISSING_STUDENT]_1"].cards()[0].ivl == card.ivl
+
+    def test_empty_subdecks_go_and_options_are_applied(self, col, connect, publish):
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+        col.decks.id("Sheets2Anki::Biology::Old::Empty")
+
+        syncDecks()
+
+        names = [entry.name for entry in col.decks.all_names_and_ids()]
+        assert not any("Old" in name for name in names)
+        options = col.decks.config_dict_for_deck_id(deck.deck_id)["name"]
+        assert options == "Sheets2Anki - Default Options"
+
+    def test_the_bar_only_moves_forward(self, connect, publish, monkeypatch):
+        connect("SHEET1", "Biology")
+        connect("SHEET2", "Physics")
+        rows = [(str(n), "q", "a") for n in range(150)]
+        publish("SHEET1", *rows)
+        publish("SHEET2", *rows)
+        values = []
+        original = SyncProgressDialog.set_value
+
+        def record(dialog, value):
+            values.append((value, dialog.bar.maximum()))
+            original(dialog, value)
+
+        monkeypatch.setattr(SyncProgressDialog, "set_value", record)
+
+        syncDecks()
+
+        assert values == sorted(values)
+        assert values[-1] == (300, 300)
+        # At most one step per percent, not one per note: repainting takes time too.
+        assert len(values) < 210
+
+
+class TestMassDeletion:
+    @pytest.fixture
+    def deck(self, connect, publish):
+        deck = connect()
+        publish("SHEET1", *[(str(n), "q", "a") for n in range(12)])
+        syncDecks()
+        publish("SHEET1", ("1", "q", "a"))
+        return deck
+
+    def test_keeping_the_notes(self, deck, asked):
+        asked.reply(False)
+
+        report = syncDecks()
+
+        assert "11 of the 12 notes in 'Sheets2Anki::Biology'" in asked[0]
+        assert len(deck.notes()) == 12
+        assert "They were kept" in report.deck_results[0].stats.warnings[0]
+        assert report.is_complete
+
+    def test_deleting_them(self, deck, asked):
+        asked.reply(True)
+
+        assert syncDecks().total_stats.deleted == 11
+        assert len(deck.notes()) == 1
+
+
+# =============================================================================
+# STEPS AROUND THE DECKS
+# =============================================================================
+
+
+class TestDisabledStudents:
+    @pytest.fixture
+    def deck(self, connect, publish, students):
+        students("Ana", "Bia", auto_remove_disabled_students=True)
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a", "true", "Ana, Bia"))
+        syncDecks()
+        students("Ana")
+        return deck
+
+    def test_declining_changes_nothing(self, deck, asked, backups, web, mw, dialogs):
+        asked.reply(False)
+        before = len(backups()), len(web.requests), len(dialogs.shown)
+        mw.reset.reset_mock()
+
+        assert syncDecks() is None
+
+        assert "• Bia (1 note)" in asked[0]
+        assert set(deck.notes()) == {"Ana_1", "Bia_1"}
+        assert (len(backups()), len(web.requests), len(dialogs.shown)) == before
+        mw.reset.assert_not_called()
+        assert "Bia" in cm.get_students_with_sync_history()
+
+    def test_accepting(self, col, deck, asked, log):
+        asked.reply(True)
+
+        report = syncDecks()
+
+        assert set(deck.notes()) == {"Ana_1"}
+        assert report.notices == ["Removed 1 note(s) of disabled students: Bia"]
+        assert "🧹 Removed data for 1 disabled student(s)" in log
+        assert cm.get_students_with_sync_history() == {"Ana"}
+        names = [entry.name for entry in col.decks.all_names_and_ids()]
+        assert not any("Bia" in name for name in names)
+        # Nothing is left to ask about.
+        assert syncDecks().notices == []
+
+    def test_a_student_without_notes_is_forgotten(self, col, deck, asked):
+        col.remove_notes([deck.notes()["Bia_1"].id])
+
+        assert syncDecks().notices == []
+        assert asked == []
+        assert cm.get_students_with_sync_history() == {"Ana"}
+
+
+class TestBackup:
+    @pytest.fixture
+    def deck(self, connect, publish):
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+        return deck
+
+    def test_before_every_sync(self, deck, backups, log):
+        syncDecks()
+
+        assert len(backups()) == 1
+        assert "✅ Automatic backup created" in log
+
+    def test_turned_off(self, deck, backups, log):
+        cm.set_auto_backup_config(enabled=False)
+
+        syncDecks()
+
+        assert backups() == []
+        assert not any("backup" in message for message in log)
+
+    @pytest.fixture
+    def broken_folder(self, tmp_path):
+        (tmp_path / "file").write_text("not a folder")
+        cm.set_auto_backup_config(directory=str(tmp_path / "file" / "backups"))
+
+    def test_a_failure_can_stop_the_sync(self, deck, broken_folder, asked, web, mw):
+        asked.reply(False)
+
+        assert syncDecks() is None
+
+        assert "The automatic backup could not be created" in asked[0]
+        assert web.requests == []
+        assert deck.notes() == {}
+        mw.reset.assert_not_called()
+
+    def test_going_on_without_it(self, deck, broken_folder, asked, dialogs):
+        asked.reply(True)
+
+        report = syncDecks()
+
+        assert len(deck.notes()) == 1
+        assert report.successful_decks == 1 and not report.is_complete
+        assert report.errors[0].startswith("Automatic backup: ")
+        assert "Synchronization Completed with Issues" in dialogs.texts[0]
+
+
+class TestFailingSteps:
+    def test_the_sync_goes_on(self, connect, publish, monkeypatch, log):
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+
+        def fail(*_, **__):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(sync, "update_existing_note_type_templates", fail)
+        monkeypatch.setattr(sync.anki_ops, "remove_empty_subdecks", fail)
+
+        report = syncDecks()
+
+        assert report.errors == [
+            "Updating the card templates: boom",
+            "Removing empty subdecks: boom",
+        ]
+        assert "⚠️ Removing empty subdecks failed (continuing...)" in log
+        assert len(deck.notes()) == 1
+
+    def test_errors_of_single_items(self, connect, publish, monkeypatch):
+        connect()
+        publish("SHEET1", ("1", "q", "a"))
+        monkeypatch.setattr(
+            sync, "update_existing_note_type_templates", lambda _: (0, ["Type: bad"])
+        )
+        monkeypatch.setattr(
+            sync, "apply_automatic_deck_options_system", lambda: {"errors": ["Deck: x"]}
+        )
+
+        assert syncDecks().errors == ["Type: bad", "Deck options: Deck: x"]
+
+
+class TestImages:
+    @pytest.fixture
+    def deck(self, connect, publish):
+        cm.set_image_processor_config(enabled=True)
+        deck = connect()
+        cm.update_deck_info(deck.key, sheet_gid="7")
+        publish("SHEET1", ("1", "q", "a"))
+        return deck
+
+    def test_before_the_download(self, deck, web, monkeypatch, log):
+        calls = []
+
+        def process(url, gid, is_cancelled):
+            calls.append((url, gid, is_cancelled(), len(web.requests)))
+            return "3 images processed"
+
+        monkeypatch.setattr(sync, "process_images", process)
+
+        assert syncDecks().is_complete
+        assert calls == [(deck.url, "7", False, 0)]
+        assert "📸 Sheets2Anki::Biology: 3 images processed" in log
+
+    def test_a_failure_is_a_warning(self, deck, monkeypatch):
+        def fail(*_):
+            raise ImageProcessorError("No key.")
+
+        monkeypatch.setattr(sync, "process_images", fail)
+
+        report = syncDecks()
+
+        assert report.is_complete
+        assert len(deck.notes()) == 1
+        assert report.deck_results[0].stats.warnings == [
+            "Not all images were processed. No key."
+        ]
+
+    def test_turned_off(self, deck, monkeypatch):
+        cm.set_image_processor_config(enabled=False)
+        monkeypatch.setattr(sync, "process_images", lambda *_: pytest.fail("called"))
+
+        assert syncDecks().is_complete
+
+
+# =============================================================================
+# CANCELLING
+# =============================================================================
+
+
+class TestCancelling:
+    @pytest.fixture
+    def decks(self, connect, publish):
+        publish("SHEET1", ("1", "q", "a"))
+        publish("SHEET2", *[(str(n), "q", "a") for n in range(50)])
+        publish("SHEET3", ("1", "q", "a"))
+        names = (("SHEET1", "One"), ("SHEET2", "Two"), ("SHEET3", "Three"))
+        return [connect(sheet_id, name) for sheet_id, name in names]
+
+    def test_during_a_download(self, decks, mw, monkeypatch, dialogs, log):
+        cm.set_ankiweb_sync_config("sync")
+        released = threading.Event()
+        original_download = sync._download
+        original_log = SyncProgressDialog.log
+
+        def download(settings):
+            if "SHEET2" in settings["url"]:
+                released.wait(10)
+            return original_download(settings)
+
+        def click_cancel(dialog, message):
+            original_log(dialog, message)
+            if message == "📥 Sheets2Anki::Two: Downloading data...":
+                QTimer.singleShot(0, dialog.button.click)
+
+        monkeypatch.setattr(sync, "_download", download)
+        monkeypatch.setattr(SyncProgressDialog, "log", click_cancel)
+
+        report = syncDecks()
+        released.set()
+
+        assert report.was_cancelled
+        first, second = report.deck_results
+        assert first.success and not second.success
+        assert second.error_message.startswith("Cancelled")
+        assert [len(deck.notes()) for deck in decks] == [1, 0, 0]
+        assert decks[1].info["last_sync"] is None
+        assert "🛑 Synchronization Cancelled" in dialogs.texts[0]
+        assert "🔄 Refreshing interface..." in log
+        mw.reset.assert_called_once()
+        mw.on_sync_button_clicked.assert_not_called()
+
+    def test_a_download_that_ends_at_the_same_time(self, decks, monkeypatch):
+        def cancel_and_return(func, *args, **_):
+            progress_dialog().reject()
+            return func(*args)
+
+        monkeypatch.setattr(sync, "run_off_thread", cancel_and_return)
+
+        report = syncDecks()
+
+        assert report.deck_results[0].error_message.startswith("Cancelled")
+        assert decks[0].notes() == {}
+
+    def test_while_notes_are_created(self, decks, monkeypatch):
+        original = SyncProgressDialog.set_value
+
+        def cancel_halfway(dialog, value):
+            original(dialog, value)
+            if value == 150:
+                dialog.reject()
+
+        monkeypatch.setattr(SyncProgressDialog, "set_value", cancel_halfway)
+
+        report = syncDecks()
+
+        assert report.was_cancelled
+        assert report.deck_results[1].stats.created == 25
+        assert report.total_stats.created == 26
+        assert len(decks[1].notes()) == 25
+        monkeypatch.setattr(SyncProgressDialog, "set_value", original)
+        assert syncDecks().total_stats.created == 26
+        assert len(decks[1].notes()) == 50
+
+    def test_before_the_first_deck(self, decks, monkeypatch):
+        monkeypatch.setattr(
+            sync,
+            "update_existing_note_type_templates",
+            lambda _: (progress_dialog().reject(), (0, []))[1],
+        )
+
+        report = syncDecks()
+
+        assert report.was_cancelled
+        assert report.deck_results == []
+        assert [deck.notes() for deck in decks] == [{}, {}, {}]
+
+    def test_anki_closes_meanwhile(self, col, mw, decks, monkeypatch, dialogs):
+        def close(*_, **__):
+            mw.col = None
+            raise RemoteDeckError("The window is gone.")
+
+        monkeypatch.setattr(sync, "run_off_thread", close)
+
+        assert syncDecks() is None
+
+        assert dialogs.shown == []
+        mw.reset.assert_not_called()
+        mw.col = col
+        assert syncDecks() is None
+
+
+# =============================================================================
+# ANKIWEB
+# =============================================================================
+
+
+class TestAnkiWeb:
+    @pytest.fixture
+    def deck(self, col, connect, publish):
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+        syncDecks()
+        # As if the collection had been synchronized with AnkiWeb just now.
+        col.db.execute("update col set scm = 0, ls = 1")
+        return deck
+
+    def test_started_if_configured(self, deck, mw):
+        syncDecks()
+        mw.on_sync_button_clicked.assert_not_called()
+
+        cm.set_ankiweb_sync_config("sync")
+        syncDecks()
+        mw.on_sync_button_clicked.assert_called_once()
+
+    def test_no_notice_without_a_reason(self, deck):
+        assert syncDecks().notices == []
+
+    def test_notice_after_a_change_of_type(self, deck, publish):
+        publish("SHEET1", ("1", "{{c1::q}}", "a"))
+
+        [notice] = syncDecks().notices
+
+        assert "Anki will ask which one to keep" in notice
+        # Only once: the user has not synchronized with AnkiWeb yet.
+        assert syncDecks().notices == []

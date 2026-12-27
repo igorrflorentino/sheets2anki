@@ -1,0 +1,511 @@
+"""The AI buttons of the cards, in the web engine and with the reviewer script of Anki."""
+
+import json
+import urllib.parse
+
+import pytest
+
+from src.card_assets import AI_HELP_BUTTON_HTML
+from src.card_assets import AI_HELP_CSS
+from src.card_assets import AI_HELP_JS_DESKTOP
+from src.config_manager import set_ai_assistance_config
+
+pytestmark = pytest.mark.integration
+
+MARKED_URL = "https://cdn.jsdelivr.net/npm/marked@9.1.6/marked.min.js"
+WINDOW = "#ai-help-modal"
+BODY = "#ai-help-modal-body"
+QUESTION = "#ai-ask-textarea"
+
+
+def back(text: str) -> str:
+    """The back of a simple card."""
+    return f"{AI_HELP_CSS}<div>{text}</div>{AI_HELP_BUTTON_HTML}{AI_HELP_JS_DESKTOP}"
+
+
+@pytest.fixture
+def page(card_page):
+    """A computer that shows the back of the card "Mitosis"."""
+    page = card_page()
+    page.show_answer(back("Mitosis"))
+    return page
+
+
+def click(page, selector: str) -> None:
+    page.js(f"document.querySelector({json.dumps(selector)}).click()")
+
+
+def is_loading(page, kind: str) -> bool:
+    return page.js(f"document.querySelector('#ai-{kind}-btn.loading') !== null")
+
+
+def open_question(page, text: str) -> None:
+    """Opens the window of AI Ask and types a question."""
+    click(page, "#ai-ask-btn")
+    page.js(f"document.querySelector('{QUESTION}').value = {json.dumps(text)}")
+
+
+def ask(page, question: str) -> None:
+    open_question(page, question)
+    click(page, ".ai-ask-submit")
+
+
+def call(page, function: str, *arguments) -> None:
+    """Calls a function of the card like the add-on, and waits until it is done."""
+    page.js(
+        f"{function}({', '.join(map(json.dumps, arguments))}); window.ready = false;"
+        "(window._sheets2ankiMarked || Promise.resolve())"
+        ".then(function() { window.ready = true; }); 1"
+    )
+    page.wait_for("window.ready")
+
+
+def respond(page, text: str, usage=None, kind="help", content="Mitosis") -> None:
+    request = {"kind": kind, "content": content}
+    call(page, "sheets2ankiAIResponse", text, usage, request)
+
+
+def fail(page, error: str, kind="help", content="Mitosis") -> None:
+    call(page, "sheets2ankiAIError", error, {"kind": kind, "content": content})
+
+
+def shown_html(page, text: str) -> str:
+    """Returns the HTML an answer becomes, with its formulas as they are."""
+    page.js("MathJax.typesetPromise = function() {}; 1")
+    respond(page, text)
+    html = page.js(f"document.querySelector('{BODY}').firstChild.innerHTML")
+    return html.strip()
+
+
+def sent_text(page, index: int = -1) -> str:
+    return urllib.parse.unquote(page.messages[index].partition(":")[2])
+
+
+# =============================================================================
+# WHAT THE AI GETS TO SEE
+# =============================================================================
+
+
+def test_every_card_sends_its_own_text(page):
+    # Regression: the text of the first card was sent for all cards that followed.
+    click(page, "#ai-help-btn")
+    page.show_question("What is meiosis?")
+    page.show_answer(back("Meiosis"))
+    click(page, "#ai-help-btn")
+
+    assert [sent_text(page, i) for i in (0, 1)] == ["Mitosis", "Meiosis"]
+
+
+def test_an_answer_is_not_sent_back_to_the_ai(page):
+    click(page, "#ai-help-btn")
+    respond(page, "Cells divide.")
+    click(page, "#ai-checker-btn")
+
+    assert sent_text(page) == "Mitosis"
+
+
+def test_a_real_card(connect, card_page):
+    set_ai_assistance_config(enabled=True, model="m", api_key="secret")
+    deck = connect()
+    headers = ("ID", "QUESTION", "ANSWER", "SYNC", "[ ✅ / ❌ ] - SANITY CHECK")
+    deck.sync(("1", "2 + 2", "4 & <b>four</b>", "true", "looks wrong"), headers=headers)
+    card = deck.notes()["[MISSING_STUDENT]_1"].cards()[0]
+    page = card_page()
+
+    page.show_question(card.question())
+    page.show_answer(card.answer())
+    click(page, "#ai-checker-btn")
+
+    text = sent_text(page)
+    assert "2 + 2" in text
+    assert "4 & four" in text
+    # Neither the sanity check nor our own parts: buttons, windows and timer
+    for hidden in ("looks wrong", "Sanity", "AI Help", "AI Ask", "Send", "00:0"):
+        assert hidden not in text
+    # They are only hidden for a moment.
+    for visible in (".sanity-check-container", "#ai-help-btn", "#sheets2anki-timer"):
+        assert page.is_visible(visible)
+
+
+@pytest.mark.parametrize("kind", ["cloze", "reverse"])
+def test_other_kinds_of_cards(kind, connect, card_page):
+    set_ai_assistance_config(enabled=True, model="m", api_key="secret")
+    deck = connect()
+    question = "{{c1::Paris}} is big" if kind == "cloze" else "Capital of France"
+    headers = ("ID", "QUESTION", "ANSWER", "SYNC", "REVERSE")
+    reverse = "Paris is the capital of?" if kind == "reverse" else ""
+    deck.sync(("1", question, "Yes", "true", reverse), headers=headers)
+    notes = [deck._col.get_note(i) for i in deck._col.find_notes("")]
+    card = next(c for n in notes for c in n.cards() if _is_kind(c, kind))
+    page = card_page()
+
+    page.show_answer(card.answer())
+    click(page, "#ai-help-btn")
+
+    assert "Paris" in sent_text(page)
+
+
+def _is_kind(card, kind: str) -> bool:
+    return card.note_type()["name"].lower().endswith(kind)
+
+
+# =============================================================================
+# BUTTONS
+# =============================================================================
+
+
+@pytest.mark.parametrize("kind", ["help", "checker"])
+def test_button(kind, page):
+    click(page, f"#ai-{kind}-btn")
+    click(page, f"#ai-{kind}-btn")  # impatient
+
+    assert page.messages == [f"sheets2anki_ai_{kind}:Mitosis"]
+    assert is_loading(page, kind)
+    assert not page.is_visible(f"#ai-{kind}-btn .btn-text")
+
+
+def test_question(page):
+    assert not page.is_visible(".ai-ask-input-modal")
+
+    ask(page, "  100% sure? ||| 🤔\n")
+    click(page, ".ai-ask-submit")  # impatient
+
+    [message] = page.messages
+    prefix, _, data = message.partition(":")
+    question, content = data.split("|||")
+    assert prefix == "sheets2anki_ai_ask"
+    assert urllib.parse.unquote(question) == "100% sure? ||| 🤔"
+    assert content == "Mitosis"
+    assert is_loading(page, "ask")
+    assert page.js(f"document.querySelector('{QUESTION}').disabled")
+    assert "Sending" in page.text(".ai-ask-submit")
+
+
+def test_an_empty_question_is_not_sent(page):
+    ask(page, " \n ")
+
+    assert page.messages == []
+    assert page.is_visible(".ai-ask-input-modal")
+
+
+def test_closing_the_question_window(page):
+    open_question(page, "Why?")
+    click(page, ".ai-ask-input-content")  # inside
+    assert page.is_visible(".ai-ask-input-modal")
+
+    click(page, ".ai-ask-input-close")
+    assert not page.is_visible(".ai-ask-input-modal")
+
+    click(page, "#ai-ask-btn")
+    click(page, ".ai-ask-input-modal")  # around it
+    assert not page.is_visible(".ai-ask-input-modal")
+    # A slip of the hand does not cost the question.
+    assert page.js(f"document.querySelector('{QUESTION}').value") == "Why?"
+
+
+def test_without_the_add_on_there_are_no_buttons(card_page):
+    page = card_page(on_computer=False)
+
+    page.show_answer(back("Mitosis"))
+
+    assert not page.is_visible("#ai-help-btn")
+
+
+# =============================================================================
+# ANSWERS
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "kind, title",
+    [("help", "🤖 AI Help"), ("ask", "💬 AI Ask"), ("checker", "🔍 AI Checker")],
+)
+def test_answer(kind, title, page):
+    if kind == "ask":
+        ask(page, "Why?")
+    else:
+        click(page, f"#ai-{kind}-btn")
+
+    respond(page, "Because.", kind=kind)
+
+    assert page.is_visible(WINDOW)
+    assert page.text(".ai-help-modal-title") == title
+    assert page.text(BODY).strip() == "Because."
+    assert not is_loading(page, kind)
+    assert not page.is_visible(".ai-ask-input-modal")
+
+
+def test_closing_the_answer(page):
+    respond(page, "Because.")
+    click(page, ".ai-help-modal-content")  # inside
+    assert page.is_visible(WINDOW)
+
+    click(page, ".ai-help-modal-close")
+    assert not page.is_visible(WINDOW)
+
+    respond(page, "Because.")
+    click(page, WINDOW)  # around it
+    assert not page.is_visible(WINDOW)
+
+
+def test_an_answer_starts_at_its_top(page):
+    respond(page, "<p>line</p>" * 500)
+    page.js("document.querySelector('.ai-help-modal-content').scrollTop = 900")
+
+    respond(page, "<p>line</p>" * 500)
+
+    assert page.js("document.querySelector('.ai-help-modal-content').scrollTop") == 0
+
+
+@pytest.mark.parametrize("reply", [respond, fail])
+def test_the_user_moved_on_to_another_card(reply, page):
+    click(page, "#ai-help-btn")
+    page.show_answer(back("Meiosis"))
+    click(page, "#ai-help-btn")
+
+    reply(page, "About mitosis")
+
+    assert not page.is_visible(WINDOW)
+    # That one is still waiting for its own answer.
+    assert is_loading(page, "help")
+
+
+@pytest.mark.parametrize("reply", [respond, fail])
+def test_an_answer_does_not_give_away_the_next_card(reply, page):
+    click(page, "#ai-help-btn")
+    page.show_question("What is mitosis?")
+
+    reply(page, "Cells divide.")
+
+    assert page.text("#qa") == "What is mitosis?"
+
+
+def test_an_answer_leaves_other_requests_alone(page):
+    click(page, "#ai-help-btn")
+    click(page, "#ai-checker-btn")
+    open_question(page, "Why?")
+
+    respond(page, "Because.", kind="help")
+
+    assert is_loading(page, "checker")
+    # The user is still typing.
+    assert page.is_visible(".ai-ask-input-modal")
+    assert page.js(f"document.querySelector('{QUESTION}').value") == "Why?"
+
+
+def test_error(page):
+    ask(page, "Why?")
+
+    fail(page, "API error (401): <b>bad</b> key\nCheck it.", kind="ask")
+
+    assert page.is_visible(WINDOW)
+    assert page.text(BODY) == "⚠️ API error (401): <b>bad</b> key\nCheck it."
+    assert not is_loading(page, "ask")
+    # The question is still there, so it can be sent again ...
+    click(page, "#ai-ask-btn")
+    assert page.js(f"document.querySelector('{QUESTION}').value") == "Why?"
+    click(page, ".ai-ask-submit")
+    assert len(page.messages) == 2
+    # ... and gone once it was answered.
+    respond(page, "Because.", kind="ask")
+    assert page.js(f"document.querySelector('{QUESTION}').value") == ""
+
+
+def test_an_older_add_on_does_not_say_what_it_answers(page):
+    click(page, "#ai-help-btn")
+    ask(page, "Why?")
+
+    call(page, "sheets2ankiAIResponse", "Because.", None)
+
+    assert page.text(".ai-help-modal-title") == "💬 AI Ask"
+    assert page.text(BODY).strip() == "Because."
+    assert not is_loading(page, "ask")
+    assert not is_loading(page, "help")
+
+    call(page, "sheets2ankiAIError", "No key")
+    assert page.text(BODY) == "⚠️ No key"
+
+
+@pytest.mark.parametrize(
+    "usage, lines",
+    [
+        (
+            {"input_tokens": 1200, "output_tokens": 34, "cost": 0.0123, "truncated": 0},
+            ["📊 Tokens: 1234 (1200 in / 34 out)", "💰 Cost: $0.0123"],
+        ),
+        (
+            {"input_tokens": 1, "output_tokens": 2, "cost": 0.0000012},
+            ["📊 Tokens: 3 (1 in / 2 out)", "💰 Cost: $0.000001"],
+        ),
+        # Unknown price: better no cost than a wrong one
+        (
+            {"input_tokens": 1, "output_tokens": 2, "cost": None, "truncated": True},
+            [
+                "⚠️ The answer is incomplete: the model reached its output limit.",
+                "📊 Tokens: 3 (1 in / 2 out)",
+            ],
+        ),
+    ],
+)
+def test_usage(usage, lines, page):
+    respond(page, "Because.", usage)
+
+    assert page.text(".ai-help-usage").split("\n") == lines
+
+
+# =============================================================================
+# HOW ANSWERS LOOK
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "text, html",
+    [
+        ("**bold** and `code`", "<p><strong>bold</strong> and <code>code</code></p>"),
+        ("<h2>Why?</h2>\n<p>So.</p>", "<h2>Why?</h2>\n<p>So.</p>"),
+        # Indented HTML would become a block of code.
+        ("<ul>\n\n    <li>a</li>\n</ul>", "<ul>\n\n<li>a</li>\n</ul>"),
+        ("```html\n<p>So.</p>\n```\n", "<p>So.</p>"),
+        (
+            "```html\n  <p>\n```\nlike this",
+            "<pre><code>  &lt;p&gt;\n</code></pre>\n<p>like this</p>",
+        ),
+        (
+            "|a|b|\n|-|:-:|\n|1|2|",
+            '<table>\n<thead>\n<tr>\n<th>a</th>\n<th align="center">b</th>\n</tr>\n'
+            '</thead>\n<tbody><tr>\n<td>1</td>\n<td align="center">2</td>\n</tr>\n'
+            "</tbody></table>",
+        ),
+    ],
+)
+def test_markdown_and_html(text, html, page):
+    assert shown_html(page, text) == html
+
+
+@pytest.mark.parametrize(
+    "text, html",
+    [
+        ("so $a_1 * b_1$ is", r"<p>so \(a_1 * b_1\) is</p>"),
+        ("$$a_1\n= b_1$$", "<p>\\[a_1\n= b_1\\]</p>"),
+        # Markdown would drop these backslashes.
+        (r"so \(a_1\) is", r"<p>so \(a_1\) is</p>"),
+        (r"\[a_1\]", r"<p>\[a_1\]</p>"),
+        # In HTML these would start a tag or an entity.
+        (r"\(a<b\) and $c&d$", r"<p>\(a&lt;b\) and \(c&amp;d\)</p>"),
+        (r"<p>\(a &lt; b\)</p>", r"<p>\(a &lt; b\)</p>"),
+        # "$1" has a meaning for the JavaScript function that puts formulas back.
+        (r"\(\$1 + \$&\)", r"<p>\(\$1 + \$&amp;\)</p>"),
+        # Not formulas
+        ("$5 and $10, or US$5-$10", "<p>$5 and $10, or US$5-$10</p>"),
+        ("`$a$` and <code>$b$</code>", "<p><code>$a$</code> and <code>$b$</code></p>"),
+        ("```\n$a$\n```", "<pre><code>$a$\n</code></pre>"),
+        (r"\$a and b\$", "<p>$a and b$</p>"),
+    ],
+)
+def test_formulas(text, html, page):
+    assert shown_html(page, text) == html
+
+
+def test_formulas_are_typeset(page):
+    respond(page, r"\(a<b\) and $$c$$ and \(d")
+
+    assert page.js(f"document.querySelectorAll('{BODY} mjx-container').length") == 2
+    assert page.js(f"document.querySelectorAll('{BODY} merror').length") == 0
+
+
+@pytest.mark.parametrize(
+    "text, html",
+    [
+        ("<script>hacked = 1</script>x", "x"),
+        ("<style>* {display: none}</style>x", "x"),
+        ("<img src=x onerror='hacked = 1'>", ""),
+        ("<img src='https://evil.example/?card=Mitosis'>", ""),
+        ("<svg onload='hacked = 1'><text>x</text></svg>", "x"),
+        ("<b onclick='hacked = 1' id='qa' class='ai-help-modal'>x</b>", "<b>x</b>"),
+        ("<iframe srcdoc='<script>top.hacked = 1</script>'></iframe>", ""),
+        ("<form action='https://evil.example'><input>x</form>", "x"),
+        ("<a href='javascript:hacked = 1'>x</a>", "<a>x</a>"),
+        ("<a href='java\nscript:hacked = 1'>x</a>", "<a>x</a>"),
+        ("<a href='data:text/html,x'>x</a>", "<a>x</a>"),
+        ("<a href='//evil.example'>x</a>", "<a>x</a>"),
+        (
+            "<a href='https://ok.example' target='_blank'>x</a>",
+            '<a href="https://ok.example">x</a>',
+        ),
+        (
+            "<b style='color: red; position: fixed; background-image: url(//e.x)'>x</b>",
+            '<b style="color: red;">x</b>',
+        ),
+        # Known ways around filters that work on the text
+        (
+            "<math><mtext><table><mglyph><style><!--</style>"
+            "<img title='--&gt;&lt;img src=1 onerror=hacked=1&gt;'>",
+            "<table></table>",
+        ),
+        ("<noscript><p title='</noscript><img src=x onerror=hacked=1>'>", "<p></p>"),
+    ],
+)
+def test_answers_cannot_do_harm(text, html, page):
+    page.js("var hacked = 0; MathJax.typesetPromise = function() {}; 1")
+    # Not as Markdown, which has its own idea of what is HTML
+    page.js("var marked = {parse: function(text) { return text; }}; 1")
+
+    assert shown_html(page, text) == html
+    assert page.js("hacked") == 0
+    assert page.blocked == []
+
+
+# =============================================================================
+# THE MARKDOWN LIBRARY
+# =============================================================================
+
+
+def test_cards_do_not_wait_for_the_network(page):
+    # Regression: the answer of a card stayed invisible until marked.js was there.
+    assert page.js("loads") == []
+
+    click(page, "#ai-help-btn")
+    click(page, "#ai-checker-btn")
+    respond(page, "**x**")
+
+    assert page.js("loads") == [MARKED_URL]
+    assert page.js(f"document.querySelector('{BODY} strong').innerText") == "x"
+
+
+def test_without_a_connection(card_page):
+    page = card_page(online=False)
+    page.show_answer(back("Mitosis"))
+
+    assert shown_html(page, "**x**\n\ny <i>z</i>") == "**x**\n\ny <i>z</i>"
+    # Markdown has only line breaks, HTML has paragraphs.
+    space = f"getComputedStyle(document.querySelector('{BODY}').firstChild).whiteSpace"
+    assert page.js(space) == "pre-line"
+    assert shown_html(page, "<p>x</p>\n\n<p>y</p>") == "<p>x</p>\n\n<p>y</p>"
+    assert page.js(space) == "normal"
+    # It tried again, and will find it once there is a connection.
+    assert page.js("loads") == [MARKED_URL] * 2
+    page.js("online = true")
+    respond(page, "**x**")
+    assert shown_html(page, "**x**") == "<p><strong>x</strong></p>"
+
+
+def test_slow_connection(page):
+    page.js("""
+        document.head.appendChild = function() {};
+        var timeout = setTimeout, limit;
+        setTimeout = function(f, ms) { limit = ms; return timeout(f, 10); };
+        1""")
+
+    assert shown_html(page, "**x**") == "**x**"
+    assert page.js("limit") == 5000
+
+
+def test_broken_library(page):
+    page.js("var marked = {parse: function() { throw new Error('Oops'); }}; 1")
+    click(page, "#ai-help-btn")
+
+    respond(page, "**x**")
+    page.wait_for(f"document.querySelector('{WINDOW}.show') !== null")
+
+    assert page.text(BODY) == "⚠️ Oops"
+    assert not is_loading(page, "help")

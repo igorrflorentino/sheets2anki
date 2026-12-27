@@ -1,0 +1,195 @@
+"""Deck and note helpers must never reach anything but the decks they were given."""
+
+import pytest
+
+from src import anki_ops
+from src import note_types
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def filtered(col):
+    """Gathers cards in a filtered deck: ``filtered("Cram", "deck:X")``."""
+
+    def build(name, search):
+        deck_id = col.decks.new_filtered(name)
+        config = col.decks.get(deck_id)
+        config["terms"] = [[search, 100, 0]]
+        col.decks.save(config)
+        col.sched.rebuild_filtered_deck(deck_id)
+        return deck_id
+
+    return build
+
+
+def names(col):
+    return {deck.name for deck in col.decks.all_names_and_ids()}
+
+
+class TestLookup:
+    def test_a_missing_deck_is_not_the_default_deck(self, col):
+        """Anki's own lookup returns "Default" for an id that no longer exists."""
+        assert col.decks.get(12345)["name"] == "Default"
+
+        assert anki_ops.get_deck(col, 12345) is None
+        assert anki_ops.get_deck(col, None) is None
+        assert anki_ops.deck_tree_ids(col, 12345) == []
+
+    def test_the_default_deck_is_never_the_add_ons(self, col, add_basic):
+        note = add_basic("Default")
+
+        assert anki_ops.get_deck(col, 1)["name"] == "Default"
+        assert anki_ops.own_deck(col, 1) is None
+        assert anki_ops.own_deck(col, "1") is None
+        assert anki_ops.deck_tree_ids(col, 1) == []
+        assert anki_ops.remove_decks(col, [1, 12345, None]) == 0
+        assert col.get_note(note.id)
+
+    def test_trees_are_found_by_id(self, col):
+        root = col.decks.id("Bio_1")
+        child = col.decks.id("Bio_1::Child")
+        col.decks.id("Bio-1::Other")
+        col.decks.id("Bio_10")
+
+        assert anki_ops.deck_tree_ids(col, root) == [root, child]
+
+    def test_nothing_is_in_no_decks(self, col, add_basic):
+        add_basic("Deck")
+
+        assert anki_ops.note_ids_in_decks(col, []) == []
+        assert anki_ops.card_ids_in_decks(col, []) == []
+        assert anki_ops.note_type_ids_in_decks(col, []) == []
+        assert anki_ops.note_ids_of_types(col, []) == []
+
+
+class TestFilteredDecks:
+    def test_cards_belong_to_their_home_deck(self, col, add_basic, filtered):
+        inside = add_basic("Bio::Child", "inside")
+        outside = add_basic("Other", "outside")
+        cram = filtered("Bio::Cram", "deck:Bio::Child or deck:Other")
+        tree = anki_ops.deck_tree_ids(col, col.decks.id("Bio"))
+        assert cram in tree
+        assert {c.did for n in (inside, outside) for c in n.cards()} == {cram}
+
+        assert anki_ops.note_ids_in_decks(col, tree) == [inside.id]
+        assert anki_ops.card_ids_in_decks(col, tree) == [inside.cards()[0].id]
+        assert anki_ops.note_type_ids_in_decks(col, tree) == [inside.mid]
+        assert anki_ops.home_deck_id(inside.cards()[0]) == col.decks.id("Bio::Child")
+
+    def test_removing_a_deck_sends_visitors_home(self, col, add_basic, filtered):
+        inside = add_basic("Bio::Child", "inside")
+        outside = add_basic("Other", "outside")
+        filtered("Bio::Cram", "deck:Bio::Child or deck:Other")
+        tree = anki_ops.deck_tree_ids(col, col.decks.id("Bio"))
+
+        assert anki_ops.remove_decks(col, tree) == 1
+
+        assert col.find_notes("") == [outside.id]
+        assert outside.cards()[0].did == col.decks.id("Other")
+        assert inside.id not in col.find_notes("")
+        assert names(col) == {"Default", "Other"}
+
+    def test_visiting_cards_do_not_survive_their_home(self, col, add_basic, filtered):
+        add_basic("Bio")
+        filtered("Cram", "deck:Bio")
+
+        assert anki_ops.remove_decks(col, [col.decks.id("Bio")]) == 1
+
+        assert col.card_count() == 0
+        assert names(col) == {"Default", "Cram"}
+
+
+class TestRemoval:
+    def test_a_deck_takes_only_its_own_notes(self, col, add_basic):
+        for deck in ("Bio_1", "Bio_1::Child"):
+            add_basic(deck)
+        kept = [add_basic(deck).id for deck in ("Bio-1", "Bio_10", "Default")]
+
+        tree = anki_ops.deck_tree_ids(col, col.decks.id("Bio_1"))
+        assert anki_ops.remove_decks(col, tree) == 2
+
+        assert sorted(col.find_notes("")) == sorted(kept)
+        assert names(col) == {"Default", "Bio-1", "Bio_10"}
+
+    def test_decks_below_that_are_not_listed_stay(self, col, add_basic):
+        add_basic("Bio")
+        add_basic("Bio::Own")
+        kept = add_basic("Bio::Mine::Deep")
+        doomed = [col.decks.id(name) for name in ("Bio::Own", "Bio")]
+
+        assert anki_ops.remove_decks(col, doomed) == 2
+
+        assert col.find_notes("") == [kept.id]
+        assert names(col) == {"Default", "Bio", "Bio::Mine", "Bio::Mine::Deep"}
+
+    def test_a_note_goes_with_its_last_card(self, col):
+        note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+        note["Front"], note["Back"] = "a", "b"
+        col.add_note(note, col.decks.id("Bio"))
+        col.set_deck([note.cards()[1].id], col.decks.id("Mine"))
+
+        assert anki_ops.remove_decks(col, [col.decks.id("Bio")]) == 0
+
+        assert [col.decks.name(card.did) for card in note.cards()] == ["Mine"]
+
+    def test_only_unused_note_types_of_the_add_on_go(self, col, add_basic):
+        unused = note_types.create_model(col, "Sheets2Anki - X - Ana - Basic", "Basic")
+        used = note_types.create_model(col, "Sheets2Anki - X - Bia - Basic", "Basic")
+        note = col.new_note(used)
+        note["ID"] = "Bia_1"
+        col.add_note(note, 1)
+        users = col.models.by_name("Basic")["id"]
+
+        gone = anki_ops.remove_unused_note_types(
+            col, [unused["id"], str(used["id"]), users, 999]
+        )
+
+        assert gone == [unused["id"], 999]
+        assert col.models.get(unused["id"]) is None
+        assert col.models.get(used["id"])
+        assert col.models.get(users)
+
+    def test_empty_subdecks(self, col, add_basic, filtered):
+        root = col.decks.id("Bio")
+        add_basic("Bio::Full::Deep")
+        col.decks.id("Bio::Empty::Deeper::Deepest")
+        nested = col.decks.id("Bio::Group::Nested")
+        add_basic("Other")
+        filtered("Bio::Filters::Cram", "deck:nothing")
+        col.decks.id("Unrelated::Empty")
+
+        removed = anki_ops.remove_empty_subdecks(col, [root, 999], keep=[nested, None])
+
+        assert removed == 3
+        assert names(col) == {
+            "Default",
+            "Bio",
+            "Bio::Full",
+            "Bio::Full::Deep",
+            "Bio::Group",
+            "Bio::Group::Nested",
+            "Bio::Filters",
+            "Bio::Filters::Cram",
+            "Other",
+            "Unrelated",
+            "Unrelated::Empty",
+        }
+
+    def test_a_subdeck_is_not_empty_while_its_cards_are_elsewhere(
+        self, col, add_basic, filtered
+    ):
+        add_basic("Bio::Child")
+        filtered("Cram", "deck:Bio")
+
+        assert anki_ops.remove_empty_subdecks(col, [col.decks.id("Bio")]) == 0
+        assert "Bio::Child" in names(col)
+
+
+def test_note_types_of_the_add_on(col):
+    created = note_types.create_model(col, "Sheets2Anki - X - Cloze", "Cloze")
+    col.models.add_dict(
+        {**col.models.by_name("Basic"), "id": 0, "name": "Sheets2AnkiX"}
+    )
+
+    assert anki_ops.add_on_note_type_ids(col) == {created["id"]}

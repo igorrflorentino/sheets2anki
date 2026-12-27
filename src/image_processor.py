@@ -1,160 +1,182 @@
-"""
-Image Processor Module for Sheets2Anki
+"""Client of the Google Apps Script that turns images in a spreadsheet into links.
 
-Simplified module that triggers a Google Apps Script Web App
-to process embedded images in Google Sheets:
-- Sends HTTP POST to the deployed script URL
-- The script handles image detection, ImgBB upload, and HTML writing
-- Returns results to the addon
+The script (see ``image_processor_script``) runs in the user's Google account. It uploads
+the images of the IMAGE column to ImgBB and writes ``<img>`` tags into the HTML IMAGE
+column, which a sync then reads like any other column.
 
-Author: Sheets2Anki Team
-License: MIT
+Functions that access the network read no settings, so they can run on a worker thread.
 """
 
-from .utils import add_debug_message
+import http.client
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from typing import Any
+
+from .background import run_off_thread
+from .config_manager import get_image_processor_config
+from .debug import add_debug_message
+from .image_processor_script import SCRIPT_VERSION
+from .sheet_url import get_spreadsheet_id_from_url
+
+_PROCESS_TIMEOUT = 120  # uploading many images takes long
+_TEST_TIMEOUT = 15
+_IMGBB_UPLOAD = "https://api.imgbb.com/1/upload"
+# A transparent image of one pixel, to try out an ImgBB key
+_PIXEL = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAA"
+    "AABJRU5ErkJggg=="
+)
 
 
-def add_debug_msg(message, category="IMAGE_PROCESSOR"):
-    """Helper to add debug messages."""
-    add_debug_message(message, category)
+class ImageProcessorError(Exception):
+    """Images could not be processed. The message is meant for the user."""
 
 
-def _extract_spreadsheet_id(url: str) -> str:
+# =============================================================================
+# REQUESTS
+# =============================================================================
+
+
+def _error_message(reply: Any) -> str:
+    """Returns the reason in an error reply of ImgBB."""
+    error = reply.get("error") if isinstance(reply, dict) else None
+    return str(error.get("message", "")) if isinstance(error, dict) else ""
+
+
+def _describe_http_error(error: urllib.error.HTTPError) -> str:
+    try:
+        reason = _error_message(json.loads(error.read()))
+    except (OSError, ValueError, http.client.HTTPException):
+        reason = ""
+    return f"HTTP Error {error.code}: {reason or error.reason}"
+
+
+def _request_json(request: urllib.request.Request, timeout: int) -> dict[str, Any]:
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as e:
+        raise ImageProcessorError(_describe_http_error(e)) from e
+    except (OSError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", e)
+        raise ImageProcessorError(
+            f"Connection error: {str(reason) or type(reason).__name__}"
+        ) from e
+    try:
+        reply = json.loads(body)
+    except ValueError as e:
+        raise ImageProcessorError(
+            "The reply is not in the expected format. For the Web App, check that it is "
+            "deployed with access for 'Anyone'."
+        ) from e
+    if not isinstance(reply, dict):
+        raise ImageProcessorError("The reply is not in the expected format.")
+    return reply
+
+
+def _check_web_app_url(url: str) -> None:
+    # The ImgBB key is part of the request, so it must not travel unencrypted.
+    if not url.lower().startswith("https://"):
+        raise ImageProcessorError("The Web App URL must start with https://")
+
+
+def trigger_web_app(
+    url: str, payload: dict[str, Any], timeout: int = _PROCESS_TIMEOUT
+) -> dict[str, Any]:
     """
-    Extracts the spreadsheet ID from a Google Sheets URL.
+    Sends a request to the script and returns its reply.
 
-    Handles formats like:
-      - https://docs.google.com/spreadsheets/d/SPREADSHEET_ID/edit
-      - https://docs.google.com/spreadsheets/d/SPREADSHEET_ID/export?format=tsv
-      - https://docs.google.com/spreadsheets/d/SPREADSHEET_ID/gviz/tq?...
-
-    Returns the ID string or empty string if not found.
+    Raises:
+        ImageProcessorError: The script could not be reached.
     """
-    import re
+    _check_web_app_url(url)
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    return _request_json(request, timeout)
 
-    match = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", url)
-    return match.group(1) if match else ""
 
-
-def process_images_for_sync(spreadsheet_url: str) -> tuple[bool, str]:
+def check_imgbb_key(key: str) -> None:
     """
-    Main function to process images before sync.
-    Triggers the Google Apps Script Web App to process embedded images.
+    Uploads a tiny image, which ImgBB soon deletes, to find out whether a key works.
 
-    Args:
-        spreadsheet_url: URL of the spreadsheet to process
+    Raises:
+        ImageProcessorError: It does not.
+    """
+    data = urllib.parse.urlencode({"key": key, "image": _PIXEL, "expiration": 60})
+    request = urllib.request.Request(_IMGBB_UPLOAD, data=data.encode())
+    reply = _request_json(request, _TEST_TIMEOUT)
+    if not reply.get("success"):
+        raise ImageProcessorError(_error_message(reply) or "Unknown error")
+
+
+def check_web_app(url: str, key: str) -> bool:
+    """
+    Checks that the script answers at an address and accepts the ImgBB key.
 
     Returns:
-        Tuple of (success: bool, message: str)
+        False if it is not the version of the script that belongs to this add-on.
+
+    Raises:
+        ImageProcessorError: It does not answer, or refuses the key.
     """
-    from .config_manager import get_image_processor_config
-    from .config_manager import get_image_processor_enabled
+    reply = trigger_web_app(url, {"imgbb_api_key": key}, _TEST_TIMEOUT)
+    message = str(reply.get("message", ""))
+    if "version" not in reply and "spreadsheet_id" in message:
+        # Before version 4.0, the script did not know requests without a spreadsheet.
+        return False
+    if not reply.get("success"):
+        raise ImageProcessorError(message or "The Web App returned unexpected data.")
+    return reply.get("version") == SCRIPT_VERSION
 
-    # Check if image processor is enabled
-    if not get_image_processor_enabled():
-        return True, "Image processor disabled"
 
-    add_debug_msg("=" * 70)
-    add_debug_msg("📸 IMAGE PROCESSOR - Starting")
-    add_debug_msg("=" * 70)
+# =============================================================================
+# PROCESSING
+# =============================================================================
 
-    # Get configuration
+
+def process_images(
+    spreadsheet_url: str,
+    gid: str | None = None,
+    is_cancelled: Callable[[], bool] = lambda: False,
+) -> str:
+    """
+    Processes the images of a spreadsheet. Anki's window keeps answering meanwhile.
+
+    Args:
+        gid: Tab the images are in, None for the first one.
+        is_cancelled: See ``run_off_thread``.
+
+    Returns:
+        What the script did, in its own words.
+
+    Raises:
+        ImageProcessorError: The images could not be processed.
+        OperationCancelled: ``is_cancelled`` returned True.
+    """
     config = get_image_processor_config()
-    imgbb_key = config.get("imgbb_api_key", "")
-    webapp_url = config.get("webapp_url", "")
-
-    if not imgbb_key:
-        error_msg = "ImgBB API key not configured"
-        add_debug_msg(f"❌ {error_msg}")
-        return False, error_msg
-
-    if not webapp_url:
-        error_msg = "Google Apps Script Web App URL not configured"
-        add_debug_msg(f"❌ {error_msg}")
-        return False, error_msg
-
-    # Extract spreadsheet ID from URL
-    spreadsheet_id = _extract_spreadsheet_id(spreadsheet_url)
-    if not spreadsheet_id:
-        error_msg = f"Could not extract spreadsheet ID from URL: {spreadsheet_url}"
-        add_debug_msg(f"❌ {error_msg}")
-        return False, error_msg
-
-    add_debug_msg(f"📋 Spreadsheet ID: {spreadsheet_id}")
-
-    # Trigger the Google Apps Script
-    add_debug_msg(f"🌐 Triggering Web App: {webapp_url[:60]}...")
-
-    # The ImgBB API key is sent in the POST body, so refuse to transmit it over plaintext
-    # HTTP. Apps Script web app URLs are always https://.
-    if not str(webapp_url).lower().startswith("https://"):
-        error_msg = (
-            "Web App URL must use https:// (the ImgBB key is sent in the request body)."
-        )
-        add_debug_msg(f"❌ {error_msg}")
-        return False, error_msg
-
-    try:
-        import json
-        import urllib.error
-        import urllib.request
-
-        # Prepare POST payload with spreadsheet ID
-        payload = json.dumps(
-            {"imgbb_api_key": imgbb_key, "spreadsheet_id": spreadsheet_id}
-        ).encode("utf-8")
-
-        # Create request
-        req = urllib.request.Request(
-            webapp_url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
-        # Send request (timeout 120s — image processing can be slow)
-        add_debug_msg("⏳ Waiting for script to complete...")
-        with urllib.request.urlopen(req, timeout=120) as response:
-            response_data = response.read().decode("utf-8")
-            result = json.loads(response_data)
-
-        add_debug_msg(f"📬 Script response: {json.dumps(result, indent=2)}")
-
-        # Parse result
-        success = result.get("success", False)
-        message = result.get("message", "No message from script")
-        images_found = result.get("images_found", 0)
-        images_processed = result.get("images_processed", 0)
-        already_processed = result.get("already_processed", 0)
-        errors = result.get("errors", [])
-
-        # Log details
-        add_debug_msg(f"  📊 Images found: {images_found}")
-        add_debug_msg(f"  ✅ Images processed: {images_processed}")
-        add_debug_msg(f"  ⏭️ Already processed: {already_processed}")
-        if errors:
-            for err in errors[:5]:
-                add_debug_msg(f"  ❌ Error: {err}")
-
-        add_debug_msg(f"\n{'=' * 70}")
-        add_debug_msg(
-            f"{'✅' if success else '❌'} IMAGE PROCESSOR - Completed: {message}"
-        )
-        add_debug_msg(f"{'=' * 70}\n")
-
-        return success, message
-
-    except urllib.error.URLError as e:
-        error_msg = f"Failed to connect to Web App: {e}"
-        add_debug_msg(f"❌ {error_msg}")
-        return False, error_msg
-
-    except json.JSONDecodeError as e:
-        error_msg = f"Invalid response from Web App: {e}"
-        add_debug_msg(f"❌ {error_msg}")
-        return False, error_msg
-
-    except Exception as e:
-        error_msg = f"Image processing error: {e}"
-        add_debug_msg(f"❌ {error_msg}")
-        return False, error_msg
+    if not config["imgbb_api_key"]:
+        raise ImageProcessorError("The ImgBB API key is not configured.")
+    if not config["webapp_url"]:
+        raise ImageProcessorError("The Web App URL is not configured.")
+    payload = {
+        "imgbb_api_key": config["imgbb_api_key"],
+        "spreadsheet_id": get_spreadsheet_id_from_url(spreadsheet_url),
+        "sheet_gid": gid,
+    }
+    reply = run_off_thread(
+        trigger_web_app, config["webapp_url"], payload, is_cancelled=is_cancelled
+    )
+    for error in reply.get("errors") or []:
+        add_debug_message(f"Script error: {error}", "IMAGE_PROCESSOR")
+    message = str(reply.get("message") or "No message from the script")
+    add_debug_message(message, "IMAGE_PROCESSOR")
+    if not reply.get("success"):
+        raise ImageProcessorError(message)
+    return message

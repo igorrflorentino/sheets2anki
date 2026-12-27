@@ -8,10 +8,18 @@ This module provides a comprehensive dialog for managing backups with:
 - Auto-backup configuration
 """
 
-import os
-from datetime import datetime
+import html
+import traceback
+from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
 
-from ..backup_system import SimplifiedBackupManager
+from .. import backup_system
+from ..ankiweb_sync import one_way_sync_notice
+from ..background import wait_until_painted
+from ..compat import APPLICATION_MODAL
 from ..compat import QButtonGroup
 from ..compat import QCheckBox
 from ..compat import QDialog
@@ -20,6 +28,7 @@ from ..compat import QFrame
 from ..compat import QHBoxLayout
 from ..compat import QLabel
 from ..compat import QLineEdit
+from ..compat import QProgressDialog
 from ..compat import QPushButton
 from ..compat import QRadioButton
 from ..compat import QScrollArea
@@ -32,6 +41,7 @@ from ..compat import safe_exec_dialog
 from ..config_manager import get_auto_backup_config
 from ..config_manager import get_auto_backup_directory
 from ..config_manager import set_auto_backup_config
+from ..debug import add_debug_message
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
@@ -50,8 +60,6 @@ class BackupDialog(QDialog):
         self.setWindowTitle("Backup & Restore - Sheets2Anki")
         self.setMinimumSize(700, 750)
         self.resize(750, 800)
-
-        self.backup_manager = SimplifiedBackupManager()
 
         self._setup_colors()
         self._setup_ui()
@@ -595,7 +603,7 @@ class BackupDialog(QDialog):
         desc_label = QLabel(description)
         desc_label.setStyleSheet(f"""
             font-size: 12pt;
-            color: {self.colors['text_muted']};
+            color: {self.colors['text_secondary']};
         """)
         desc_label.setWordWrap(True)
         card_layout.addWidget(desc_label)
@@ -631,221 +639,125 @@ class BackupDialog(QDialog):
         return f"#{darkened[0]:02x}{darkened[1]:02x}{darkened[2]:02x}"
 
     def _load_current_settings(self):
-        """Loads current auto-backup settings."""
+        """Shows the stored settings."""
         config = get_auto_backup_config()
-
-        self.auto_backup_check.setChecked(config.get("enabled", True))
-        self.dir_input.setText(config.get("directory", ""))
-        self.max_files_spin.setValue(config.get("max_files", 50))
-
-        # Load backup type (default to simple)
-        backup_type = config.get("type", "simple")
-        if backup_type == "complete":
+        self.dir_input.setText(config["directory"])
+        self.max_files_spin.setValue(config["max_files"])
+        if config["type"] == "complete":
             self.radio_complete.setChecked(True)
         else:
             self.radio_simple.setChecked(True)
-
-        # Update UI state
-        self._on_auto_backup_toggled(config.get("enabled", True))
+        self.auto_backup_check.setChecked(config["enabled"])
+        self._on_auto_backup_toggled(config["enabled"])
 
     def _on_auto_backup_toggled(self, enabled):
         """Handles auto-backup checkbox toggle."""
         self.auto_type_frame.setEnabled(enabled)
         self.max_frame.setEnabled(enabled)
 
-        opacity = "1.0" if enabled else "0.5"
-        for frame in [self.auto_type_frame, self.max_frame]:
-            frame.setStyleSheet(frame.styleSheet() + f"opacity: {opacity};")
+    # -------------------------------------------------------------------------
+    # Choosing files
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _start_folder() -> str:
+        """Returns the folder a file dialog opens with."""
+        try:
+            return get_auto_backup_directory()
+        except OSError:
+            # Such as a USB drive that is not connected. The user picks another one.
+            return str(Path.home())
 
     def _browse_directory(self):
-        """Opens directory browser dialog."""
-        current_dir = self.dir_input.text() or get_auto_backup_directory()
-
+        """Lets the user pick the backup folder."""
         directory = QFileDialog.getExistingDirectory(
             self,
             "Select Backup Directory",
-            current_dir,
+            self.dir_input.text() or self._start_folder(),
         )
-
         if directory:
             self.dir_input.setText(directory)
 
-    def _get_save_filename(self, default_name):
-        """Opens a file dialog to save a backup."""
-        # Use backup directory by default so backups are detected
-        last_dir = get_auto_backup_directory()
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Backup",
-            os.path.join(last_dir, default_name),
-            "Zip Files (*.zip)",
-        )
-        return filename
-
     def _get_open_filename(self):
-        """Opens a file dialog to select a backup file."""
-        # Use backup directory by default so users find their backups
-        last_dir = get_auto_backup_directory()
+        """Lets the user pick a backup file."""
         filename, _ = QFileDialog.getOpenFileName(
-            self, "Select Backup File", last_dir, "Zip Files (*.zip)"
+            self, "Select Backup File", self._start_folder(), "Zip Files (*.zip)"
         )
         return filename
 
-    def _validate_backup_directory(self) -> str:
-        """
-        Validates the backup directory is configured and exists.
+    # -------------------------------------------------------------------------
+    # Creating and restoring
+    # -------------------------------------------------------------------------
 
-        Returns:
-            str: Valid backup directory path, or empty string if invalid
-        """
-        # Get the configured directory
-        backup_dir = get_auto_backup_directory()
-
-        # Check if directory is configured
-        if not backup_dir:
-            StyledMessageBox.warning(
-                self,
-                "Backup Directory Not Configured",
-                "Please configure a backup directory first.",
-                detailed_text="Go to the 'Backup Directory' section above and set a valid directory path.",
-            )
-            return ""
-
-        # Check if directory exists
-        if not os.path.isdir(backup_dir):
-            StyledMessageBox.warning(
-                self,
-                "Backup Directory Not Found",
-                f"The backup directory does not exist:\n{backup_dir}",
-                detailed_text="Please configure a valid directory in the 'Backup Directory' section above, or create the directory first.",
-            )
-            return ""
-
-        return backup_dir
-
-    def _run_with_progress(
-        self, operation_func, title: str, message: str, timeout_seconds: int = 60
-    ):
-        """
-        Runs an operation synchronously on the MAIN THREAD behind Anki's progress UI.
-
-        Anki's collection (``mw.col``) is NOT thread-safe and must only be touched on
-        the main thread. This previously ran ``operation_func`` in a daemon thread while
-        the main thread spun a progress loop — but the backup/restore operations call
-        into ``mw.col`` (export/import .apkg, ``decks.rem``, ``col.save``), so that risked
-        database corruption. We now run the operation directly on the main thread and let
-        Anki's progress manager show a modal busy indicator so the window doesn't look hung.
-
-        Args:
-            operation_func: Function to execute; its return value is passed back as
-                the first tuple element.
-            title: Kept for call-site compatibility (Anki's progress owns the window).
-            message: Label shown in the progress indicator.
-            timeout_seconds: Kept for compatibility; unused. A synchronous main-thread
-                operation cannot be safely interrupted by a timer, and forcibly killing
-                a half-finished collection write is exactly what we must avoid.
-
-        Returns:
-            tuple: (result, timed_out: bool, error: str or None). ``timed_out`` is always
-            False now; the field is retained so existing call sites keep working.
-        """
-        if mw:
-            mw.progress.start(label=message, immediate=True)
+    @contextmanager
+    def _busy(self, message: str) -> Iterator[None]:
+        """Shows a message while the block keeps the main thread busy."""
+        window = QProgressDialog(message, "", 0, 0, self)
+        window.setWindowTitle("Sheets2Anki")
+        window.setCancelButton(None)
+        window.setWindowModality(APPLICATION_MODAL)
+        window.setStyleSheet(f"QLabel {{ color: {self.colors['text']}; }}")
+        window.show()
+        wait_until_painted()
         try:
-            result = operation_func()
-            return (result, False, None)
-        except Exception as e:
-            return (False, False, str(e))
+            yield
         finally:
-            if mw:
-                mw.progress.finish()
+            window.close()
+            window.deleteLater()
+
+    def _run(self, message: str, failure: str, operation: Callable[[], Any]) -> Any:
+        """
+        Runs an operation on the main thread, where Anki's collection must be used.
+
+        Returns:
+            Its result, or None if it failed. The user has been told then.
+        """
+        try:
+            with self._busy(message):
+                return operation()
+        except Exception as e:
+            add_debug_message(traceback.format_exc(), "BACKUP")
+            StyledMessageBox.critical(self, failure, str(e) or repr(e))
+            return None
 
     def _create_simple_backup(self):
-        """Creates a simple (config only) backup in the configured backup directory."""
-        # Validate backup directory
-        backup_dir = self._validate_backup_directory()
-        if not backup_dir:
-            return
-
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_filename = f"sheets2anki_backup_manual_simple_{timestamp}.zip"
-        path = os.path.join(backup_dir, backup_filename)
-
-        # Run with progress dialog
-        success, timed_out, error = self._run_with_progress(
-            lambda: self.backup_manager.create_config_backup(path),
-            "Creating Backup",
-            "Creating simple backup (configuration only)...",
-        )
-
-        if timed_out:
-            StyledMessageBox.critical(
-                self, "Timeout", "The backup operation timed out after 60 seconds."
-            )
-        elif error:
-            StyledMessageBox.critical(
-                self, "Backup Failed", f"Error creating backup:\n{error}"
-            )
-        elif success:
-            StyledMessageBox.success(
-                self,
-                "Backup Created",
-                "Simple backup created successfully!",
-                detailed_text=f"Location: {path}",
-            )
-            self._refresh_backup_status()
-        else:
-            StyledMessageBox.warning(
-                self, "Backup Failed", "The backup operation failed. Please try again."
-            )
+        """Creates a backup of the settings."""
+        self._create_backup(with_deck=False)
 
     def _create_complete_backup(self):
-        """Creates a complete (full) backup in the configured backup directory."""
-        # Validate backup directory
-        backup_dir = self._validate_backup_directory()
-        if not backup_dir:
-            return
+        """Creates a backup of the settings and the decks."""
+        self._create_backup(with_deck=True)
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_filename = f"sheets2anki_backup_manual_full_{timestamp}.zip"
-        path = os.path.join(backup_dir, backup_filename)
-
-        # Run with progress dialog
-        success, timed_out, error = self._run_with_progress(
-            lambda: self.backup_manager.create_backup(path),
-            "Creating Backup",
-            "Creating complete backup (configuration + deck data)...\nThis may take a moment.",
+    def _create_backup(self, with_deck: bool) -> None:
+        content = "configuration + deck data" if with_deck else "configuration only"
+        result = self._run(
+            f"Creating backup ({content})...\nThis may take a moment.",
+            "Backup Failed",
+            lambda: backup_system.create_backup_in_folder(
+                backup_system.MANUAL, with_deck
+            ),
         )
-
-        if timed_out:
-            StyledMessageBox.critical(
-                self, "Timeout", "The backup operation timed out after 60 seconds."
-            )
-        elif error:
-            StyledMessageBox.critical(
-                self, "Backup Failed", f"Error creating backup:\n{error}"
-            )
-        elif success:
-            StyledMessageBox.success(
-                self,
-                "Backup Created",
-                "Complete backup created successfully!",
-                detailed_text=f"Location: {path}",
-            )
-            self._refresh_backup_status()
-        else:
-            StyledMessageBox.warning(
-                self, "Backup Failed", "The backup operation failed. Please try again."
-            )
+        if not result:
+            return
+        path, has_deck = result
+        text = f"{'Complete' if has_deck else 'Simple'} backup created successfully!"
+        if with_deck and not has_deck:
+            text += "\n\nThere are no cards yet, so it contains only the configuration."
+        StyledMessageBox.success(
+            self,
+            "Backup Created",
+            text,
+            detailed_text=(
+                f"Location: {path}\n\n"
+                "For your security, backups do not contain your API keys."
+            ),
+        )
+        self._refresh_backup_status()
 
     def _restore_config_backup(self):
-        """Restores settings only from a backup."""
+        """Restores the settings of a backup."""
         path = self._get_open_filename()
-        if not path:
-            return
-
-        # Confirm operation
-        if not StyledMessageBox.question(
+        if not path or not StyledMessageBox.question(
             self,
             "Confirm Configuration Recovery",
             "Are you sure you want to restore the configuration?",
@@ -862,53 +774,21 @@ class BackupDialog(QDialog):
             destructive=True,
         ):
             return
-
-        # Run with progress dialog
-        # result_data will act as 'success' from _run_with_progress
-        result_data, timed_out, error = self._run_with_progress(
-            lambda: self.backup_manager.restore_config_only(path),
-            "Restoring Backup",
+        safety_backup = self._run(
             "Restoring configuration from backup...",
+            "Restore Failed",
+            lambda: backup_system.restore_settings(path),
         )
-
-        if timed_out:
-            StyledMessageBox.critical(
-                self, "Timeout", "The restore operation timed out after 60 seconds."
-            )
-        elif error:
-            StyledMessageBox.critical(
-                self, "Restore Failed", f"Error restoring backup:\n{error}"
-            )
-        elif (
-            result_data and isinstance(result_data, dict) and result_data.get("success")
-        ):
-            # Show success message
-            safety_path = result_data.get("safety_backup_path")
-            success_msg = "Settings restored successfully!\n\n"
-            if safety_path:
-                success_msg += f"📦 Safety backup saved at:\n{safety_path}\n\n"
-            success_msg += (
-                "• Addon settings have been restored\n"
-                "• Remote decks have been relinked to local decks\n"
-                "• No Anki data was modified\n\n"
-                "Restart Anki to ensure all\n"
-                "settings are applied correctly."
-            )
-            StyledMessageBox.success(self, "Restore Complete", success_msg)
-            self._refresh_backup_status()
-        else:
-            StyledMessageBox.warning(
-                self, "Restore Failed", "The restore operation failed unexpectedly."
+        if safety_backup:
+            self._show_restored(
+                "Settings restored successfully!\n\nNo notes or cards were changed.",
+                safety_backup,
             )
 
     def _restore_full_backup(self):
-        """Restores a full backup."""
+        """Restores the settings and the decks of a backup."""
         path = self._get_open_filename()
-        if not path:
-            return
-
-        # Confirm operation
-        if not StyledMessageBox.question(
+        if not path or not StyledMessageBox.question(
             self,
             "Confirm Restoration",
             "Are you sure you want to restore this backup?",
@@ -916,172 +796,143 @@ class BackupDialog(QDialog):
                 "This operation will:\n"
                 "• Create a safety backup of your current state\n"
                 "• Remove the current 'Sheets2Anki' deck and all its subdecks\n"
+                "• Import the decks from the backup, with the review history they had "
+                "then\n"
                 "• Restore settings from the backup\n"
-                "• Import the deck from the backup\n"
-                "• Recreate all links between remote and local decks"
+                "• Recreate all links between remote and local decks\n\n"
+                "Changes and reviews made since the backup are only in the safety "
+                "backup afterwards."
             ),
             yes_text="Restore",
             no_text="Cancel",
             destructive=True,
         ):
             return
+        had_schema_changes = bool(mw and mw.col and mw.col.schema_changed())
+        safety_backup = self._run(
+            "Restoring full backup (configuration + deck data)...\n"
+            "This may take a moment.",
+            "Restore Failed",
+            lambda: backup_system.restore_backup(path),
+        )
+        if safety_backup:
+            mw.reset()
+            notice = one_way_sync_notice(had_schema_changes)
+            text = "Backup restored successfully!"
+            self._show_restored(f"{text}\n\n{notice}".strip(), safety_backup)
 
-        # Run with progress dialog
-        result_data, timed_out, error = self._run_with_progress(
-            lambda: self.backup_manager.restore_backup(path),
-            "Restoring Backup",
-            "Restoring full backup (configuration + deck data)...\nThis may take a moment.",
+    def _show_restored(self, text: str, safety_backup: str) -> None:
+        """Reports a restore, and shows the settings that are in effect now."""
+        self._load_current_settings()
+        self._refresh_backup_status()
+        StyledMessageBox.success(
+            self,
+            "Restore Complete",
+            text,
+            detailed_text=(
+                f"📦 Safety backup saved at:\n{safety_backup}\n\n"
+                "• The next synchronization applies the settings to your cards\n"
+                "• Backups do not contain API keys, so the current ones were kept"
+            ),
         )
 
-        if timed_out:
-            StyledMessageBox.critical(
-                self, "Timeout", "The restore operation timed out after 60 seconds."
-            )
-        elif error:
-            StyledMessageBox.critical(
-                self, "Restore Failed", f"Error restoring backup:\n{error}"
-            )
-        elif (
-            result_data and isinstance(result_data, dict) and result_data.get("success")
-        ):
-            # Show success message
-            safety_path = result_data.get("safety_backup_path")
-            success_msg = "Backup restored successfully!\n\n"
-            if safety_path:
-                success_msg += f"📦 Safety backup saved at:\n{safety_path}\n\n"
-            success_msg += "Restart Anki to ensure all settings are applied."
-            StyledMessageBox.success(self, "Restore Complete", success_msg)
-            self._refresh_backup_status()
-        else:
-            StyledMessageBox.warning(
-                self, "Restore Failed", "The restore operation failed unexpectedly."
-            )
+    # -------------------------------------------------------------------------
+    # Status and settings
+    # -------------------------------------------------------------------------
 
     def _refresh_backup_status(self):
         """Refreshes the backup status display."""
         try:
-            summary = self.backup_manager.get_backup_summary()
-
-            status_text = []
-
-            # Check if we have any files
-            total_files = summary.get("total_files_count", 0)
-
-            if total_files > 0:
-                # Counts
-                status_text.append("🧮 <b>Countings:</b>")
-                status_text.append(
-                    f"• Auto Full Backups: {summary.get('auto_full_count', 0)}"
-                )
-                status_text.append(
-                    f"• Auto Simple Backups: {summary.get('auto_simple_count', 0)}"
-                )
-                status_text.append(
-                    f"• Manual Full Backups: {summary.get('manual_full_count', 0)}"
-                )
-                status_text.append(
-                    f"• Manual Simple Backups: {summary.get('manual_simple_count', 0)}"
-                )
-                status_text.append(
-                    f"• Safety Full Backups: {summary.get('safety_full_count', 0)}"
-                )
-                status_text.append(
-                    f"• Safety Simple Backups: {summary.get('safety_simple_count', 0)}"
-                )
-                status_text.append(
-                    f"• Other files: {summary.get('other_files_count', 0)}"
-                )
-
-                # Sizes
-                status_text.append("")
-                status_text.append("💾 <b>Sizes:</b>")
-                status_text.append(
-                    f"• Auto Backups: {summary.get('auto_size_human', '0 B')}"
-                )
-                status_text.append(
-                    f"• Manual Backups: {summary.get('manual_size_human', '0 B')}"
-                )
-                status_text.append(
-                    f"• Safety Backups: {summary.get('safety_size_human', '0 B')}"
-                )
-                status_text.append(
-                    f"• All Backups: {summary.get('total_backup_size_human', '0 B')}"
-                )
-
-                # Latest backup
-                latest = summary.get("latest_backup")
-                if latest:
-                    status_text.append("")
-                    status_text.append("🕐 <b>Latest backup:</b>")
-                    status_text.append(f"   {latest.get('filename', 'Unknown')}")
-                    status_text.append(
-                        f"   Created: {latest.get('created_at', 'Unknown')[:19].replace('T', ' ')}"
-                    )
-            else:
-                status_text.append("📭 No files found in the backup directory.")
-                status_text.append("")
-                status_text.append("Create your first backup using the options above!")
-
-            self.backup_status_label.setText("<br>".join(status_text))
-
-        except Exception as e:
+            summary = backup_system.summarize_backup_folder()
+        except OSError as e:
             self.backup_status_label.setText(
-                f"❌ Error loading backup status: {str(e)}"
+                f"❌ The backup directory cannot be used: {html.escape(str(e))}"
             )
+            return
+        self.backup_status_label.setText("<br>".join(self._status_lines(summary)))
+
+    @staticmethod
+    def _status_lines(summary: backup_system.FolderSummary) -> list[str]:
+        """Describes the backup folder, as lines of HTML."""
+        if not summary.backups and not summary.other_files:
+            return [
+                "📭 No files found in the backup directory.",
+                "",
+                "Create your first backup using the options above!",
+            ]
+        lines = ["🧮 <b>Countings:</b>"]
+        for kind in backup_system.KINDS:
+            for has_deck, content in ((True, "Full"), (False, "Simple")):
+                count = summary.count(kind, has_deck)
+                lines.append(f"• {kind.capitalize()} {content} Backups: {count}")
+        lines.append(f"• Other files: {summary.other_files}")
+
+        lines += ["", "💾 <b>Sizes:</b>"]
+        for kind in backup_system.KINDS:
+            size = backup_system.format_size(summary.size(kind))
+            lines.append(f"• {kind.capitalize()} Backups: {size}")
+        total = backup_system.format_size(summary.size(*backup_system.KINDS))
+        lines.append(f"• All Backups: {total}")
+
+        if summary.backups:
+            latest = summary.backups[0]
+            lines += [
+                "",
+                "🕐 <b>Latest backup:</b>",
+                f"   {html.escape(latest.path.name)}",
+                f"   Created: {latest.created:%Y-%m-%d %H:%M:%S}",
+            ]
+        return lines
+
+    def _ensure_directory(self, directory: str) -> bool:
+        """Checks the folder the user entered, creating it if they agree."""
+        path = Path(directory).expanduser()
+        if not path.is_absolute():
+            StyledMessageBox.warning(
+                self,
+                "Invalid Directory",
+                f"Please enter the full path of the directory:\n{directory}",
+            )
+            return False
+        if path.is_dir():
+            return True
+        if not StyledMessageBox.question(
+            self,
+            "Directory Not Found",
+            f"The directory does not exist:\n{directory}",
+            detailed_text="Would you like to create it now?",
+            yes_text="Create Directory",
+            no_text="Cancel",
+        ):
+            return False
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            StyledMessageBox.critical(
+                self, "Cannot Create Directory", f"Failed to create directory:\n{e}"
+            )
+            return False
+        return True
 
     def _save_settings(self):
-        """Saves auto-backup settings silently and closes the dialog."""
-        try:
-            # Get the directory value
-            directory = self.dir_input.text().strip()
-
-            # Validate directory if provided
-            if directory:
-                if not os.path.isdir(directory):
-                    # Ask user if they want to create the directory
-                    if StyledMessageBox.question(
-                        self,
-                        "Directory Not Found",
-                        f"The directory does not exist:\n{directory}",
-                        detailed_text="Would you like to create it now?",
-                        yes_text="Create Directory",
-                        no_text="Cancel",
-                    ):
-                        try:
-                            os.makedirs(directory, exist_ok=True)
-                        except Exception as e:
-                            StyledMessageBox.critical(
-                                self,
-                                "Cannot Create Directory",
-                                f"Failed to create directory:\n{str(e)}",
-                            )
-                            return
-                    else:
-                        # User cancelled - don't save
-                        return
-
-            # Get backup type
-            backup_type = "complete" if self.radio_complete.isChecked() else "simple"
-
-            # Save all settings using the updated config function
-            success = set_auto_backup_config(
-                enabled=self.auto_backup_check.isChecked(),
-                directory=directory or None,
-                max_files=self.max_files_spin.value(),
-                backup_type=backup_type,
-            )
-
-            if success:
-                # Silently close the dialog on success
-                self.accept()
-            else:
-                StyledMessageBox.warning(
-                    self, "Saving Issue", "There was an issue saving the settings."
-                )
-
-        except Exception as e:
+        """Saves the settings and closes the dialog."""
+        directory = self.dir_input.text().strip()
+        if directory and not self._ensure_directory(directory):
+            return
+        was_saved = set_auto_backup_config(
+            enabled=self.auto_backup_check.isChecked(),
+            directory=directory,
+            max_files=self.max_files_spin.value(),
+            backup_type="complete" if self.radio_complete.isChecked() else "simple",
+        )
+        if was_saved:
+            self.accept()
+        else:
             StyledMessageBox.critical(
-                self, "Error Saving Settings", f"Error saving settings: {str(e)}"
+                self,
+                "Settings Not Saved",
+                "The settings could not be written to the add-on's folder. Check that "
+                "the disk is not full and that the folder is writable.",
             )
 
 

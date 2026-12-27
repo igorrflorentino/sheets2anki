@@ -1,0 +1,370 @@
+"""The backup window must tell the truth about what happened."""
+
+import threading
+from pathlib import Path
+
+import pytest
+
+from src import backup_system
+from src import config_manager as cm
+from src.compat import QFileDialog
+from src.compat import QProgressDialog
+from src.compat import QPushButton
+from src.ui import backup_dialog
+from src.ui.backup_dialog import BackupDialog
+
+pytestmark = pytest.mark.integration
+
+ROW = ("1", "Q?", "A!", "true", "Ana")
+
+
+@pytest.fixture
+def folder(tmp_path):
+    """The backup folder."""
+    path = tmp_path / "backups"
+    cm.set_auto_backup_config(directory=str(path))
+    return path
+
+
+@pytest.fixture
+def deck(connect, students, folder):
+    """A synchronized deck."""
+    students("Ana")
+    connected = connect()
+    connected.sync(ROW)
+    return connected
+
+
+@pytest.fixture
+def choose(monkeypatch):
+    """Answers the file dialogs, and returns where they started."""
+    started = []
+
+    def answer(path):
+        def pick(_parent, _title, start, *_filter):
+            started.append(start)
+            return str(path)
+
+        monkeypatch.setattr(
+            QFileDialog, "getOpenFileName", lambda *args: (pick(*args), "")
+        )
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", pick)
+        return started
+
+    return answer
+
+
+def click(dialog, text, number=0):
+    """Clicks a button of the dialog."""
+    [b for b in dialog.findChildren(QPushButton) if b.text() == text][number].click()
+
+
+def execute(dialog, card):
+    """Clicks the button of one of the four cards."""
+    names = ["Simple Backup", "Complete Backup", "Restore Settings", "Full Restore"]
+    click(dialog, "Execute", names.index(card))
+
+
+def was_closed(dialog):
+    """Checks that the dialog was accepted."""
+    return bool(dialog.result())
+
+
+class TestCreating:
+    @pytest.mark.parametrize("content", ["Simple", "Complete"])
+    def test_success(self, deck, dialogs, folder, content):
+        dialog = BackupDialog()
+
+        execute(dialog, f"{content} Backup")
+
+        (backup,) = backup_system.summarize_backup_folder().backups
+        assert backup.kind == backup_system.MANUAL
+        assert backup.has_deck == (content == "Complete")
+        assert f"{content} backup created successfully!" in dialogs.text
+        assert str(backup.path) in dialogs.text
+        assert backup.path.name in dialog.backup_status_label.text()
+
+    def test_there_are_no_cards_yet(self, col, dialogs, folder):
+        execute(BackupDialog(), "Complete Backup")
+
+        assert "Simple backup created" in dialogs.text
+        assert "There are no cards yet" in dialogs.text
+
+    def test_a_failure_is_shown(self, col, deck, dialogs, folder, monkeypatch):
+        """A failed export used to be reported as a successful backup."""
+
+        def fail(**_):
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(col, "export_anki_package", fail)
+        execute(BackupDialog(), "Complete Backup")
+
+        assert "Backup Failed" in dialogs.text
+        assert "No space left on device" in dialogs.text
+        assert "successfully" not in dialogs.text
+        assert backup_system.summarize_backup_folder().backups == []
+
+    def test_an_error_without_a_text(self, dialogs, monkeypatch, col):
+        def fail(*_):
+            raise KeyError
+
+        monkeypatch.setattr(backup_system, "create_backup_in_folder", fail)
+        execute(BackupDialog(), "Simple Backup")
+
+        assert "KeyError()" in dialogs.text
+
+    def test_the_work_is_done_on_this_thread_behind_a_message(self, col, monkeypatch):
+        """Anki's collection must not be used from a thread of our own."""
+        dialog = BackupDialog()
+        seen = []
+
+        def look(*_):
+            (busy,) = dialog.findChildren(QProgressDialog)
+            seen.append((threading.current_thread(), busy.isVisible()))
+            return "path", True
+
+        monkeypatch.setattr(backup_system, "create_backup_in_folder", look)
+        execute(dialog, "Simple Backup")
+
+        assert seen == [(threading.main_thread(), True)]
+        assert not any(d.isVisible() for d in dialog.findChildren(QProgressDialog))
+
+
+class TestRestoring:
+    @pytest.mark.parametrize("card", ["Restore Settings", "Full Restore"])
+    def test_success(self, mw, deck, dialogs, choose, tmp_path, card):
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
+        cm.set_auto_backup_config(max_files=7, enabled=False)
+        started = choose(tmp_path / "b.zip")
+        dialog = BackupDialog()
+        dialogs.answer(True)
+
+        execute(dialog, card)
+
+        (safety,) = backup_system.summarize_backup_folder().backups
+        assert safety.kind == backup_system.SAFETY
+        assert "Restore Complete" in dialogs.text
+        assert str(safety.path) in dialogs.text
+        assert started == [cm.get_auto_backup_directory()]
+        assert mw.reset.called == (card == "Full Restore")
+
+        # The window shows what was restored, so saving it does not undo the restore.
+        assert dialog.max_files_spin.value() == 50
+        assert dialog.auto_backup_check.isChecked()
+        click(dialog, "✓ Save")
+        assert cm.get_auto_backup_config()["max_files"] == 50
+
+    @pytest.mark.parametrize("card", ["Restore Settings", "Full Restore"])
+    def test_the_user_changes_their_mind(self, deck, dialogs, choose, tmp_path, card):
+        before = cm.get_meta()
+        choose("")
+        execute(BackupDialog(), card)
+        assert dialogs.shown == []
+
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
+        choose(tmp_path / "b.zip")
+        dialogs.answer(False)
+        execute(BackupDialog(), card)
+
+        assert len(dialogs.shown) == 1
+        assert cm.get_meta() == before
+        assert not (tmp_path / "backups").exists() or not list(
+            (tmp_path / "backups").iterdir()
+        )
+
+    def test_a_file_that_is_not_a_backup(self, deck, dialogs, choose, tmp_path):
+        (tmp_path / "b.zip").write_text("something else")
+        choose(tmp_path / "b.zip")
+        dialogs.answer(True)
+        before = cm.get_meta()
+
+        execute(BackupDialog(), "Restore Settings")
+
+        assert "Restore Failed" in dialogs.text
+        assert "Restore Complete" not in dialogs.text
+        assert cm.get_meta() == before
+
+    def test_a_full_restore_needs_a_complete_backup(
+        self, mw, deck, dialogs, choose, tmp_path
+    ):
+        """It used to delete the decks and then report success."""
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=False)
+        choose(tmp_path / "b.zip")
+        dialogs.answer(True)
+
+        execute(BackupDialog(), "Full Restore")
+
+        assert "Restore Failed" in dialogs.text
+        assert "contains only settings" in dialogs.text
+        assert "Restore Complete" not in dialogs.text
+        assert deck.notes().keys() == {"Ana_1"}
+        assert not mw.reset.called
+
+    @pytest.mark.parametrize("is_logged_in", [False, True])
+    def test_ankiweb_may_have_to_choose_a_side(
+        self, mw, col, deck, dialogs, choose, tmp_path, monkeypatch, is_logged_in
+    ):
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
+        choose(tmp_path / "b.zip")
+        mw.pm.sync_auth.return_value = object() if is_logged_in else None
+        states = iter([False, True])
+        monkeypatch.setattr(col, "schema_changed", lambda: next(states))
+        dialogs.answer(True)
+
+        execute(BackupDialog(), "Full Restore")
+
+        assert "Restore Complete" in dialogs.text
+        assert ("Upload to AnkiWeb" in dialogs.text) == is_logged_in
+
+    def test_damaged_settings_can_be_repaired(
+        self, deck, dialogs, choose, addon_dir, tmp_path
+    ):
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=False)
+        (addon_dir / "meta.json.bak").unlink()
+        (addon_dir / "meta.json").write_text("{damaged")
+        choose(tmp_path / "b.zip")
+        dialogs.answer(True)
+
+        execute(BackupDialog(), "Restore Settings")
+
+        assert "Restore Complete" in dialogs.text
+        assert cm.get_remote_decks().keys() == {deck.key}
+
+
+class TestStatus:
+    def test_an_empty_folder(self, folder):
+        dialog = BackupDialog()
+
+        assert "No files found" in dialog.backup_status_label.text()
+
+    def test_what_is_in_the_folder(self, deck, folder):
+        backup_system.create_backup_in_folder(backup_system.AUTO, with_deck=False)
+        dialog = BackupDialog()
+        (folder / "photo.png").touch()
+
+        click(dialog, "Refresh Status")
+
+        text = dialog.backup_status_label.text()
+        assert "Auto Simple Backups: 1" in text
+        assert "Auto Full Backups: 0" in text
+        assert "Safety Simple Backups: 0" in text
+        assert "Other files: 1" in text
+        assert "Latest backup" in text
+
+    def test_only_other_files(self, folder):
+        folder.mkdir()
+        (folder / "photo.png").touch()
+
+        dialog = BackupDialog()
+
+        text = dialog.backup_status_label.text()
+        assert "Other files: 1" in text
+        assert "Latest backup" not in text
+
+    def test_a_folder_that_cannot_be_used(self, tmp_path, choose):
+        """The window must open, or there would be no way to pick another folder."""
+        (tmp_path / "<b>file").touch()
+        cm.set_auto_backup_config(directory=str(tmp_path / "<b>file" / "x"))
+
+        dialog = BackupDialog()
+
+        assert "cannot be used" in dialog.backup_status_label.text()
+        assert "&lt;b&gt;file" in dialog.backup_status_label.text()
+        dialog.dir_input.clear()
+        started = choose(tmp_path / "other")
+        click(dialog, "Browse...")
+        assert dialog.dir_input.text() == str(tmp_path / "other")
+        assert started == [str(Path.home())]
+        # Closing the file dialog without a choice changes nothing.
+        choose("")
+        click(dialog, "Browse...")
+        assert dialog.dir_input.text() == str(tmp_path / "other")
+
+
+class TestSettings:
+    def test_they_are_saved(self, folder):
+        folder.mkdir()
+        dialog = BackupDialog()
+        assert dialog.auto_type_frame.isEnabled()
+        dialog.radio_complete.setChecked(True)
+        dialog.max_files_spin.setValue(3)
+        dialog.auto_backup_check.setChecked(False)
+        assert not dialog.auto_type_frame.isEnabled()
+        assert not dialog.max_frame.isEnabled()
+
+        click(dialog, "✓ Save")
+
+        assert was_closed(dialog)
+        assert cm.get_auto_backup_config() == {
+            "enabled": False,
+            "directory": str(folder),
+            "max_files": 3,
+            "type": "complete",
+        }
+        reopened = BackupDialog()
+        assert reopened.radio_complete.isChecked()
+
+    def test_the_folder_can_be_reset(self, folder):
+        """An empty field used to keep the old folder."""
+        dialog = BackupDialog()
+        dialog.dir_input.setText("  ")
+
+        click(dialog, "✓ Save")
+
+        assert cm.get_auto_backup_config()["directory"] == ""
+        assert cm.get_auto_backup_directory().endswith("AutoBackups")
+
+    @pytest.mark.parametrize("agrees", [False, True])
+    def test_a_new_folder(self, tmp_path, dialogs, agrees):
+        dialog = BackupDialog()
+        dialog.dir_input.setText("~/new/folder")
+        dialogs.answer(agrees)
+
+        click(dialog, "✓ Save")
+
+        assert "Directory Not Found" in dialogs.text
+        assert (tmp_path / "home/new/folder").is_dir() == agrees
+        assert was_closed(dialog) == agrees
+
+    def test_a_folder_that_cannot_be_created(self, tmp_path, dialogs):
+        (tmp_path / "file").touch()
+        dialog = BackupDialog()
+        dialog.dir_input.setText(str(tmp_path / "file" / "x"))
+        dialogs.answer(True)
+
+        click(dialog, "✓ Save")
+
+        assert "Cannot Create Directory" in dialogs.text
+        assert not was_closed(dialog)
+
+    def test_a_folder_without_its_full_path(self, dialogs):
+        """It would depend on how Anki was started."""
+        dialog = BackupDialog()
+        dialog.dir_input.setText("backups")
+
+        click(dialog, "✓ Save")
+
+        assert "full path" in dialogs.text
+        assert not was_closed(dialog)
+
+    def test_settings_that_cannot_be_written(self, folder, dialogs, monkeypatch):
+        folder.mkdir()
+        dialog = BackupDialog()
+        dialog.max_files_spin.setValue(3)
+
+        def fail(*_):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(cm.meta_store, "_write_atomic", fail)
+        click(dialog, "✓ Save")
+
+        assert "Settings Not Saved" in dialogs.text
+        assert not was_closed(dialog)
+
+
+def test_it_opens_from_the_menu(mw, dialogs):
+    backup_dialog.show_backup_dialog()
+
+    (dialog,) = dialogs.shown
+    assert isinstance(dialog, BackupDialog)
+    assert dialog.parent() is mw

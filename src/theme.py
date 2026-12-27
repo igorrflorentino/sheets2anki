@@ -16,26 +16,18 @@ dialogs already reference (``accent_primary``, ``bg``, ``card_bg``, ``button_bg`
 (``self.colors = get_colors()``) and ``styled_messages`` keeps its exact values.
 """
 
+from .compat import QFrame
+from .compat import QLabel
+from .compat import QVBoxLayout
+from .compat import theme_manager
+
 
 def is_dark_mode() -> bool:
     """Return True when Anki is in night mode. The single source of truth.
 
-    Prefer Anki's ``theme_manager.night_mode`` over palette-lightness heuristics, which
-    can misread custom themes.
+    Unlike the lightness of the window's palette, this also holds for custom themes.
     """
-    try:
-        from aqt import theme
-
-        if hasattr(theme, "theme_manager"):
-            return bool(theme.theme_manager.night_mode)
-        # Fallback for older Anki versions.
-        from aqt import mw as main_window
-
-        if main_window and hasattr(main_window, "pm"):
-            return bool(main_window.pm.night_mode())
-    except Exception:
-        pass
-    return False
+    return bool(theme_manager.night_mode)
 
 
 # -----------------------------------------------------------------------------
@@ -231,6 +223,23 @@ def groupbox_qss(colors: dict) -> str:
     """
 
 
+def list_dialog_qss(colors: dict) -> str:
+    """Base styling of dialogs whose main part is a scrollable list."""
+    return f"""
+        QDialog {{
+            background-color: {colors['bg']};
+            color: {colors['text']};
+        }}
+        QScrollArea {{
+            border: 1px solid {colors['border']};
+            border-radius: {RADIUS_SMALL};
+            background-color: {colors['card_bg']};
+        }}
+        QScrollArea > QWidget > QWidget {{ background-color: {colors['card_bg']}; }}
+        QCheckBox {{ color: {colors['text']}; font-size: 12pt; }}
+    """
+
+
 def base_dialog_qss(colors: dict) -> str:
     """Shared base styling appended to every dialog: a consistent scrollbar and a
     consistent QGroupBox delimitation. Append after the dialog's own stylesheet."""
@@ -244,17 +253,13 @@ def base_dialog_qss(colors: dict) -> str:
 # =============================================================================
 
 
-def make_header(colors: dict, title: str, subtitle: str = ""):
+def make_header(colors: dict, title: str, subtitle: str = "") -> QFrame:
     """Build the standard gradient header banner used at the top of every dialog.
 
     Returns a ``QFrame`` (objectName ``headerFrame``) with the blue gradient
     background, a bold white title and an optional white subtitle — replacing the
     per-dialog copies of this exact block.
     """
-    from .compat import QFrame
-    from .compat import QLabel
-    from .compat import QVBoxLayout
-
     frame = QFrame()
     frame.setObjectName("headerFrame")
     frame.setStyleSheet(f"""
@@ -280,108 +285,11 @@ def make_header(colors: dict, title: str, subtitle: str = ""):
 
     if subtitle:
         subtitle_label = QLabel(subtitle)
-        subtitle_label.setStyleSheet("font-size: 12pt; opacity: 0.9;")
+        subtitle_label.setStyleSheet("font-size: 12pt;")
         subtitle_label.setWordWrap(True)
         layout.addWidget(subtitle_label)
 
     return frame
-
-
-def make_radio_option_card(
-    colors: dict,
-    *,
-    key: str,
-    checked: bool,
-    title: str,
-    badge: str,
-    description: str,
-    accent_color: str,
-    button_group,
-    button_id: int,
-):
-    """Build a clickable radio "option card" (radio + title/badge/description).
-
-    Shared by the deck-options and timer dialogs (their cards were byte-identical
-    apart from the key and the checked condition). Adds ``radio`` to
-    ``button_group`` under ``button_id`` and makes the whole card click-to-select.
-    """
-    from .compat import QFrame
-    from .compat import QHBoxLayout
-    from .compat import QLabel
-    from .compat import QRadioButton
-    from .compat import QVBoxLayout
-
-    card = QFrame()
-    card.setObjectName(f"card_{key}")
-    card.setStyleSheet(f"""
-        QFrame#card_{key} {{
-            background-color: {colors['card_bg']};
-            border: 2px solid {colors['border']};
-            border-radius: 10px;
-            padding: 5px;
-        }}
-        QFrame#card_{key}:hover {{
-            border-color: {accent_color};
-        }}
-    """)
-
-    card_layout = QHBoxLayout(card)
-    card_layout.setContentsMargins(15, 12, 15, 12)
-    card_layout.setSpacing(15)
-
-    radio = QRadioButton()
-    radio.setChecked(checked)
-    radio.setStyleSheet(f"""
-        QRadioButton::indicator {{
-            width: 22px;
-            height: 22px;
-        }}
-        QRadioButton::indicator:checked {{
-            background-color: {colors['accent_primary']};
-            border: 2px solid {colors['accent_primary']};
-            border-radius: 11px;
-        }}
-        QRadioButton::indicator:unchecked {{
-            background-color: {colors['card_bg']};
-            border: 2px solid {colors['border']};
-            border-radius: 11px;
-        }}
-    """)
-    button_group.addButton(radio, button_id)
-    card_layout.addWidget(radio)
-
-    content_layout = QVBoxLayout()
-    content_layout.setSpacing(4)
-
-    title_row = QHBoxLayout()
-    title_label = QLabel(title)
-    title_label.setStyleSheet(
-        f"font-size: 13pt; font-weight: bold; color: {colors['text']};"
-    )
-    title_row.addWidget(title_label)
-
-    badge_label = QLabel(badge)
-    badge_label.setStyleSheet(f"""
-        background-color: {accent_color};
-        color: white;
-        font-size: 12pt;
-        font-weight: bold;
-        padding: 3px 10px;
-        border-radius: 10px;
-    """)
-    title_row.addWidget(badge_label)
-    title_row.addStretch()
-    content_layout.addLayout(title_row)
-
-    desc_label = QLabel(description)
-    desc_label.setStyleSheet(f"font-size: 12pt; color: {colors['text_secondary']};")
-    desc_label.setWordWrap(True)
-    content_layout.addWidget(desc_label)
-
-    card_layout.addLayout(content_layout, 1)
-
-    card.mousePressEvent = lambda e: radio.setChecked(True)
-    return card
 
 
 def primary_button_qss(colors: dict, kind: str = "primary") -> str:

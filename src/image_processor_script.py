@@ -1,353 +1,258 @@
-"""
-Embedded Google Apps Script content for image processing.
-This is bundled with the addon so users can copy it to their clipboard.
+"""The Google Apps Script that turns the images of a spreadsheet into links.
+
+The user copies it from the configuration dialog into their Google account, where
+``image_processor`` calls it. Raise ``SCRIPT_VERSION`` with every change: the dialog then
+asks users of an older version to copy it again.
 """
 
-APPS_SCRIPT_CONTENT = r"""/**
- * Sheets2Anki Image Processor - Google Apps Script (Standalone)
- * 
- * Deploy this script ONCE as a standalone Web App. It works with ANY
- * spreadsheet - the addon sends the spreadsheet_id in each request.
- * 
- * Two-column workflow on the "Notes" sheet:
- *   - "IMAGE" column: contains the original in-cell images (NEVER modified)
- *   - "HTML IMAGE" column: receives the processed HTML <img> tags
- * 
- * Flow:
- * 1. Opens the target spreadsheet by ID
- * 2. Scans the "IMAGE" column for in-cell images
- * 3. Uploads new images to ImgBB
- * 4. Writes HTML <img> tags into the corresponding "HTML IMAGE" cell
- * 5. Skips rows where "HTML IMAGE" is already filled (to reprocess, clear it)
- * 
- * Deploy as a Web App (script.google.com > New Project):
- *   - Execute as: Me
- *   - Who has access: Anyone
- * 
- * The Sheets2Anki addon triggers this script via HTTP POST.
+import base64
+import hashlib
+
+SCRIPT_VERSION = "4.0"
+
+_SCRIPT = r"""/**
+ * Sheets2Anki Image Processor - Google Apps Script
+ *
+ * Anki cannot read the images in the cells of a spreadsheet. This script uploads them to
+ * ImgBB, and writes their links into another column of the tab that is synchronized:
+ *
+ *   - "IMAGE" column: your images. The script never changes it.
+ *   - "HTML IMAGE" column: receives an <img> tag for each image.
+ *
+ * Rows whose "HTML IMAGE" cell is filled are skipped. To process an image again, for
+ * example because you replaced it, clear that cell.
+ *
+ * Installation, once for all your spreadsheets:
+ *   1. https://script.google.com > New project > paste this script > Save
+ *   2. Deploy > New deployment > Web app > Execute as: Me, Who has access: Anyone
+ *   3. Copy the Web App URL into Sheets2Anki
+ *
+ * Update: paste the new script over the old one > Save > Deploy > Manage deployments >
+ * Edit > Version: New version > Deploy. The Web App URL stays the same.
  */
 
+const VERSION = "@@VERSION@@";
+
+// This script can open all your spreadsheets, and anybody can send it requests. It only
+// answers those that contain your ImgBB API key. This is the SHA-256 hash of the key that
+// was entered in Sheets2Anki when you copied the script.
+const KEY_HASH = "@@KEY_HASH@@";
+
+// Sheets2Anki waits two minutes. The next synchronization goes on with the rest.
+const MAX_SECONDS = 90;
+
 // ============================================================================
-// WEB APP ENTRY POINT
+// REQUESTS
 // ============================================================================
 
 /**
- * Handles POST requests from the Sheets2Anki addon.
- * 
- * Expected JSON payload:
- *   { "imgbb_api_key": "your_api_key", "spreadsheet_id": "abc123..." }
- * 
- * Returns JSON:
- *   { "success": bool, "images_found": int, "images_processed": int,
- *     "already_processed": int, "errors": [...], "message": "..." }
+ * Handles the requests of Sheets2Anki.
+ *
+ * Request: { "imgbb_api_key": "...", "spreadsheet_id": "...", "sheet_gid": "0" }
+ *   Without a spreadsheet_id, it only checks the key. Without a sheet_gid, it takes the
+ *   first tab, as the synchronization does.
+ * Reply: { "version": "...", "success": true, "message": "...", "errors": [], ... }
  */
 function doPost(e) {
   try {
-    var payload = JSON.parse(e.postData.contents);
-    var imgbbApiKey = payload.imgbb_api_key;
-    var spreadsheetId = payload.spreadsheet_id;
-    
-    if (!imgbbApiKey) {
-      return jsonResponse_({
-        success: false,
-        message: "Missing imgbb_api_key in request payload"
-      });
+    const request = JSON.parse(e.postData.contents);
+    checkKey_(request.imgbb_api_key);
+    if (!request.spreadsheet_id) {
+      return reply_({ success: true, message: "The script is ready." });
     }
-    
-    if (!spreadsheetId) {
-      return jsonResponse_({
-        success: false,
-        message: "Missing spreadsheet_id in request payload"
-      });
-    }
-    
-    var result = processImages_(spreadsheetId, imgbbApiKey);
-    return jsonResponse_(result);
-    
+    const sheet = findSheet_(request.spreadsheet_id, request.sheet_gid);
+    return reply_(processImages_(sheet, request.imgbb_api_key));
   } catch (error) {
-    return jsonResponse_({
-      success: false,
-      message: "Script error: " + error.message,
-      errors: [error.message]
-    });
+    return reply_({ success: false, message: error.message });
   }
 }
 
 /**
- * Handles GET requests (used for testing connectivity).
+ * Lets you see in a browser that the Web App works.
  */
-function doGet(e) {
-  return jsonResponse_({
-    success: true,
-    message: "Sheets2Anki Image Processor is ready",
-    version: "3.0"
-  });
+function doGet() {
+  return reply_({ success: true, message: "The Sheets2Anki Image Processor is ready." });
+}
+
+function reply_(result) {
+  return ContentService
+    .createTextOutput(JSON.stringify(Object.assign({ version: VERSION }, result)))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function checkKey_(key) {
+  const hash = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256, String(key || ""), Utilities.Charset.UTF_8
+  );
+  if (Utilities.base64Encode(hash) !== KEY_HASH) {
+    throw new Error(
+      "The script only accepts the ImgBB API key it was copied with. Copy it again from " +
+      "'Configure Image Processor' in Sheets2Anki, and deploy a new version of it."
+    );
+  }
 }
 
 // ============================================================================
-// CORE IMAGE PROCESSING
+// SPREADSHEET
 // ============================================================================
 
 /**
- * Processes in-cell images from the "IMAGE" column → uploads to ImgBB →
- * writes HTML <img> tags into the "HTML IMAGE" column.
- * 
- * The original image in "IMAGE" is NEVER modified.
- * If the corresponding "HTML IMAGE" cell is NOT empty, the row is skipped
- * (already processed).
- * 
- * To reprocess an image, simply clear the "HTML IMAGE" cell for that row.
- * 
- * @param {string} spreadsheetId - Google Sheets spreadsheet ID
- * @param {string} imgbbApiKey - ImgBB API key
- * @returns {Object} Processing results
+ * Returns the tab that is synchronized.
  */
-function processImages_(spreadsheetId, imgbbApiKey) {
-  var ss;
+function findSheet_(spreadsheetId, gid) {
+  let sheets;
   try {
-    ss = SpreadsheetApp.openById(spreadsheetId);
-  } catch (e) {
-    return {
-      success: false,
-      images_found: 0,
-      images_processed: 0,
-      already_processed: 0,
-      message: "Cannot open spreadsheet. Make sure the ID is correct and you have access. Error: " + e.message,
-      errors: [e.message]
-    };
+    sheets = SpreadsheetApp.openById(spreadsheetId).getSheets();
+  } catch (error) {
+    throw new Error(
+      "The Google account of the script cannot open the spreadsheet. It needs permission " +
+      "to edit it. " + error.message
+    );
   }
-  
-  var sheet = ss.getSheetByName("Notes");
-  
+  const sheet = gid
+    ? sheets.find((candidate) => String(candidate.getSheetId()) === String(gid))
+    : sheets.find((candidate) => !candidate.isSheetHidden());
   if (!sheet) {
-    return {
-      success: true,
-      images_found: 0,
-      images_processed: 0,
-      already_processed: 0,
-      message: "No 'Notes' sheet found in spreadsheet",
-      errors: []
-    };
+    throw new Error("The spreadsheet no longer has the tab that is synchronized.");
   }
-  
-  // Find both columns by scanning the header row
-  var headerRow = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-  var sourceCol = -1;  // "IMAGE" column (source - contains in-cell images)
-  var outputCol = -1;  // "HTML IMAGE" column (output - receives HTML tags)
-  
-  for (var h = 0; h < headerRow.length; h++) {
-    var colName = String(headerRow[h]).trim().toUpperCase();
-    if (colName === "IMAGE") {
-      sourceCol = h + 1;
-    } else if (colName === "HTML IMAGE") {
-      outputCol = h + 1;
+  return sheet;
+}
+
+/**
+ * Returns the number of the column with this name, or 0. As in Sheets2Anki, the last one
+ * counts if there are several.
+ */
+function findColumn_(sheet, name) {
+  const width = Math.max(sheet.getLastColumn(), 1);
+  const names = sheet.getRange(1, 1, 1, width).getValues()[0];
+  return names.map((cell) => String(cell).trim().toUpperCase()).lastIndexOf(name) + 1;
+}
+
+/**
+ * Returns the cells of a column below its header.
+ */
+function readColumn_(sheet, column) {
+  const height = sheet.getLastRow() - 1;
+  if (!column || height < 1) {
+    return [];
+  }
+  return sheet.getRange(2, column, height, 1).getValues().map((row) => row[0]);
+}
+
+function isImage_(value) {
+  return Boolean(value) && typeof value.getContentUrl === "function";
+}
+
+// ============================================================================
+// IMAGES
+// ============================================================================
+
+/**
+ * Uploads the images of a tab that have no link yet, and writes their links.
+ */
+function processImages_(sheet, apiKey) {
+  const start = Date.now();
+  const idColumn = findColumn_(sheet, "ID");
+  const tagColumn = findColumn_(sheet, "HTML IMAGE");
+  const ids = readColumn_(sheet, idColumn);
+  const tags = readColumn_(sheet, tagColumn);
+  const errors = [];
+  let found = 0;
+  let processed = 0;
+  let done = 0;
+  let left = 0;
+
+  readColumn_(sheet, findColumn_(sheet, "IMAGE")).forEach((image, index) => {
+    if (!isImage_(image)) {
+      return;
     }
-  }
-  
-  if (sourceCol === -1) {
-    return {
-      success: true,
-      images_found: 0,
-      images_processed: 0,
-      already_processed: 0,
-      message: "No 'IMAGE' column found in 'Notes' sheet",
-      errors: []
-    };
-  }
-  
-  if (outputCol === -1) {
-    return {
-      success: true,
-      images_found: 0,
-      images_processed: 0,
-      already_processed: 0,
-      message: "No 'HTML IMAGE' column found in 'Notes' sheet",
-      errors: []
-    };
-  }
-  
-  var lastRow = sheet.getLastRow();
-  
-  if (lastRow < 2) {
-    return {
-      success: true,
-      images_found: 0,
-      images_processed: 0,
-      already_processed: 0,
-      message: "No data rows in 'Notes' sheet",
-      errors: []
-    };
-  }
-  
-  var imagesFound = 0;
-  var imagesProcessed = 0;
-  var alreadyProcessed = 0;
-  var errors = [];
-  
-  // Read both columns at once: source (IMAGE) and output (HTML IMAGE)
-  var numRows = lastRow - 1;
-  var sourceValues = sheet.getRange(2, sourceCol, numRows, 1).getValues();
-  var outputValues = sheet.getRange(2, outputCol, numRows, 1).getValues();
-  
-  for (var r = 0; r < numRows; r++) {
-    var sourceValue = sourceValues[r][0];
-    var outputValue = outputValues[r][0];
-    var row = r + 2; // actual row (1-indexed, skip header)
-    
-    // Skip rows where IMAGE column is empty or plain text (no image)
-    if (!sourceValue || typeof sourceValue === "string" || typeof sourceValue === "number") {
-      continue;
+    found++;
+    if (!tagColumn) {
+      throw new Error(
+        "The tab '" + sheet.getName() + "' has images, but no column 'HTML IMAGE' for " +
+        "their links. Add this column to the first row."
+      );
     }
-    
-    // This row has something in the IMAGE column (likely a CellImage)
-    imagesFound++;
-    
-    // If HTML IMAGE column is NOT empty, skip (already processed)
-    if (outputValue && String(outputValue).trim() !== "") {
-      alreadyProcessed++;
-      continue;
+    if (String(tags[index]).trim()) {
+      done++;
+      return;
     }
-    
-    // Process the in-cell image from the IMAGE column
+    if (Date.now() - start > MAX_SECONDS * 1000) {
+      left++;
+      return;
+    }
+    const row = index + 2;
     try {
-      var contentUrl = null;
-      
-      if (typeof sourceValue.getContentUrl === "function") {
-        contentUrl = sourceValue.getContentUrl();
-      } else if (typeof sourceValue.getUrl === "function") {
-        contentUrl = sourceValue.getUrl();
+      const url = upload_(image, apiKey, "sheets2anki_row" + row);
+      // The upload takes a while. Somebody may have sorted the rows, or added one.
+      SpreadsheetApp.flush();
+      if (idColumn && String(sheet.getRange(row, idColumn).getValue()) !== String(ids[index])) {
+        throw new Error("The rows of the spreadsheet were moved during the upload.");
       }
-      
-      if (!contentUrl) {
-        errors.push("Row " + row + ": could not get image URL from IMAGE cell");
-        continue;
-      }
-      
-      // Fetch the image
-      var response = UrlFetchApp.fetch(contentUrl);
-      var imageBlob = response.getBlob();
-      
-      // Upload to ImgBB
-      var imgbbUrl = uploadToImgBB_(imageBlob, imgbbApiKey, "sheets2anki_row" + row);
-      
-      if (!imgbbUrl) {
-        errors.push("Failed to upload image at row " + row);
-        continue;
-      }
-      
-      // Write HTML tag to the HTML IMAGE column (never touches the IMAGE column)
-      var htmlTag = '<img src="' + imgbbUrl + '" style="max-width: 400px; height: auto;">';
-      sheet.getRange(row, outputCol).setValue(htmlTag);
-      
-      imagesProcessed++;
-      
-    } catch (cellError) {
-      errors.push("Error processing image at row " + row + ": " + cellError.message);
+      sheet.getRange(row, tagColumn).setValue(
+        '<img src="' + url + '" style="max-width: 400px; height: auto;">'
+      );
+      processed++;
+    } catch (error) {
+      errors.push("Row " + row + ": " + String(error.message).slice(0, 200));
     }
-  }
-  
-  // No images found at all
-  if (imagesFound === 0) {
-    return {
-      success: true,
-      images_found: 0,
-      images_processed: 0,
-      already_processed: 0,
-      message: "No in-cell images found in 'IMAGE' column",
-      errors: []
-    };
-  }
-  
-  // Build summary message
-  var message = "";
-  if (imagesProcessed > 0 && alreadyProcessed > 0) {
-    message = "Processed " + imagesProcessed + " new image(s), " + alreadyProcessed + " already up to date";
-  } else if (imagesProcessed > 0) {
-    message = "Successfully processed " + imagesProcessed + " image(s)";
-  } else if (alreadyProcessed > 0) {
-    message = "All " + alreadyProcessed + " image(s) already processed - nothing to do";
-  } else if (errors.length > 0) {
-    message = "Failed to process images";
-  }
-  
-  if (errors.length > 0) {
-    message += " (" + errors.length + " error(s))";
-  }
-  
+  });
+
   return {
-    success: errors.length === 0 || imagesProcessed > 0,
-    images_found: imagesFound,
-    images_processed: imagesProcessed,
-    already_processed: alreadyProcessed,
-    message: message,
-    errors: errors
+    success: errors.length === 0 && left === 0,
+    message: describe_(processed, done, left, errors),
+    images_found: found,
+    images_processed: processed,
+    already_processed: done,
+    errors: errors,
   };
 }
 
-// ============================================================================
-// ImgBB UPLOAD
-// ============================================================================
-
-/**
- * Uploads an image blob to ImgBB.
- * 
- * @param {Blob} imageBlob - Image blob to upload
- * @param {string} apiKey - ImgBB API key
- * @param {string} name - Image name
- * @returns {string|null} ImgBB URL or null on failure
- */
-function uploadToImgBB_(imageBlob, apiKey, name) {
-  try {
-    var imageBase64 = Utilities.base64Encode(imageBlob.getBytes());
-    
-    var formData = {
-      "key": apiKey,
-      "image": imageBase64,
-      "name": name
-    };
-    
-    var options = {
-      "method": "post",
-      "payload": formData,
-      "muteHttpExceptions": true
-    };
-    
-    var response = UrlFetchApp.fetch("https://api.imgbb.com/1/upload", options);
-    var responseCode = response.getResponseCode();
-    
-    if (responseCode !== 200) {
-      Logger.log("ImgBB upload failed with code " + responseCode + ": " + response.getContentText());
-      return null;
-    }
-    
-    var result = JSON.parse(response.getContentText());
-    
-    if (result.success) {
-      return result.data.url;
-    } else {
-      Logger.log("ImgBB error: " + JSON.stringify(result.error));
-      return null;
-    }
-    
-  } catch (error) {
-    Logger.log("Upload error: " + error.message);
-    return null;
+function describe_(processed, done, left, errors) {
+  const parts = [];
+  if (processed) {
+    parts.push(processed + " uploaded");
   }
+  if (done) {
+    parts.push(done + " uploaded earlier");
+  }
+  if (left) {
+    parts.push(left + " left for the next synchronization");
+  }
+  if (errors.length) {
+    parts.push(errors.length + " failed (" + errors[0] + ")");
+  }
+  return parts.length ? "Images: " + parts.join(", ") : "No images";
 }
 
-// ============================================================================
-// UTILITY FUNCTIONS
-// ============================================================================
-
 /**
- * Creates a JSON response for the web app.
- * 
- * @param {Object} data - Response data
- * @returns {TextOutput} JSON response
+ * Uploads an image to ImgBB and returns its address.
  */
-function jsonResponse_(data) {
-  return ContentService
-    .createTextOutput(JSON.stringify(data))
-    .setMimeType(ContentService.MimeType.JSON);
+function upload_(image, apiKey, name) {
+  const blob = UrlFetchApp.fetch(image.getContentUrl()).getBlob();
+  const response = UrlFetchApp.fetch("https://api.imgbb.com/1/upload", {
+    method: "post",
+    payload: { key: apiKey, image: Utilities.base64Encode(blob.getBytes()), name: name },
+    muteHttpExceptions: true,
+  });
+  let reply = {};
+  try {
+    reply = JSON.parse(response.getContentText());
+  } catch (error) {
+    // Not from ImgBB itself, but for example from a proxy. The status tells enough.
+  }
+  if (!reply.success) {
+    const reason = reply.error && reply.error.message;
+    throw new Error("ImgBB: " + (reason || "HTTP " + response.getResponseCode()));
+  }
+  return reply.data.url;
 }
 """
+
+
+def script_for(imgbb_api_key: str) -> str:
+    """Returns the script. It only accepts requests that contain this key."""
+    key_hash = base64.b64encode(hashlib.sha256(imgbb_api_key.encode()).digest())
+    return _SCRIPT.replace("@@VERSION@@", SCRIPT_VERSION).replace(
+        "@@KEY_HASH@@", key_hash.decode()
+    )

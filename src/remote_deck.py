@@ -1,0 +1,281 @@
+"""Turns the TSV export of a spreadsheet into a ``RemoteDeck``.
+
+Nothing here touches Anki's collection, so all of it can run on a worker thread.
+"""
+
+import csv
+import io
+import re
+from typing import Any
+
+from . import templates_and_definitions as cols
+from .naming import nfc
+from .sheet_url import RemoteDeckError
+from .sheet_url import download_tsv_data
+from .templates_and_definitions import DEFAULT_STUDENT
+
+# Google Sheets writes TRUE in the language of the spreadsheet.
+_SYNC_TRUE_VALUES = frozenset(
+    {"true", "1", "yes", "sim", "verdadeiro", "verdadero", "vrai", "vero", "wahr"}
+)
+# Characters Anki removes from fields. They have to go here too, or the field would look
+# changed in every sync.
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+Row = dict[str, Any]
+
+
+class NotADeckError(RemoteDeckError):
+    """The tab was downloaded, but it does not contain a deck."""
+
+
+# =============================================================================
+# ROW HELPERS
+# =============================================================================
+
+
+def row_id(row: Row) -> str:
+    """Returns the ID column of a row."""
+    return str(row.get(cols.identifier, "")).strip()
+
+
+def is_marked_for_sync(row: Row) -> bool:
+    """Checks the SYNC column of a row."""
+    return str(row.get(cols.is_sync, "")).strip().lower() in _SYNC_TRUE_VALUES
+
+
+def has_reverse(row: Row) -> bool:
+    """Checks whether a row also asks for a reverse note."""
+    return bool(row.get(cols.reverse, "").strip())
+
+
+def row_students(row: Row) -> list[str]:
+    """
+    Returns the students of a row, each once, in order.
+
+    A row with an empty STUDENTS column belongs to ``DEFAULT_STUDENT``.
+    """
+    names = (s.strip() for s in row.get(cols.students, "").split(","))
+    return list(dict.fromkeys(s for s in names if s)) or [DEFAULT_STUDENT]
+
+
+# =============================================================================
+# REMOTE DECK
+# =============================================================================
+
+
+class RemoteDeck:
+    """Rows of a spreadsheet, with the metrics shown in dialogs and reports."""
+
+    def __init__(self, name: str = "", url: str = "") -> None:
+        self.name = name
+        self.url = url
+        self.notes: list[Row] = []
+        self.headers: list[str] = []
+
+        self.total_table_lines = 0
+        self.valid_note_lines = 0  # rows with an ID
+        self.invalid_note_lines = 0  # rows with content but no ID
+        self.ignored_ghost_rows = 0  # rows without any content
+        self.sync_marked_lines = 0
+        self.potential_student_notes = 0
+        self.potential_missing_students_notes = 0
+        self.unique_students: set[str] = set()
+        self.notes_per_student: dict[str, int] = {}
+        self.duplicate_ids: list[str] = []
+        self._ids: set[str] = set()
+
+    @property
+    def total_potential_anki_notes(self) -> int:
+        """Notes there would be if every student were enabled."""
+        return self.potential_student_notes + self.potential_missing_students_notes
+
+    def add_note(self, row: Row) -> None:
+        """Adds a row and updates the metrics."""
+        if not row:
+            return
+        self.total_table_lines += 1
+
+        if not row_id(row):
+            # Checkbox columns are often filled down past the last row, so a SYNC value
+            # alone does not make a row.
+            if any(v and v.strip() for k, v in row.items() if k != cols.is_sync):
+                self.invalid_note_lines += 1
+                self.notes.append(row)
+            else:
+                self.ignored_ghost_rows += 1
+            return
+
+        self.notes.append(row)
+        self.valid_note_lines += 1
+        if is_marked_for_sync(row):
+            self.sync_marked_lines += 1
+        self._count_id(row_id(row))
+        self._count_students(row)
+
+    def _count_id(self, note_id: str) -> None:
+        if note_id in self._ids and note_id not in self.duplicate_ids:
+            self.duplicate_ids = sorted([*self.duplicate_ids, note_id])
+        self._ids.add(note_id)
+
+    def _count_students(self, row: Row) -> None:
+        per_student = 2 if has_reverse(row) else 1
+        for student in row_students(row):
+            self.notes_per_student[student] = (
+                self.notes_per_student.get(student, 0) + per_student
+            )
+            if student == DEFAULT_STUDENT:
+                self.potential_missing_students_notes += per_student
+            else:
+                self.potential_student_notes += per_student
+                self.unique_students.add(student)
+
+    def get_statistics(self) -> dict[str, Any]:
+        """Returns the metrics as a dictionary."""
+        return {
+            "total_table_lines": self.total_table_lines,
+            "valid_note_lines": self.valid_note_lines,
+            "invalid_note_lines": self.invalid_note_lines,
+            "ignored_ghost_rows": self.ignored_ghost_rows,
+            "sync_marked_lines": self.sync_marked_lines,
+            "total_potential_anki_notes": self.total_potential_anki_notes,
+            "potential_student_notes": self.potential_student_notes,
+            "potential_missing_students_notes": self.potential_missing_students_notes,
+            "unique_students_count": len(self.unique_students),
+            "notes_per_student": self.notes_per_student.copy(),
+        }
+
+
+def getRemoteDeck(
+    url: str, timeout: int = 30, attempts: int = 1, gid: str | None = None
+) -> RemoteDeck:
+    """
+    Downloads and parses a spreadsheet.
+
+    Raises:
+        RemoteDeckError: With a message meant for the user.
+    """
+    data = download_tsv_data(url, timeout=timeout, attempts=attempts, gid=gid)
+    return build_remote_deck_from_tsv(parse_tsv_data(data), url)
+
+
+# =============================================================================
+# PARSING
+# =============================================================================
+
+
+def _parse_quoted(text: str, width: int) -> list[list[str]] | None:
+    """
+    Reads TSV whose cells are quoted when they contain a tab or a line break.
+
+    Returns:
+        None unless every row turns out as wide as the header, that is, unless the text
+        really is written that way.
+    """
+    try:
+        rows = list(csv.reader(io.StringIO(text), delimiter="\t", strict=True))
+    except csv.Error:
+        return None
+    return rows if all(len(row) == width for row in rows) else None
+
+
+def parse_tsv_data(tsv_data: str) -> dict[str, Any]:
+    """
+    Splits a TSV export into headers and rows.
+
+    Google Sheets does not quote TSV cells, so a quotation mark is ordinary text. Always
+    reading it as quoting made a cell like ``"unfinished`` swallow all rows after it,
+    whose notes were then deleted. Quoting is only considered when the plain rows do not
+    fit the header.
+
+    Returns:
+        ``{"headers": [...], "rows": [[...], ...]}``
+
+    Raises:
+        NotADeckError: No data, or a required column is missing.
+    """
+    # The same Unicode form Anki stores, so accented text compares equal after a sync.
+    text = nfc(tsv_data).removeprefix("\ufeff")
+    # Only line breaks are trimmed around the text: a leading tab is an empty header.
+    text = _CONTROL_CHARACTERS.sub("", text).strip("\n")
+    if not text.strip():
+        raise NotADeckError("The spreadsheet is empty.")
+
+    rows = [line.split("\t") for line in text.split("\n")]
+    width = len(rows[0])
+    if any(len(row) != width for row in rows):
+        rows = _parse_quoted(text, width) or rows
+    headers = [header.strip() for header in rows[0]]
+
+    missing = [h for h in cols.REQUIRED_HEADERS if h not in headers]
+    if missing:
+        raise NotADeckError(
+            f"Mandatory headers missing: {missing}. The first row of the sheet must "
+            f"contain the column names."
+        )
+    return {"headers": headers, "rows": rows[1:]}
+
+
+def build_remote_deck_from_tsv(parsed_data: dict[str, Any], url: str) -> RemoteDeck:
+    """Builds a ``RemoteDeck`` from the output of ``parse_tsv_data``."""
+    headers = parsed_data["headers"]
+    deck = RemoteDeck(url=url)
+    deck.headers = headers
+    for cells in parsed_data["rows"]:
+        padded = [*cells, *[""] * (len(headers) - len(cells))]
+        row: Row = {h: c.strip() for h, c in zip(headers, padded, strict=False) if h}
+        if row_id(row) and is_marked_for_sync(row):
+            row["tags"] = create_tags_from_fields(row)
+        deck.add_note(row)
+    return deck
+
+
+# =============================================================================
+# TAGS
+# =============================================================================
+
+
+def clean_tag_text(text: str) -> str:
+    """Makes text usable as one tag level (Anki tags ignore case, so lowercase)."""
+    cleaned = re.sub(r"[ :;]", "_", text.strip())
+    return re.sub(r"[^\w\-\[\]]", "", cleaned).lower()
+
+
+def _split_tags(text: str) -> list[str]:
+    """Splits by commas, or by semicolons if there are no commas."""
+    return text.split("," if "," in text else ";")
+
+
+def create_tags_from_fields(row: Row) -> list[str]:
+    """
+    Creates the hierarchical tags of a row, all below ``sheets2anki``.
+
+    Topic, subtopic, concept and importance always produce a tag, with a
+    ``[missing_...]`` placeholder when the column is empty.
+    """
+
+    def level(column: str, default: str) -> str:
+        return clean_tag_text(row.get(column, "")) or clean_tag_text(default)
+
+    topic = level(cols.hierarchy_2, cols.DEFAULT_TOPIC)
+    subtopic = level(cols.hierarchy_3, cols.DEFAULT_SUBTOPIC)
+    concept = level(cols.hierarchy_4, cols.DEFAULT_CONCEPT)
+    importance = level(cols.hierarchy_1, cols.DEFAULT_IMPORTANCE)
+
+    branches = [
+        f"{cols.TAG_TOPICS}::{topic}::{subtopic}::{concept}",
+        f"{cols.TAG_CONCEPTS}::{concept}",
+        f"{cols.TAG_IMPORTANCE}::{importance}",
+    ]
+    lists = (
+        (cols.TAG_EXAM_BOARDS, row.get(cols.tags_1, "").split(",")),
+        (cols.TAG_YEARS, [row.get(cols.tags_2, "")]),
+        (cols.TAG_CAREERS, row.get(cols.tags_3, "").split(",")),
+        (cols.TAG_ADDITIONAL, _split_tags(row.get(cols.tags_4, ""))),
+    )
+    for branch, values in lists:
+        cleaned = (clean_tag_text(value) for value in values)
+        branches.extend(f"{branch}::{value}" for value in cleaned if value)
+
+    tags = [cols.TAG_ROOT, *(f"{cols.TAG_ROOT}::{branch}" for branch in branches)]
+    return list(dict.fromkeys(tags))

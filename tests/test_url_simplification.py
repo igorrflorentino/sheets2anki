@@ -52,14 +52,14 @@ class TestSpreadsheetIdExtraction:
         result = extract_spreadsheet_id_from_url(url)
         assert result is None
 
-    def test_extract_from_non_edit_google_url(self):
-        """Test with Google Sheets URL but not an edit one."""
+    def test_extract_from_view_url(self):
+        """Links to view a spreadsheet lead to the same data as links to edit it."""
         from src.utils import extract_spreadsheet_id_from_url
 
         url = "https://docs.google.com/spreadsheets/d/1abc123/view"
 
         result = extract_spreadsheet_id_from_url(url)
-        assert result is None
+        assert result == "1abc123"
 
 
 @pytest.mark.unit
@@ -157,13 +157,24 @@ class TestEditUrlToTsv:
 
         assert "URL must be a non-empty string" in str(exc_info.value)
 
-    def test_convert_non_edit_google_url(self):
-        """Test with Google Sheets URL but not an edit one."""
+    def test_convert_view_url(self):
+        """Links to view a spreadsheet can be downloaded too."""
+        from src.utils import convert_edit_url_to_tsv
+
+        url = "https://docs.google.com/spreadsheets/d/1abc123/view"
+
+        result = convert_edit_url_to_tsv(url)
+        assert (
+            result == "https://docs.google.com/spreadsheets/d/1abc123/export?format=tsv"
+        )
+
+    def test_convert_published_url(self):
+        """A published copy has no export link."""
         import pytest
 
         from src.utils import convert_edit_url_to_tsv
 
-        url = "https://docs.google.com/spreadsheets/d/1abc123/view"
+        url = "https://docs.google.com/spreadsheets/d/e/2PACX-1abc/pub?output=tsv"
 
         with pytest.raises(ValueError) as exc_info:
             convert_edit_url_to_tsv(url)

@@ -1,10 +1,13 @@
-"""
-Enhanced dialog for adding new remote decks.
+"""Dialog in which the user connects a spreadsheet as a new deck.
 
-This module provides a modern, user-friendly interface for adding decks
-with support for automatic naming and conflict resolution.
+The link is checked while the user types: the spreadsheet is downloaded in the background,
+and its content is shown before anything is created.
 """
 
+from typing import Any
+
+from ..background import OperationCancelled
+from ..background import run_off_thread
 from ..compat import AlignCenter
 from ..compat import DialogAccepted
 from ..compat import QDialog
@@ -17,40 +20,61 @@ from ..compat import QPushButton
 from ..compat import QTimer
 from ..compat import QVBoxLayout
 from ..compat import QWidget
+from ..compat import TextFormat_PlainText
 from ..compat import mw
+from ..compat import not_none
 from ..compat import safe_exec
-from ..config_manager import add_remote_deck
-from ..config_manager import get_remote_decks
-from ..config_manager import is_deck_disconnected
-from ..data_processor import RemoteDeckError
-from ..data_processor import getRemoteDeck
+from ..config_manager import get_deck_info
+from ..config_manager import get_deck_local_name
+from ..config_manager import get_download_settings
+from ..debug import add_debug_message
+from ..decks import connect_deck
+from ..decks import preview_local_deck
+from ..decks import resolve_remote_name_conflict
+from ..remote_deck import NotADeckError
+from ..remote_deck import RemoteDeck
+from ..remote_deck import getRemoteDeck
+from ..sheet_url import RemoteDeckError
+from ..sheet_url import extract_gid
+from ..sheet_url import extract_spreadsheet_id_from_url
+from ..sheet_url import fallback_deck_name
+from ..sheet_url import fetch_spreadsheet_title
 from ..styled_messages import StyledMessageBox
-from ..templates_and_definitions import DEFAULT_PARENT_DECK_NAME
 from ..theme import base_dialog_qss
 from ..theme import get_colors
 from ..theme import make_header
 from ..theme import primary_button_qss
 from ..theme import secondary_button_qss
-from ..utils import add_debug_message
-from ..utils import get_or_create_deck
-from ..utils import get_spreadsheet_id_from_url
-from ..utils import validate_url
+
+_TYPING_PAUSE_MS = 1200
+_OTHER_TAB = (
+    "\n\nThe link points to one tab of the spreadsheet. If your questions are in "
+    "another one, open that tab and copy the link again."
+)
+
+
+def _download(
+    url: str, timeout: int, attempts: int, gid: str | None
+) -> tuple[RemoteDeck, str]:
+    """Returns a spreadsheet and a name for it. Runs on a worker thread."""
+    remote_deck = getRemoteDeck(url, timeout, attempts, gid)
+    return remote_deck, fetch_spreadsheet_title(url) or fallback_deck_name(url)
 
 
 class AddDeckDialog(QDialog):
-    """
-    Modern, user-friendly dialog for adding new remote decks.
-    """
+    """Asks for the link of a spreadsheet, shows what is in it, and connects it."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Add Remote Deck")
         self.setModal(True)
         self.setMinimumWidth(520)
 
-        self.remote_deck = None
-        self.suggested_name = ""
-        self.validation_timer = QTimer()
+        self.title = ""
+        self.validation_timer = QTimer(self)
+        self.validation_timer.setSingleShot(True)
+        self.resize_timer = QTimer(self)
+        self.resize_timer.setSingleShot(True)
 
         # Get colors based on current theme
         self.colors = get_colors()
@@ -193,23 +217,15 @@ class AddDeckDialog(QDialog):
 
         layout.addWidget(input_container)
 
-        # Status message area
-        self.status_container = QWidget()
-        status_layout = QHBoxLayout(self.status_container)
-        status_layout.setContentsMargins(0, 0, 0, 0)
-        status_layout.setSpacing(8)
-
         self.status_label = QLabel("")
+        self.status_label.setTextFormat(TextFormat_PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet(f"""
             font-size: 12px;
             color: {self.colors['text_secondary']};
             padding: 4px 0;
         """)
-        status_layout.addWidget(self.status_label)
-        status_layout.addStretch()
-
-        layout.addWidget(self.status_container)
+        layout.addWidget(self.status_label)
 
         group.setLayout(layout)
         return group
@@ -233,10 +249,11 @@ class AddDeckDialog(QDialog):
 
         # Conflict warning (initially hidden)
         self.conflict_warning = QLabel("")
+        self.conflict_warning.setTextFormat(TextFormat_PlainText)
         self.conflict_warning.setVisible(False)
         self.conflict_warning.setStyleSheet(f"""
             font-size: 12px;
-            color: {self.colors['warning']};
+            color: {self.colors['text_primary']};
             background-color: {self.colors['warning_light']};
             border: 1px solid {self.colors['warning']};
             border-radius: 6px;
@@ -251,15 +268,16 @@ class AddDeckDialog(QDialog):
         name_layout.setContentsMargins(0, 8, 0, 0)
         name_layout.setSpacing(6)
 
-        name_label = QLabel("Deck will be created as:")
-        name_label.setStyleSheet(f"""
+        self.name_label = QLabel("")
+        self.name_label.setStyleSheet(f"""
             font-size: 11px;
             color: {self.colors['text_secondary']};
             font-weight: bold;
         """)
-        name_layout.addWidget(name_label)
+        name_layout.addWidget(self.name_label)
 
         self.name_preview = QLabel("")
+        self.name_preview.setTextFormat(TextFormat_PlainText)
         self.name_preview.setStyleSheet(f"""
             font-size: 14px;
             font-weight: bold;
@@ -364,416 +382,188 @@ class AddDeckDialog(QDialog):
 
         return layout
 
-    def _connect_signals(self):
+    def _connect_signals(self) -> None:
         """Connects interface signals."""
-        self.validation_timer.setSingleShot(True)
-        self.validation_timer.timeout.connect(self._validate_url_auto)
-
+        self.validation_timer.timeout.connect(self._validate_url)
+        self.resize_timer.timeout.connect(self._adjust_size)
         self.url_edit.textChanged.connect(self._on_url_changed)
         self.add_button.clicked.connect(self._add_deck)
         self.cancel_button.clicked.connect(self.reject)
 
-    def _adjust_dialog_size(self):
-        """Adjusts window size based on visible content."""
-        QTimer.singleShot(10, self._do_adjust_size)
+    def _adjust_dialog_size(self) -> None:
+        """Adjusts the window to its content, once Qt has laid it out."""
+        self.resize_timer.start(10)
 
-    def _do_adjust_size(self):
-        """Executes window size adjustment."""
-        layout = self.layout()
-        if not layout:
-            return
-
-        # Force layout recalculation
-        layout.activate()
-        self.adjustSize()
-
-        # Get the recommended size
+    def _adjust_size(self) -> None:
+        not_none(self.layout()).activate()
         size_hint = self.sizeHint()
-
-        # Calculate ideal dimensions with better bounds
-        # When step2 is visible, need more width for 5 stat cards with potentially large numbers
+        # The five statistics need more room than the link.
         min_width = 720 if self.step2_group.isVisible() else 520
-        ideal_width = max(size_hint.width(), min_width)
-        ideal_height = max(size_hint.height(), 300)
+        self.resize(max(size_hint.width(), min_width), max(size_hint.height(), 300))
 
-        # Apply the new size
-        self.resize(ideal_width, ideal_height)
-        self.updateGeometry()
+    def done(self, result: int) -> None:
+        """Closes the dialog. A check that is still running ends by itself."""
+        self.validation_timer.stop()
+        super().done(result)
 
-    def _check_duplicate_spreadsheet(self, url):
-        """
-        Checks if a spreadsheet is already registered.
+    # -- checking the link ----------------------------------------------------
 
-        Args:
-            url (str): URL to check
+    def _url(self) -> str:
+        return self.url_edit.text().strip()
 
-        Returns:
-            tuple: (is_duplicate, deck_info, is_disconnected)
-        """
-        try:
-            spreadsheet_id = get_spreadsheet_id_from_url(url)
-            remote_decks = get_remote_decks()
-            if spreadsheet_id in remote_decks:
-                deck_info = remote_decks[spreadsheet_id]
-                is_disconnected = is_deck_disconnected(url)
-                return True, deck_info, is_disconnected
-            return False, None, False
-        except ValueError:
-            return False, None, False
-
-    def _on_url_changed(self):
-        """Called when URL is changed - starts automatic validation."""
+    def _on_url_changed(self) -> None:
+        """Starts over: whatever was shown belongs to the previous link."""
+        self.validation_timer.stop()
         self.add_button.setEnabled(False)
         self.step2_group.setVisible(False)
-        self.remote_deck = None
-        self.suggested_name = ""
+        self.title = ""
         self._adjust_dialog_size()
 
-        url = self.url_edit.text().strip()
-
+        url = self._url()
         if not url:
             self._show_status("Waiting for URL...", "waiting")
-            self.validation_timer.stop()
-            return
-
-        # Immediate feedback for obviously invalid URLs
-        if not url.startswith(("http://", "https://")):
+        elif not url.startswith(("http://", "https://")):
             self._show_status("URL must start with http:// or https://", "error")
-            self.validation_timer.stop()
-            return
-
-        if "docs.google.com/spreadsheets" not in url:
+        elif "docs.google.com/spreadsheets/d/e/" in url:
+            self._show_status(
+                "This link belongs to a published copy. Open the spreadsheet itself and "
+                "copy the link from the address bar.",
+                "error",
+            )
+        elif extract_spreadsheet_id_from_url(url) is None:
             self._show_status("Please enter a valid Google Sheets URL", "error")
-            self.validation_timer.stop()
-            return
+        elif get_deck_info(url) is not None:
+            name = get_deck_local_name(url)
+            self._show_status(f"Already registered as: {name}", "error")
+        else:
+            self._show_status("Validating URL...", "validating")
+            self.validation_timer.start(_TYPING_PAUSE_MS)
 
-        # Start timer for automatic validation
-        self._show_status("Validating URL...", "validating")
-        self.validation_timer.stop()
-        self.validation_timer.start(1200)
-
-    def _validate_url_auto(self):
-        """Validates URL automatically (called by timer)."""
-        from ..deck_manager import DeckNameManager
-
-        url = self.url_edit.text().strip()
-
-        if not url:
-            return
-
-        # Check if URL is already in use
-        is_duplicate, deck_info, is_disconnected = self._check_duplicate_spreadsheet(
-            url
-        )
-        if is_duplicate:
-            if is_disconnected:
-                self._show_status(
-                    "This spreadsheet will reconnect an existing deck", "warning"
-                )
-            else:
-                deck_name = (
-                    deck_info.get("remote_deck_name", "Unknown")
-                    if deck_info
-                    else "Unknown"
-                )
-                self._show_status(f"Already registered as: {deck_name}", "error")
-                self.add_button.setEnabled(False)
-                return
-
+    def _validate_url(self) -> None:
+        """Downloads the spreadsheet and shows what is in it."""
+        url = self._url()
+        gid = extract_gid(url)
+        timeout, attempts = get_download_settings()
         self._show_progress(True)
-
         try:
-            # Validate URL format and get TSV URL
-            self.tsv_url = validate_url(url)
-
-            # Try to load deck
-            self.remote_deck = getRemoteDeck(self.tsv_url)
-
-            # Extract suggested name
-            self.suggested_name = DeckNameManager.extract_remote_name_from_url(url)
-
-            # Show preview
-            self._show_deck_preview()
-
+            remote_deck, self.title = run_off_thread(
+                _download,
+                url,
+                timeout,
+                attempts,
+                gid,
+                is_cancelled=lambda: self._url() != url or not self.isVisible(),
+            )
+            self._show_deck_preview(remote_deck)
             self._show_status("URL validated successfully!", "success")
             self.add_button.setEnabled(True)
-
+        except OperationCancelled:
+            pass  # the link was edited meanwhile, or the dialog closed
         except RemoteDeckError as e:
-            self._show_status(f"Error: {str(e)}", "error")
-        except Exception as e:
-            self._show_status(f"Validation error: {str(e)}", "error")
+            hint = _OTHER_TAB if gid and isinstance(e, NotADeckError) else ""
+            self._show_status(f"Error: {e}{hint}", "error")
         finally:
             self._show_progress(False)
 
-    def _show_progress(self, show):
-        """Shows/hides progress bar."""
-        if show:
-            self.progress_bar.setVisible(True)
-            self.progress_bar.setRange(0, 0)
-        else:
-            self.progress_bar.setVisible(False)
+    def _show_progress(self, show: bool) -> None:
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(show)
         self._adjust_dialog_size()
 
-    def _show_status(self, message, status_type="info"):
-        """Shows status message with visual indicator."""
-        indicators = {
-            "waiting": (
-                "⚪",
-                self.colors["text_muted"],
-                self.colors["background_secondary"],
-            ),
-            "validating": ("🔄", self.colors["primary"], self.colors["primary_light"]),
-            "success": ("✅", self.colors["success"], self.colors["success_light"]),
-            "warning": ("⚠️", self.colors["warning"], self.colors["warning_light"]),
-            "error": ("❌", self.colors["error"], self.colors["error_light"]),
-        }
-
-        icon, color, bg = indicators.get(
-            status_type,
-            ("ℹ️", self.colors["text_secondary"], self.colors["background_secondary"]),
-        )
-
+    def _show_status(self, message: str, status: str) -> None:
+        """Shows a message below the link, with an icon next to it."""
+        colors = self.colors
+        icon, color, background = {
+            "waiting": ("⚪", "text_secondary", "background_secondary"),
+            "validating": ("🔄", "primary", "primary_light"),
+            "success": ("✅", "success", "success_light"),
+            "error": ("❌", "error", "error_light"),
+        }[status]
         self.status_indicator.setText(icon)
         self.status_indicator.setStyleSheet(f"""
             font-size: 16px;
-            background-color: {bg};
+            background-color: {colors[background]};
             border-radius: 16px;
         """)
-
         self.status_label.setText(message)
         self.status_label.setStyleSheet(f"""
             font-size: 12px;
-            color: {color};
+            color: {colors[color]};
             padding: 4px 0;
-            font-weight: {'bold' if status_type in ['success', 'error'] else 'normal'};
+            font-weight: {'bold' if status in ('success', 'error') else 'normal'};
         """)
 
-    def _show_deck_preview(self):
-        """Shows preview of validated deck with statistics."""
-        if not self.remote_deck:
-            return
+    # -- preview --------------------------------------------------------------
 
-        # Clear existing stat cards
-        while self.stats_layout.count():
-            item = self.stats_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
-        # Get statistics
-        deck_stats = self.remote_deck.get_statistics()
-
-        # Create stat cards
-        # Create stat cards - ALWAYS SHOW ALL for consistent UI
-        valid_lines = deck_stats.get("valid_note_lines", 0)
-        self.stats_layout.addWidget(
-            self._create_stat_card("📝", str(valid_lines), "Questions")
-        )
-
-        unique_students = deck_stats.get("unique_students_count", 0)
-        self.stats_layout.addWidget(
-            self._create_stat_card("👥", str(unique_students), "Students")
-        )
-
-        potential_notes = deck_stats.get("total_potential_anki_notes", 0)
-        self.stats_layout.addWidget(
-            self._create_stat_card("🎯", str(potential_notes), "Anki Notes")
-        )
-
-        invalid_lines = deck_stats.get("invalid_note_lines", 0)
-        self.stats_layout.addWidget(
-            self._create_stat_card("🫥", str(invalid_lines), "Invalid Rows")
-        )
-
-        ghost_rows = deck_stats.get("ignored_ghost_rows", 0)
-        self.stats_layout.addWidget(
-            self._create_stat_card("👻", str(ghost_rows), "Ghost Rows")
-        )
-
+    def _show_deck_preview(self, remote_deck: RemoteDeck) -> None:
+        """Shows statistics of the spreadsheet and the deck it will be connected to."""
+        while item := self.stats_layout.takeAt(0):
+            if widget := item.widget():
+                widget.deleteLater()
+        stats = remote_deck.get_statistics()
+        for icon, key, label in (
+            ("📝", "valid_note_lines", "Questions"),
+            ("👥", "unique_students_count", "Students"),
+            ("🎯", "total_potential_anki_notes", "Anki Notes"),
+            ("🫥", "invalid_note_lines", "Invalid Rows"),
+            ("👻", "ignored_ghost_rows", "Ghost Rows"),
+        ):
+            card = self._create_stat_card(icon, str(stats[key]), label)
+            self.stats_layout.addWidget(card)
         self.stats_layout.addStretch()
 
-        # Update deck name preview
-        self._update_deck_name_preview()
-
+        self._show_deck_name()
         self.step2_group.setVisible(True)
         self._adjust_dialog_size()
 
-    def _update_deck_name_preview(self):
-        """Updates deck name preview with conflict detection."""
-        from ..deck_manager import DeckNameManager
-
-        if not self.suggested_name:
-            return
-
-        current_url = self.url_edit.text().strip()
-        final_remote_name = DeckNameManager.resolve_remote_name_conflict(
-            current_url, self.suggested_name
+    def _show_deck_name(self) -> None:
+        local_name, exists = preview_local_deck(mw.col, self._url(), self.title)
+        remote_name = resolve_remote_name_conflict(self._url(), self.title)
+        has_conflict = remote_name != self.title and not exists
+        self.name_label.setText(
+            "Continues with your existing deck:"
+            if exists
+            else "Deck will be created as:"
         )
-
-        parent_name = DEFAULT_PARENT_DECK_NAME
-        full_name = f"{parent_name}::{final_remote_name}"
-
-        if final_remote_name != self.suggested_name:
-            # CONFLICT - Show warning
-            self.conflict_warning.setText(
-                f"⚠️ Name conflict detected! Original: '{self.suggested_name}' → "
-                f"Renamed to: '{final_remote_name}'"
-            )
-            self.conflict_warning.setVisible(True)
-
-            self.name_preview.setText(full_name)
-            self.name_preview.setStyleSheet(f"""
-                font-size: 14px;
-                font-weight: bold;
-                color: {self.colors['warning']};
-                background-color: {self.colors['warning_light']};
-                padding: 12px 16px;
-                border-radius: 6px;
-                border: 1px solid {self.colors['warning']};
-            """)
-        else:
-            # No conflict
-            self.conflict_warning.setVisible(False)
-            self.name_preview.setText(full_name)
-            self.name_preview.setStyleSheet(f"""
-                font-size: 14px;
-                font-weight: bold;
-                color: {self.colors['primary']};
-                background-color: {self.colors['primary_light']};
-                padding: 12px 16px;
-                border-radius: 6px;
-                border: 1px solid {self.colors['primary']};
-            """)
-
-        self._adjust_dialog_size()
-
-    def _add_deck(self):
-        """Adds the remote deck."""
-        from ..deck_manager import DeckNameManager
-
-        url = self.url_edit.text().strip()
-
-        if not url or not self.remote_deck:
-            StyledMessageBox.warning(
-                self,
-                "Validation Required",
-                "Please validate the URL before proceeding.",
-                detailed_text="The URL needs to be checked to ensure it points to a valid Google Sheet.",
-            )
-            return
-
-        # Final validation
-        is_duplicate, deck_info, is_disconnected = self._check_duplicate_spreadsheet(
-            url
+        self.name_preview.setText(local_name)
+        self.conflict_warning.setText(
+            f"⚠️ Another deck is already called '{self.title}', so this one becomes "
+            f"'{remote_name}'."
         )
-        if is_duplicate and not is_disconnected:
-            deck_name = (
-                deck_info.get("remote_deck_name", "Unknown") if deck_info else "Unknown"
-            )
-            StyledMessageBox.warning(
-                self,
-                "Already Registered",
-                "This spreadsheet is already connected.",
-                detailed_text=f"It is currently registered as: {deck_name}\n\nYou don't need to add it again.",
-            )
-            return
+        self.conflict_warning.setVisible(has_conflict)
 
-        # Generate deck name
-        parent_name = DEFAULT_PARENT_DECK_NAME
-        final_remote_name = DeckNameManager.resolve_remote_name_conflict(
-            url, self.suggested_name
-        )
-        full_name = f"{parent_name}::{final_remote_name}"
+    # -- adding ---------------------------------------------------------------
 
-        self._show_progress(True)
-        self.add_button.setEnabled(False)
-        self.add_button.setText("Adding...")
-
+    def _add_deck(self) -> None:
+        """Connects the spreadsheet and closes the dialog."""
+        url = self._url()
         try:
-            # Create deck in Anki
-            deck_id, actual_name = get_or_create_deck(mw.col, full_name)
-
-            # Add to configuration
-            from ..config_manager import create_deck_info
-
-            deck_info = create_deck_info(
-                url=url,
-                local_deck_id=deck_id,
-                local_deck_name=actual_name,
-                remote_deck_name=final_remote_name,
-            )
-
-            add_remote_deck(url, deck_info)
-
-            # Sync deck name
-            sync_result = DeckNameManager.sync_deck_with_config(url)
-            if sync_result:
-                synced_deck_id, synced_name = sync_result
-                add_debug_message(
-                    f"Deck synchronized: {actual_name} → {synced_name}", "ADD_DECK"
-                )
-
-            # Apply options
-            try:
-                from ..utils import apply_sheets2anki_options_to_deck
-
-                apply_sheets2anki_options_to_deck(deck_id)
-            except Exception as e:
-                add_debug_message(f"Warning: Error applying options: {e}", "ADD_DECK")
-
-            # Reconnect if disconnected
-            if is_deck_disconnected(url):
-                from ..config_manager import reconnect_deck
-
-                reconnect_deck(url)
-
-            self.accept()
-
-            # Show success message (optional, but nice)
-            # StyledMessageBox.success(self.parent(), "Success", f"Deck '{final_remote_name}' added successfully!")
-
+            connect_deck(mw.col, url, self.title, sheet_gid=extract_gid(url))
         except Exception as e:
+            add_debug_message(f"Error adding {url}: {e!r}", "ADD_DECK")
             StyledMessageBox.critical(
                 self,
                 "Error Adding Deck",
                 "An unexpected error occurred while adding the deck.",
                 detailed_text=str(e),
             )
-            self.add_button.setEnabled(True)
-            self.add_button.setText("✓ Add Deck")
-        finally:
-            self._show_progress(False)
+            return
+        self.accept()
 
-    def get_deck_info(self):
-        """Returns information about the added deck."""
-        from ..deck_manager import DeckNameManager
-
-        url = self.url_edit.text().strip()
-        from ..config_manager import get_deck_local_name
-
-        final_remote_name = DeckNameManager.resolve_remote_name_conflict(
-            url, self.suggested_name
-        )
-        parent_name = DEFAULT_PARENT_DECK_NAME
-        full_name = f"{parent_name}::{final_remote_name}"
-
-        actual_name = get_deck_local_name(url) or full_name
-
-        return {"url": url, "name": actual_name, "is_automatic": True}
+    def get_deck_info(self) -> dict[str, Any]:
+        """Returns the link and the local name of the added deck."""
+        url = self._url()
+        return {"url": url, "name": get_deck_local_name(url)}
 
 
-def show_add_deck_dialog(parent=None):
+def show_add_deck_dialog(parent=None) -> tuple[bool, dict[str, Any] | None]:
     """
     Shows the dialog for adding a new remote deck.
 
-    Args:
-        parent: Parent widget for the dialog
-
     Returns:
-        tuple: (success, deck_info)
+        ``(was_added, deck_info)`` (see ``AddDeckDialog.get_deck_info``)
     """
     dialog = AddDeckDialog(parent)
-
     if safe_exec(dialog) == DialogAccepted:
         return True, dialog.get_deck_info()
-
     return False, None

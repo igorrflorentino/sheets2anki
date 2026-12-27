@@ -1,0 +1,200 @@
+"""Options groups (presets) applied to connected decks."""
+
+import pytest
+
+from src import config_manager as cm
+from src import deck_options
+from src.deck_options import apply_automatic_deck_options_system
+
+pytestmark = pytest.mark.integration
+
+SHARED = "Sheets2Anki - Default Options"
+ROOT = "Sheets2Anki - Root Options"
+
+
+@pytest.fixture
+def option_of(col):
+    """Returns the name of the options group of a deck."""
+
+    def name(deck_name):
+        deck = col.decks.by_name(deck_name)
+        return col.decks.config_dict_for_deck_id(deck["id"])["name"]
+
+    return name
+
+
+@pytest.fixture
+def synced(col):
+    """Makes the collection look synchronized with AnkiWeb."""
+
+    def mark():
+        col.db.execute("update col set scm = 0, ls = 1")
+        assert not col.schema_changed()
+
+    return mark
+
+
+def groups(col):
+    return {group["name"]: group for group in col.decks.all_config()}
+
+
+def test_shared_mode(col, connect, option_of):
+    deck = connect()
+    col.decks.id("Sheets2Anki::Biology::Ana::Topic")
+    col.decks.id("Sheets2Anki::My own deck")
+
+    result = apply_automatic_deck_options_system()
+
+    assert result == {
+        "success": True,
+        "mode": "shared",
+        "root_deck_updated": True,
+        "remote_decks_updated": 1,
+        "cleaned_groups": 0,
+        "errors": [],
+        "message": "Options applied to 1 deck(s), 0 unused group(s) removed",
+    }
+    assert option_of("Sheets2Anki::Biology") == SHARED
+    assert option_of("Sheets2Anki::Biology::Ana::Topic") == SHARED
+    assert option_of("Sheets2Anki") == ROOT
+    assert option_of("Sheets2Anki::My own deck") == "Default"
+    limits = groups(col)
+    assert (limits[SHARED]["new"]["perDay"], limits[SHARED]["rev"]["perDay"]) == (
+        20,
+        200,
+    )
+    assert (limits[ROOT]["new"]["perDay"], limits[ROOT]["rev"]["perDay"]) == (30, 150)
+    assert limits["Default"]["new"]["perDay"] == 20
+    assert deck.deck_id
+
+
+def test_individual_mode(connect, option_of):
+    connect("S1", "One")
+    connect("S2", "Two")
+    cm.set_deck_options_mode("individual")
+
+    assert apply_automatic_deck_options_system()["remote_decks_updated"] == 2
+
+    assert option_of("Sheets2Anki::One") == "Sheets2Anki - One"
+    assert option_of("Sheets2Anki::Two") == "Sheets2Anki - Two"
+
+
+def test_manual_mode_changes_nothing(col, connect, option_of):
+    connect()
+    cm.set_deck_options_mode("manual")
+
+    result = apply_automatic_deck_options_system()
+
+    assert result["success"]
+    assert "Manual mode" in result["message"]
+    assert deck_options.apply_options_to_deck("SHEET1") is False
+    assert option_of("Sheets2Anki::Biology") == "Default"
+    assert set(groups(col)) == {"Default"}
+
+
+def test_a_nested_deck_keeps_its_own_options(col, connect, option_of):
+    connect("S1", "Outer")
+    inner = connect("S2", "Inner")
+    col.decks.rename(inner.deck_id, "Sheets2Anki::Outer::Inner")
+    cm.set_deck_options_mode("individual")
+
+    apply_automatic_deck_options_system()
+
+    assert option_of("Sheets2Anki::Outer") == "Sheets2Anki - Outer"
+    assert option_of("Sheets2Anki::Outer::Inner") == "Sheets2Anki - Inner"
+
+
+def test_changes_of_the_user_are_kept(col, connect):
+    connect()
+    apply_automatic_deck_options_system()
+    group = groups(col)[SHARED]
+    group["new"]["perDay"] = 99
+    col.decks.update_config(group)
+
+    apply_automatic_deck_options_system()
+
+    assert groups(col)[SHARED]["new"]["perDay"] == 99
+
+
+def test_filtered_decks_have_no_options(col, connect):
+    connect()
+    filtered = col.decks.new_filtered("Sheets2Anki::Biology::Cram")
+
+    assert apply_automatic_deck_options_system()["success"]
+    assert "conf" not in col.decks.get(filtered)
+
+
+class TestUnusedGroups:
+    def test_are_removed_when_a_one_way_sync_is_due(self, col, connect):
+        connect()
+        cm.set_deck_options_mode("individual")
+        apply_automatic_deck_options_system()
+        col.decks.add_config("Sheets2Anki - my own preset")
+        cm.set_deck_options_mode("shared")
+        assert col.schema_changed()
+
+        assert apply_automatic_deck_options_system()["cleaned_groups"] == 1
+
+        assert set(groups(col)) == {
+            "Default",
+            ROOT,
+            SHARED,
+            "Sheets2Anki - my own preset",
+        }
+
+    def test_never_cause_a_one_way_sync(self, col, connect, synced):
+        connect()
+        cm.set_deck_options_mode("individual")
+        apply_automatic_deck_options_system()
+        cm.set_deck_options_mode("shared")
+        synced()
+
+        assert apply_automatic_deck_options_system()["cleaned_groups"] == 0
+
+        assert not col.schema_changed()
+        assert "Sheets2Anki - Biology" in groups(col)
+
+
+def test_a_failure_is_reported(col, connect, monkeypatch):
+    connect()
+
+    def fail(*_):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(deck_options, "apply_options_to_deck", fail)
+
+    result = apply_automatic_deck_options_system()
+
+    assert result["success"] is False
+    assert result["errors"] == ["Biology: boom"]
+    assert result["message"].endswith(", 1 error(s)")
+
+
+def test_a_deck_that_was_deleted_or_has_no_name(col, connect, option_of):
+    """The next synchronization creates the deck again, and gives it its options."""
+    deleted, nameless = connect("SHEET1", "Biology"), connect("SHEET2", "Physics")
+    col.decks.remove([deleted.deck_id])
+    cm.update_deck_info(nameless.key, remote_deck_name=None)
+
+    result = apply_automatic_deck_options_system()
+
+    assert (result["success"], result["remote_decks_updated"]) == (True, 1)
+    assert option_of("Sheets2Anki::Physics") == SHARED
+
+
+def test_without_decks_nothing_is_created(col):
+    result = apply_automatic_deck_options_system()
+
+    assert result["success"]
+    assert set(groups(col)) == {"Default"}
+    assert "Sheets2Anki" not in {d.name for d in col.decks.all_names_and_ids()}
+
+
+def test_without_a_collection():
+    assert apply_automatic_deck_options_system()["message"] == "Anki not available"
+    assert deck_options.cleanup_orphaned_deck_option_groups() == 0
+    assert deck_options.apply_options_to_deck("SHEET1") is False
+
+
+def test_an_unknown_deck(col):
+    assert deck_options.apply_options_to_deck("SHEET1") is False

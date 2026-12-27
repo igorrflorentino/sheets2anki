@@ -32,7 +32,7 @@ def read_file(relative_path):
 TEMPLATES_PY = read_file("src/templates_and_definitions.py")
 CONFIG_MANAGER_PY = read_file("src/config_manager.py")
 AI_SERVICE_PY = read_file("src/ai_service.py")
-INIT_PY = read_file("__init__.py")
+AI_REQUESTS_PY = read_file("src/ai_requests.py")
 
 
 def extract_string_constant(source, var_name):
@@ -214,19 +214,15 @@ def test_prompt_templates_no_sanity_references():
 
 def test_python_ai_handlers_no_sanity_references():
     """
-    Verify that the Python AI handler functions in __init__.py
-    do not reference sanity check data.
+    Verify that ai_requests.py, which answers all three AI buttons,
+    does not reference sanity check data.
     """
-    for func_name in [
-        "handle_ai_help_request",
-        "handle_ai_checker_request",
-        "handle_ai_ask_request",
-    ]:
-        assert func_name in INIT_PY, f"{func_name} must exist in __init__.py"
+    for kind in ["help", "ask", "checker"]:
+        assert f'"{kind}"' in AI_REQUESTS_PY, f"{kind} must be handled there"
 
     assert (
-        "sanity" not in INIT_PY.lower()
-    ), "__init__.py must not reference sanity check"
+        "sanity" not in AI_REQUESTS_PY.lower()
+    ), "ai_requests.py must not reference sanity check"
 
     print("✅ PYTHON HANDLERS: No sanity check references in any AI handler function")
 
