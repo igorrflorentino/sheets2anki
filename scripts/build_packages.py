@@ -1,139 +1,162 @@
 #!/usr/bin/env python3
 """
-Unified Build Script
+Builds the .ankiaddon packages of Sheets2Anki.
 
-This script allows creating packages for AnkiWeb and/or standalone distribution.
+  python scripts/build_packages.py             asks which package to build
+  python scripts/build_packages.py ankiweb     to upload to AnkiWeb
+  python scripts/build_packages.py standalone  to install from a file
+  python scripts/build_packages.py both
+
+A package contains the files that are named here and nothing else. So caches, logs, and
+the settings of the developer with their API keys (meta.json) can never end up in it.
 """
 
-import subprocess
+import argparse
+import json
 import sys
+import time
+import tomllib
+import zipfile
 from pathlib import Path
+from typing import Any
+
+from validate_packages import ROOT_FILES
+from validate_packages import validate_package
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGES = {
+    "ankiweb": "sheets2anki.ankiaddon",
+    "standalone": "sheets2anki-standalone.ankiaddon",
+}
+_MODE_FILE = "src/templates_and_definitions.py"
+_MODE = "\nIS_DEVELOPMENT_MODE = {}\n"
 
 
-def main():
-    script_dir = Path(__file__).parent
-    build_dir = script_dir.parent / "build"
+class BuildError(Exception):
+    """A package cannot be built, for a reason the developer can correct."""
 
-    print("🚀 SHEETS2ANKI - PACKAGE CREATOR")
-    print("=" * 40)
-    print("Choose the package type:")
-    print("1. AnkiWeb (for AnkiWeb upload)")
-    print("2. Standalone (for independent distribution)")
-    print("3. Both")
 
-    choice = input("Enter your choice (1/2/3): ").strip()
+def read_version(root: Path = ROOT) -> str:
+    """Returns the version of the add-on, which two files have to agree on."""
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    version, other = manifest["version"], project["project"]["version"]
+    if version != other:
+        raise BuildError(
+            f"The versions differ: manifest.json has {version}, pyproject.toml {other}."
+        )
+    return str(version)
 
-    if choice not in ["1", "2", "3"]:
-        print("❌ Invalid option!")
-        return
 
-    success = True
+def _manifest(kind: str, root: Path) -> str:
+    """
+    Returns the manifest for a kind of package.
 
-    # Create AnkiWeb package
-    if choice in ["1", "3"]:
-        print("\n" + "=" * 50)
-        print("📦 CREATING ANKIWEB PACKAGE")
-        print("=" * 50)
+    AnkiWeb itself supplies the rest of what Anki needs. Without it, the manifest has to
+    be complete, and tell when the package was built.
+    """
+    source: dict[str, Any] = json.loads(
+        (root / "manifest.json").read_text(encoding="utf-8")
+    )
+    # Anki shows this version in its debug information, but does not know "version".
+    manifest = {
+        "package": source["package"],
+        "name": source["name"],
+        "human_version": read_version(root),
+    }
+    if kind == "standalone":
+        manifest = {**source, **manifest, "mod": int(time.time())}
+    return json.dumps(manifest, indent=4, ensure_ascii=False) + "\n"
 
-        try:
-            result = subprocess.run(
-                [sys.executable, script_dir / "create_ankiweb_package.py"], check=True
-            )
-            print("✅ AnkiWeb package created successfully!")
-        except subprocess.CalledProcessError as e:
-            print(f"❌ Error creating AnkiWeb package: {e}")
-            success = False
 
-    # Create Standalone package
-    if choice in ["2", "3"]:
-        print("\n" + "=" * 50)
-        print("📦 CREATING STANDALONE PACKAGE")
-        print("=" * 50)
+def _turn_off_development_mode(source: str) -> str:
+    if source.count(_MODE.format(True)) != 1:
+        raise BuildError(f"{_MODE_FILE} does not set IS_DEVELOPMENT_MODE = True.")
+    return source.replace(_MODE.format(True), _MODE.format(False))
 
-        try:
-            result = subprocess.run(
-                [sys.executable, script_dir / "create_standalone_package.py"],
-                check=True,
-            )
-            print("✅ Standalone package created successfully!")
-        except subprocess.CalledProcessError as e:
-            print(f"❌ Error creating Standalone package: {e}")
-            success = False
 
-    print("\n" + "=" * 50)
-    if success:
-        print("🎉 ALL PACKAGES WERE CREATED SUCCESSFULLY!")
-        print("\n📁 Check the 'build/' folder for the files:")
+def _contents(kind: str, root: Path) -> dict[str, str]:
+    """Returns the files of a package by the name they have in it."""
+    files = {
+        path.relative_to(root).as_posix(): path
+        for path in [
+            *(root / name for name in ROOT_FILES),
+            *sorted((root / "src").rglob("*.py")),
+        ]
+    }
+    try:
+        contents = {
+            name: path.read_text(encoding="utf-8") for name, path in files.items()
+        }
+    except (OSError, UnicodeDecodeError) as e:
+        raise BuildError(f"A file cannot be read: {e}") from e
+    contents["manifest.json"] = _manifest(kind, root)
+    contents[_MODE_FILE] = _turn_off_development_mode(contents[_MODE_FILE])
+    return contents
 
-        if choice in ["1", "3"]:
-            print("   - sheets2anki.ankiaddon (for AnkiWeb)")
-        if choice in ["2", "3"]:
-            print("   - sheets2anki-standalone.ankiaddon (for distribution)")
 
-        # Run validation of created packages
-        print("\n🔍 VALIDATING CREATED PACKAGES...")
-        print("=" * 50)
+def build(kind: str, output: Path, root: Path = ROOT) -> Path:
+    """
+    Builds a package and checks it.
 
-        # List of files to validate
-        files_to_validate = []
+    Args:
+        kind: One of ``PACKAGES``.
+        output: Folder for the package.
+        root: Folder of the add-on.
 
-        # Add files based on chosen options
-        if choice in ["1", "3"]:  # AnkiWeb
-            files_to_validate.append(build_dir / "sheets2anki.ankiaddon")
-        if choice in ["2", "3"]:  # Standalone
-            files_to_validate.append(build_dir / "sheets2anki-standalone.ankiaddon")
+    Raises:
+        BuildError: The package was not built.
+    """
+    contents = _contents(kind, root)
+    output.mkdir(parents=True, exist_ok=True)
+    path = output / PACKAGES[kind]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
+        for name, text in contents.items():
+            package.writestr(name, text)
+    if problems := validate_package(path):
+        path.unlink()
+        raise BuildError("\n".join(["The package has problems:", *problems]))
+    return path
 
-        # Validate each file
-        validation_success = True
-        for file_path in files_to_validate:
-            if file_path.exists():
-                print(f"📋 Validating: {file_path.name}")
-                try:
-                    result = subprocess.run(
-                        [
-                            sys.executable,
-                            script_dir / "validate_packages.py",
-                            str(file_path),
-                        ],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
 
-                    if result.stdout:
-                        print(result.stdout)
-                    print(f"✅ {file_path.name} validated successfully!")
+def _ask() -> str:
+    """Lets the developer choose a package."""
+    choices = [*PACKAGES, "both"]
+    print("Which package?")
+    print("  1. AnkiWeb (to upload to AnkiWeb)")
+    print("  2. Standalone (to install from a file)")
+    print("  3. Both")
+    answer = input("Enter your choice (1/2/3): ").strip()
+    if answer not in ("1", "2", "3"):
+        raise BuildError(f"There is no choice '{answer}'.")
+    return choices[int(answer) - 1]
 
-                except subprocess.CalledProcessError as e:
-                    print(f"❌ Error validating {file_path.name}: {e}")
-                    if e.stdout:
-                        print("Output:", e.stdout)
-                    if e.stderr:
-                        print("Error:", e.stderr)
-                    validation_success = False
-                except Exception as e:
-                    print(f"❌ Unexpected error validating {file_path.name}: {e}")
-                    validation_success = False
-                print("-" * 30)
-            else:
-                print(f"⚠️  File not found: {file_path.name}")
-                validation_success = False
 
-        if validation_success:
-            print("\n🎯 VALIDATION COMPLETED SUCCESSFULLY!")
-            print("\n📚 INSTRUCTIONS:")
-            if choice in ["1", "3"]:
-                print("   AnkiWeb: https://ankiweb.net/shared/addons/")
-            if choice in ["2", "3"]:
-                print("   Standalone: Distribute the .ankiaddon file directly")
-        else:
-            print("\n⚠️  PACKAGES CREATED BUT WITH VALIDATION ISSUES")
-            print("   Check the validation messages above")
-
-    else:
-        print("❌ THERE WERE ERRORS CREATING THE PACKAGES")
-        print("   Check messages above for details")
+def main(arguments: list[str] | None = None) -> int:
+    """Builds the packages the arguments ask for, and returns the exit code."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("package", nargs="?", choices=[*PACKAGES, "both"])
+    parser.add_argument("--output", type=Path, default=ROOT / "build")
+    parser.add_argument("--tag", help="release tag that has to match the version")
+    options = parser.parse_args(arguments)
+    try:
+        version = read_version()
+        if options.tag and options.tag.removeprefix("v") != version:
+            raise BuildError(f"Tag {options.tag} does not match version {version}.")
+        choice = options.package or _ask()
+        for kind in PACKAGES if choice == "both" else [choice]:
+            path = build(kind, options.output)
+            size = path.stat().st_size / 1024
+            print(f"Built {path} (version {version}, {size:.0f} KB)")
+    except BuildError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    if choice != "standalone":
+        print("Upload the AnkiWeb package at https://ankiweb.net/shared/addons/")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
