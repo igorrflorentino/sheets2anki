@@ -420,7 +420,7 @@ class _SyncRun:
                 "If something went wrong in the spreadsheet, keep the notes, correct "
                 "the spreadsheet and synchronize again."
             ),
-            yes_text=f"DELETE {count} NOTES",
+            yes_text=f"DELETE {count} NOTE{'' if count == 1 else 'S'}",
             no_text="KEEP NOTES",
             destructive=True,
         )

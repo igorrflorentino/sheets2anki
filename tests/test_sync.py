@@ -72,8 +72,8 @@ def asked(monkeypatch):
 
     questions = Questions()
 
-    def question(_parent, title, text, detailed_text="", **_):
-        questions.append(f"{title}\n{text}\n{detailed_text}")
+    def question(_parent, title, text, detailed_text="", yes_text="", **_):
+        questions.append(f"{title}\n{text}\n{detailed_text}\n[{yes_text}]")
         answer = questions.replies.pop(0)
         return answer() if callable(answer) else answer
 
@@ -412,6 +412,7 @@ class TestMassDeletion:
         report = syncDecks()
 
         assert "11 of the 12 notes in 'Sheets2Anki::Biology'" in asked[0]
+        assert "[DELETE 11 NOTES]" in asked[0]
         assert len(deck.notes()) == 12
         assert "They were kept" in report.deck_results[0].stats.warnings[0]
         assert report.is_complete
@@ -536,6 +537,7 @@ class TestDisabledStudents:
         [question] = asked
         assert "contains 1 of the 2 notes in 'Sheets2Anki::Biology', or" in question
         assert "or their students are disabled (Bia)." in question
+        assert "[DELETE 1 NOTE]" in question
         assert set(deck.notes()) == ({"Ana_1"} if reply else {"Ana_1", "Bia_1"})
         assert report.is_complete
         if not reply:
