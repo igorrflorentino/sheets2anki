@@ -129,7 +129,7 @@ class TestRemoval:
         cm.update_student_sync_history({"Ana", "Bia"})
 
         assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 3}
-        assert sm.remove_student_data(col, {"Bia"}) == 3
+        assert sm.remove_student_data(col, {"Bia"}) == {"Bia": 3}
 
         assert set(biology.notes()) == {"Ana_1"}
         assert set(physics.notes()) == {"Ana_1"}
@@ -152,7 +152,7 @@ class TestRemoval:
         ]
 
         assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 1}
-        assert sm.remove_student_data(col, {"Bia"}) == 1
+        assert sm.remove_student_data(col, {"Bia"}) == {"Bia": 1}
         assert [col.get_note(note.id)["Front"] for note in mine] == ["mine"] * 3
 
     @pytest.mark.parametrize("removed, kept", [("Ana", "Ana B"), ("Ana B", "Ana")])
@@ -161,7 +161,7 @@ class TestRemoval:
         deck = connect()
         deck.sync(("1", "q", "a", "true", "Ana, Ana B, Ana_C, Mariana"))
 
-        assert sm.remove_student_data(col, {removed}) == 1
+        assert sm.remove_student_data(col, {removed}) == {removed: 1}
 
         assert set(deck.notes()) == {f"{kept}_1", "Ana_C_1", "Mariana_1"}
 
@@ -174,7 +174,7 @@ class TestRemoval:
         col.add_note(note, deck.deck_id)
 
         assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 1}
-        assert sm.remove_student_data(col, {"Bia"}) == 1
+        assert sm.remove_student_data(col, {"Bia"}) == {"Bia": 1}
 
         assert set(deck.notes()) == {"Ana_1", "mine"}
 
@@ -186,7 +186,7 @@ class TestRemoval:
         col.set_deck([card.id for card in note.cards()], col.decks.id("Favorites"))
 
         assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 0}
-        assert sm.remove_student_data(col, {"Bia"}) == 0
+        assert sm.remove_student_data(col, {"Bia"}) == {}
         assert col.get_note(note.id)["ID"] == "Bia_1"
         assert "Sheets2Anki - Biology - Bia - Basic" in note_type_names(col)
 
@@ -200,7 +200,7 @@ class TestRemoval:
         col.set_deck([moved], col.decks.id("Favorites"))
 
         assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 1}
-        assert sm.remove_student_data(col, {"Bia"}) == 1
+        assert sm.remove_student_data(col, {"Bia"}) == {"Bia": 1}
 
         assert [card.id for card in col.get_note(note.id).cards()] == [moved]
         assert set(deck.notes()) == {"Ana_1"}
@@ -214,7 +214,7 @@ class TestRemoval:
         cm.update_deck_info(deck.key, note_types={})
 
         assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 0}
-        assert sm.remove_student_data(col, {"Bia"}) == 0
+        assert sm.remove_student_data(col, {"Bia"}) == {}
         assert set(deck.notes()) == {"Ana_1", "Bia_1"}
         assert deck.info["note_types"] == {}
 
@@ -224,5 +224,5 @@ class TestRemoval:
         deck.sync(ROW)
 
         assert sm.count_student_notes(col, {"Zoe"}) == {"Zoe": 0}
-        assert sm.remove_student_data(col, {"Zoe"}) == 0
+        assert sm.remove_student_data(col, {"Zoe"}) == {}
         assert len(deck.notes()) == 2

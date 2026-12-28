@@ -151,25 +151,26 @@ def count_student_notes(col: Any, students: set[str]) -> dict[str, int]:
     return counts
 
 
-def remove_student_data(col: Any, students: set[str]) -> int:
+def remove_student_data(col: Any, students: set[str]) -> dict[str, int]:
     """
     Removes the notes of students from all connected decks, and their note types once
     nothing uses them. Empty subdecks are left to the end of the sync.
 
     Returns:
-        Number of notes removed.
+        How many notes were removed, by student, without those who had none.
     """
     found = list(_data_of(col, students))
+    removed = dict.fromkeys(sorted(students), 0)
     for data in found:
         anki_ops.remove_notes_from_decks(col, data.note_ids, data.deck_ids)
-    removed = sum(len(data.note_ids) for data in found)
+        removed[data.student] += len(data.note_ids)
     gone = anki_ops.remove_unused_note_types(col, [data.note_type_id for data in found])
     # Those of other profiles stay registered, or a sync there would not know the notes.
     unregister_note_types(gone)
     remove_students_from_sync_history(students)
     add_debug_message(
-        f"Removed {removed} notes and {len(gone)} note types of "
+        f"Removed {sum(removed.values())} notes and {len(gone)} note types of "
         f"{len(students)} student(s)",
         "STUDENT_MANAGER",
     )
-    return removed
+    return {student: count for student, count in removed.items() if count}

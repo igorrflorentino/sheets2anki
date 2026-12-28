@@ -579,7 +579,7 @@ class TestTheDeckOfLastYear:
         assert counts(stats) == {"unchanged": 3, "created": 1}
         assert "another question: Ana_5." in stats.warnings[0]
         students("Bia", auto_remove_disabled_students=True)
-        assert remove_student_data(col, {"Ana"}) == 4
+        assert remove_student_data(col, {"Ana"}) == {"Ana": 4}
         assert this_year.notes().keys() == {"Ana_5"}
 
     def test_what_may_be_of_last_year_is_remembered(self, col, last_year, this_year):

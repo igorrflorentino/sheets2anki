@@ -684,6 +684,17 @@ class TestDisabledStudents:
         # Nothing is left to ask about.
         assert syncDecks().notices == []
 
+    def test_only_those_with_notes_are_named(self, deck, asked, log):
+        cm.update_student_sync_history({"Zoe"})
+        asked.reply(True)
+
+        report = syncDecks()
+
+        assert "Zoe" not in asked[0]
+        assert report.notices == ["Removed 1 note(s) of disabled students: Bia"]
+        assert "🧹 Removed data for 1 disabled student(s)" in log
+        assert cm.get_students_with_sync_history() == {"Ana"}
+
     @pytest.mark.parametrize("reply", [False, True])
     def test_notes_that_are_only_found_during_the_sync(self, deck, asked, reply):
         # Regression: they were deleted without a question that names the student.

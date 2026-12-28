@@ -309,14 +309,14 @@ class _SyncRun:
         self._log(f"✅ Templates updated ({updated} types)")
 
     def _remove_data(self, students: set[str]) -> None:
-        removed = remove_student_data(self.col, students) if students else 0
+        removed = remove_student_data(self.col, students) if students else {}
         if not removed:
             self._log("🧹 Cleanup verification: OK")
         else:
-            self._log(f"🧹 Removed data for {len(students)} disabled student(s)")
-            names = ", ".join(sorted(students))
+            self._log(f"🧹 Removed data for {len(removed)} disabled student(s)")
             self.report.notices.append(
-                f"Removed {removed} note(s) of disabled students: {names}"
+                f"Removed {sum(removed.values())} note(s) of disabled students: "
+                f"{', '.join(removed)}"
             )
 
     # -- one deck -------------------------------------------------------------
