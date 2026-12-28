@@ -94,6 +94,9 @@ In these cases, notes were deleted and created again, and all their cards were n
 - Notes with some accented letters were updated in every sync, and cards in a filtered deck
   became inconsistent.
 - The numbers of notes and students in the summary included rows that are not synchronized.
+- A sync is faster now. In a test with 6000 notes, it took about 0.5 instead of 2 seconds if
+  nothing had changed, and about 2 instead of 5.5 seconds if all notes were new. The time of
+  the download is the same as before, and not included.
 
 **Settings**
 - Several defaults had no effect until the matching window was opened and saved. For example,
@@ -142,10 +145,10 @@ In these cases, notes were deleted and created again, and all their cards were n
 - If you say no to a large deletion, all notes stay, and the add-on asks before every deletion
   in this deck, until the deck and the spreadsheet agree again.
 - A complete backup also has the decks that you moved out of "Sheets2Anki" or disconnected.
-- A "Full Restore" leaves cards of your own alone if they are not in the backup, and so are all
-  your other decks. It deletes the cards the add-on created since the backup, and the next sync
-  creates them again. "Undo" cannot take a restore back, but the safety backup that is created
-  before it can.
+- A "Full Restore" leaves all your other decks alone, and cards of your own that are not in the
+  backup. It deletes the cards the add-on created since the backup, and the next sync creates
+  them again. "Undo" cannot take a restore back, but the safety backup that is created before
+  it can.
 - Spreadsheets that you connected after a backup stay connected when you restore it. The
   restored settings take effect in your cards at once.
 - A new deck is synchronized right after it was added. Its name is the title of the spreadsheet,

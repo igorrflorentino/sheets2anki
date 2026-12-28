@@ -81,7 +81,7 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 | A name is removed from `STUDENTS`, or `REVERSE` is emptied | The note stays as it is, unless you turned on the automatic removal in `Configure Students Globally`. |
 | The spreadsheet is renamed | The deck is renamed, unless you gave it a name of your own in Anki. |
 
-The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay, and so do cards that you moved to a deck outside of Sheets2Anki. If you moved a card to another deck of Sheets2Anki, it goes back as soon as its row changes.
+The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay. Cards that you moved out of the deck of their spreadsheet stay where they are, and still get the changes of their rows. If you moved a card to another subdeck of it, it goes back as soon as its row changes.
 
 To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck. A copy of a spreadsheet, for example for the next year, gets a deck of its own, even if both have the same title.
 
