@@ -114,6 +114,8 @@ class TestOldFiles:
             ({"last_sync": None}, None),
             ({"last_sync": "2026-01-02T03:04:05"}, 10),
             ({}, 10),
+            # It lost the time if another deck got a new name in the same synchronization.
+            ({"last_sync": None, "note_types": {"5": "Sheets2Anki - Bio"}}, 10),
             # Only this version stores the other decks.
             ({"last_sync": None, "other_deck_ids": []}, 10),
         ],

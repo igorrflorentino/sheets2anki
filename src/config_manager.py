@@ -198,17 +198,20 @@ def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
     """
     entries = {k: v for k, v in _as_dict(stored).items() if isinstance(v, dict)}
     for deck_info in entries.values():
-        is_old = "other_deck_ids" not in deck_info
-        if is_old and deck_info.get("last_sync", 0) is None:
-            # Version 3.0.3 connected it to the deck with its title, but never synchronized
-            # it. That deck may have the notes of another spreadsheet, so the next
-            # synchronization looks for the right one.
-            deck_info["local_deck_id"] = None
         deck_info["note_types"] = {
             note_type_id: str(name)
             for note_type_id, name in _as_dict(deck_info.get("note_types")).items()
             if note_type_id.isdecimal() and _is_id(int(note_type_id))
         }
+        is_old = "other_deck_ids" not in deck_info
+        # Version 3.0.3 sometimes lost ``last_sync``, but only a synchronization gave a deck
+        # its note types.
+        is_new = deck_info.get("last_sync", 0) is None and not deck_info["note_types"]
+        if is_old and is_new:
+            # That version connected it to the deck with its title. That deck may have the
+            # notes of another spreadsheet, so the next synchronization looks for the right
+            # one.
+            deck_info["local_deck_id"] = None
         deck_info["unclear_notes"] = {
             note_type_id: _ids(note_ids)
             for note_type_id, note_ids in _as_dict(
