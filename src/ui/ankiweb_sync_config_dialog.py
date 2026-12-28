@@ -54,7 +54,6 @@ class AnkiWebSyncConfigDialog(OptionDialog):
     def _make_buttons(self) -> QHBoxLayout:
         self.test_button = QPushButton("Test Connection")
         self.test_button.setStyleSheet(primary_button_qss(self.colors))
-        self.test_button.setAutoDefault(False)
         self.test_button.clicked.connect(self._test_connection)
         row = super()._make_buttons()
         row.insertWidget(0, self.test_button)

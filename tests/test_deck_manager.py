@@ -5,6 +5,7 @@ from aqt.qt import QInputDialog
 
 from src import config_manager as cm
 from src import deck_manager
+from src import meta_store
 from src import templates_and_definitions as cols
 from src.ui.add_deck_dialog import AddDeckDialog
 from src.ui.disconnect_dialog import DisconnectDialog
@@ -209,6 +210,46 @@ class TestDisconnecting:
         # The dialog announces that everything in the deck goes.
         assert col.find_notes(f"nid:{mine.id}") == []
 
+    def test_a_deck_together_with_the_ones_below_it(self, col, connect, disconnect):
+        # Regression: the outer deck stayed, because it was not empty yet.
+        outer, inner = connect("S1", "Biology"), connect("S2", "Cells")
+        outer.sync(("1", "q", "a"))
+        inner.sync(("1", "q", "a"))
+        col.decks.rename(col.decks.get(inner.deck_id), "Sheets2Anki::Biology::Cells")
+
+        disconnect("S1", "S2", delete=True)
+
+        names = [deck.name for deck in col.decks.all_names_and_ids()]
+        assert names == ["Default", "Sheets2Anki"]
+        assert note_type_names(col) == []
+
+    def test_the_default_deck_below_it(self, col, connect, disconnect, add_basic):
+        # Regression: Anki deletes the cards of this deck, too, if it is asked to.
+        deck = connect("S1", "Biology")
+        deck.sync(("1", "q", "a"))
+        mine = [add_basic("Default"), add_basic("Default::Mine")]
+        col.decks.reparent([1], deck.deck_id)
+
+        disconnect("S1", delete=True)
+
+        assert col.find_notes("") == [note.id for note in mine]
+        assert "Sheets2Anki::Biology::Default" in {
+            deck.name for deck in col.decks.all_names_and_ids()
+        }
+
+    def test_note_types_missing_from_the_settings(self, col, connect, disconnect):
+        deck, other = connect("S1", "Biology"), connect("S2", "Physics")
+        deck.sync(("1", "q", "a"))
+        other.sync(("1", "q", "a"))
+        for connected in (deck, other):
+            cm.update_deck_info(connected.key, note_types={})
+
+        disconnect("S1", delete=True)
+
+        assert note_type_names(col) == [
+            "Sheets2Anki - Physics - [MISSING_STUDENT] - Basic"
+        ]
+
     def test_a_deck_with_a_similar_name(self, col, connect, disconnect):
         connect("S1", "Bio").sync(("1", "q", "a"))
         longer = connect("S2", "Bio - Cells")
@@ -249,10 +290,10 @@ class TestDisconnecting:
         connect("S2", "Physics")
         original = cm.disconnect_deck
 
-        def fail_once(url, remember):
+        def fail_once(url):
             if "S1" in url:
                 raise cm.MetaStoreError("disk full")
-            original(url, remember)
+            original(url)
 
         monkeypatch.setattr(deck_manager, "disconnect_deck", fail_once)
 
@@ -263,6 +304,54 @@ class TestDisconnecting:
         assert "Sheets2Anki::Physics" in success and "Biology" not in success
         assert "still connected" in failure
         assert "Sheets2Anki::Biology: disk full" in failure
+
+    def test_nothing_is_deleted_on_a_full_disk(
+        self, connect, disconnect, dialogs, monkeypatch
+    ):
+        # Regression: the notes were deleted first. The deck stayed connected.
+        deck = connect("S1", "Biology")
+        deck.sync(("1", "q", "a"))
+
+        def fail(*_, **__):
+            raise cm.MetaStoreError("No space left on device")
+
+        monkeypatch.setattr(meta_store, "save", fail)
+        disconnect("S1", delete=True)
+
+        assert len(deck.notes()) == 1
+        assert "still connected" in dialogs.texts[-1]
+        assert "No space left on device" in dialogs.texts[-1]
+
+    @pytest.mark.parametrize(
+        "step, left", [("remove_decks", 1), ("remove_unused_note_types", 0)]
+    )
+    def test_an_error_while_the_data_is_deleted(
+        self, col, connect, disconnect, dialogs, monkeypatch, step, left
+    ):
+        connect("S1", "Biology").sync(("1", "q", "a"))
+        monkeypatch.setattr(deck_manager.anki_ops, step, lambda *_: 1 / 0)
+
+        disconnect("S1", delete=True)
+
+        assert cm.get_remote_decks() == {}
+        assert col.note_count() == left
+        assert "Decks Disconnected" not in dialogs.text
+        assert "still connected" not in dialogs.text
+        assert "Local Data Not Deleted" in dialogs.texts[-1]
+        assert "Sheets2Anki::Biology: division by zero" in dialogs.texts[-1]
+        # Whatever is left goes on if the spreadsheet is connected again.
+        assert "S1" in cm.get_disconnected_decks()
+
+    def test_the_names_the_decks_have_now(self, col, connect, disconnect, dialogs):
+        # Regression: a deck renamed in Anki had its old name until the next sync.
+        deck = connect("S1", "Biology")
+        col.decks.rename(deck.deck_id, "Renamed")
+
+        disconnect("S1", delete=False)
+
+        _, question, result = dialogs.texts
+        assert "Renamed" in question and "Biology" not in question
+        assert "• Renamed" in result and "Biology" not in result
 
     def test_nothing_but_errors(self, connect, disconnect, dialogs, monkeypatch):
         connect("S1", "Biology")

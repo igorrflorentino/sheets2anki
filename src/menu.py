@@ -15,6 +15,7 @@ from .compat import QMenu
 from .compat import gui_hooks
 from .compat import mw
 from .compat import qconnect
+from .config_manager import check_meta
 from .debug import add_debug_message
 from .debug import redact
 from .deck_manager import addNewDeck
@@ -126,6 +127,7 @@ def set_up(addon: str) -> None:
     Args:
         addon: Name of the add-on's package, which is the name of its folder.
     """
+    check_meta()
     menu = create_menu()
     mw.form.menuTools.addMenu(menu)
     # The settings are more than the raw JSON Anki would show: some belong together, and

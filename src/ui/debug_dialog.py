@@ -24,6 +24,9 @@ from ..debug import clear_debug_log
 from ..debug import get_debug_log_path
 from ..debug import is_debug_enabled
 from ..meta_store import MetaStoreError
+from ..screen_fit import breakable
+from ..screen_fit import fill_dialog
+from ..screen_fit import resize_within_screen
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
@@ -38,8 +41,7 @@ class DebugModeDialog(QDialog):
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Debug Mode - Sheets2Anki")
-        self.setMinimumSize(800, 600)
-        self.resize(900, 700)
+        resize_within_screen(self, 900, 700)
         self.colors = get_colors()
         self.setStyleSheet(self._stylesheet() + base_dialog_qss(self.colors))
 
@@ -49,9 +51,8 @@ class DebugModeDialog(QDialog):
         close_row.addStretch()
         close_row.addWidget(close_button)
 
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout()
         layout.setSpacing(15)
-        layout.setContentsMargins(20, 20, 20, 20)
         layout.addWidget(
             make_header(
                 self.colors,
@@ -61,7 +62,7 @@ class DebugModeDialog(QDialog):
         )
         layout.addWidget(self._make_settings())
         layout.addWidget(self._make_log(), 1)
-        layout.addLayout(close_row)
+        fill_dialog(self, layout, close_row)
         self._show_status()
         self._show_log()
 
@@ -91,7 +92,6 @@ class DebugModeDialog(QDialog):
     def _make_button(self, text: str, function: Callable[[], Any]) -> QPushButton:
         button = QPushButton(text)
         button.setStyleSheet(secondary_button_qss(self.colors))
-        button.setAutoDefault(False)
         button.clicked.connect(lambda _: function())
         return button
 
@@ -187,7 +187,8 @@ class DebugModeDialog(QDialog):
 
     def _show_log(self) -> None:
         path = get_debug_log_path()
-        self.path_label.setText(f"📄 Log file: {path}")
+        path_line = f"📄 Log file: {breakable(path)}"
+        self.path_label.setText(path_line)
         scroll_bar = not_none(self.log_viewer.verticalScrollBar())
         position = scroll_bar.value()
         try:
@@ -206,7 +207,7 @@ class DebugModeDialog(QDialog):
         scroll_bar.setValue(position)
         size = _readable_size(os.path.getsize(path))
         self.path_label.setText(
-            f"📄 Log file: {path}\n📊 Size: {size} | Lines: {len(content.splitlines())}"
+            f"{path_line}\n📊 Size: {size} | Lines: {len(content.splitlines())}"
         )
 
     def _scroll_to_end(self) -> None:

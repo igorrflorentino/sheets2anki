@@ -50,7 +50,7 @@ def small_root(tmp_path):
         MODE_FILE: "# IS_DEVELOPMENT_MODE\nIS_DEVELOPMENT_MODE = True\n",
         # What must stay on this computer
         "meta.json": '{"api_key": "SECRET"}',
-        "meta.json.bak": '{"api_key": "SECRET"}',
+        "user_files/meta.json.bak": '{"api_key": "SECRET"}',
         "debug_sheets2anki.log": "SECRET",
         "src/.DS_Store": "SECRET",
         "src/notes.txt": "SECRET",

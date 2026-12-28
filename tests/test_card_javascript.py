@@ -1,6 +1,7 @@
 """The AI buttons of the cards, in the web engine and with the reviewer script of Anki."""
 
 import json
+import re
 import urllib.parse
 
 import pytest
@@ -8,6 +9,9 @@ import pytest
 from src.card_assets import AI_HELP_BUTTON_HTML
 from src.card_assets import AI_HELP_CSS
 from src.card_assets import AI_HELP_JS_DESKTOP
+from src.card_assets import TIMER_HTML
+from src.card_assets import TIMER_JS_BACK
+from src.card_assets import TIMER_JS_FRONT
 from src.config_manager import set_ai_assistance_config
 
 pytestmark = pytest.mark.integration
@@ -33,6 +37,28 @@ def page(card_page):
 
 def click(page, selector: str) -> None:
     page.js(f"document.querySelector({json.dumps(selector)}).click()")
+
+
+def press_and_release(page, pressed: str, clicked: str | None = None) -> None:
+    """
+    Clicks with the mouse.
+
+    Args:
+        clicked: The element of the click event, if the button was released elsewhere
+    """
+    selectors = json.dumps([pressed, clicked or pressed])
+    page.js(f"""
+        ['mousedown', 'click'].forEach(function(type, i) {{
+          document.querySelector({selectors}[i]).dispatchEvent(
+            new MouseEvent(type, {{bubbles: true}}));
+        }}); 1""")
+
+
+def press_key(page, key: str, **modifiers) -> bool:
+    """Presses a key in the question, and returns whether it does what it usually does."""
+    options = json.dumps({"key": key, "bubbles": True, "cancelable": True, **modifiers})
+    event = f"new KeyboardEvent('keydown', {options})"
+    return page.js(f"document.querySelector('{QUESTION}').dispatchEvent({event})")
 
 
 def is_loading(page, kind: str) -> bool:
@@ -190,17 +216,35 @@ def test_an_empty_question_is_not_sent(page):
 
 def test_closing_the_question_window(page):
     open_question(page, "Why?")
-    click(page, ".ai-ask-input-content")  # inside
+    press_and_release(page, ".ai-ask-input-content")  # inside
+    assert page.is_visible(".ai-ask-input-modal")
+    # Selecting text with the mouse may end outside.
+    press_and_release(page, QUESTION, ".ai-ask-input-modal")
     assert page.is_visible(".ai-ask-input-modal")
 
     click(page, ".ai-ask-input-close")
     assert not page.is_visible(".ai-ask-input-modal")
 
     click(page, "#ai-ask-btn")
-    click(page, ".ai-ask-input-modal")  # around it
+    press_and_release(page, ".ai-ask-input-modal")  # around it
     assert not page.is_visible(".ai-ask-input-modal")
     # A slip of the hand does not cost the question.
     assert page.js(f"document.querySelector('{QUESTION}').value") == "Why?"
+
+
+def test_keys_in_the_question(page):
+    open_question(page, "Why?")
+
+    # Regression: "Send Question" got the focus, and the next Space or Enter was for Anki,
+    # which took it for the answer to the card.
+    assert not press_key(page, "Tab")
+    assert press_key(page, "Enter")  # a new line
+    assert page.messages == []
+
+    press_key(page, "Enter", ctrlKey=True)
+    assert page.messages == ["sheets2anki_ai_ask:Why%3F|||Mitosis"]
+    press_key(page, "Enter", metaKey=True)  # impatient, on a Mac
+    assert len(page.messages) == 1
 
 
 def test_without_the_add_on_there_are_no_buttons(card_page):
@@ -237,14 +281,17 @@ def test_answer(kind, title, page):
 
 def test_closing_the_answer(page):
     respond(page, "Because.")
-    click(page, ".ai-help-modal-content")  # inside
+    press_and_release(page, ".ai-help-modal-content")  # inside
+    assert page.is_visible(WINDOW)
+    # Selecting text with the mouse may end outside.
+    press_and_release(page, BODY, WINDOW)
     assert page.is_visible(WINDOW)
 
     click(page, ".ai-help-modal-close")
     assert not page.is_visible(WINDOW)
 
     respond(page, "Because.")
-    click(page, WINDOW)  # around it
+    press_and_release(page, WINDOW)  # around it
     assert not page.is_visible(WINDOW)
 
 
@@ -376,6 +423,7 @@ def test_usage(usage, lines, page):
             '</thead>\n<tbody><tr>\n<td>1</td>\n<td align="center">2</td>\n</tr>\n'
             "</tbody></table>",
         ),
+        ("- [x] a\n- [ ] b", "<ul>\n<li>☑ a</li>\n<li>☐ b</li>\n</ul>"),
     ],
 )
 def test_markdown_and_html(text, html, page):
@@ -385,16 +433,16 @@ def test_markdown_and_html(text, html, page):
 @pytest.mark.parametrize(
     "text, html",
     [
-        ("so $a_1 * b_1$ is", r"<p>so \(a_1 * b_1\) is</p>"),
-        ("$$a_1\n= b_1$$", "<p>\\[a_1\n= b_1\\]</p>"),
+        # "<f>" stands for an element that is given to MathJax.
+        ("so $a_1 * b_1$ is", r"<p>so <f>\(a_1 * b_1\)</f> is</p>"),
+        ("$$a_1\n= b_1$$", "<p><f>\\[a_1\n= b_1\\]</f></p>"),
         # Markdown would drop these backslashes.
-        (r"so \(a_1\) is", r"<p>so \(a_1\) is</p>"),
-        (r"\[a_1\]", r"<p>\[a_1\]</p>"),
+        (r"so \(a_1\) is", r"<p>so <f>\(a_1\)</f> is</p>"),
+        (r"\[a_1\]", r"<p><f>\[a_1\]</f></p>"),
         # In HTML these would start a tag or an entity.
-        (r"\(a<b\) and $c&d$", r"<p>\(a&lt;b\) and \(c&amp;d\)</p>"),
-        (r"<p>\(a &lt; b\)</p>", r"<p>\(a &lt; b\)</p>"),
-        # "$1" has a meaning for the JavaScript function that puts formulas back.
-        (r"\(\$1 + \$&\)", r"<p>\(\$1 + \$&amp;\)</p>"),
+        (r"\(a<b\) and $c&d$", r"<p><f>\(a&lt;b\)</f> and <f>\(c&amp;d\)</f></p>"),
+        (r"<p>\(a &lt; b\)</p>", r"<p><f>\(a &lt; b\)</f></p>"),
+        (r"\(\$1 + \$&\)", r"<p><f>\(\$1 + \$&amp;\)</f></p>"),
         # Not formulas
         ("$5 and $10, or US$5-$10", "<p>$5 and $10, or US$5-$10</p>"),
         ("`$a$` and <code>$b$</code>", "<p><code>$a$</code> and <code>$b$</code></p>"),
@@ -403,14 +451,93 @@ def test_markdown_and_html(text, html, page):
     ],
 )
 def test_formulas(text, html, page):
-    assert shown_html(page, text) == html
+    formula = re.compile(r'<span class="ai-formula">(.*?)</span>', re.DOTALL)
+
+    assert formula.sub(r"<f>\1</f>", shown_html(page, text)) == html
+
+
+def typeset_formulas(page) -> int:
+    """Returns how many formulas MathJax could show."""
+    assert page.js(f"document.querySelectorAll('{BODY} mjx-merror').length") == 0
+    return page.js(f"document.querySelectorAll('{BODY} mjx-container').length")
 
 
 def test_formulas_are_typeset(page):
     respond(page, r"\(a<b\) and $$c$$ and \(d")
+    assert typeset_formulas(page) == 2
 
-    assert page.js(f"document.querySelectorAll('{BODY} mjx-container').length") == 2
-    assert page.js(f"document.querySelectorAll('{BODY} merror').length") == 0
+    respond(page, r"\(\require{cancel}\cancel{5}\)")
+    assert typeset_formulas(page) == 1
+    assert "require" not in page.text(BODY)
+
+
+# Found by trying out all commands of MathJax
+@pytest.mark.parametrize(
+    "formula",
+    [
+        r"\href{javascript:hacked = 1}{x}",
+        r"\style{background: url(https://evil.example)}{x}",
+        r"\class{ai-help-modal}{x}",
+        r"\cssId{qa}{x}",
+        r"\mmlToken{mi}[href='javascript:hacked = 1']{x}",
+        r"\bbox[background: url(https://evil.example)]{x}",
+        r"\unicode[x; background: url(https://evil.example)]{x41}",
+        r"\fcolorbox{red; background: url(https://evil.example)}{red}{x}",
+        r"\text{\(\href{javascript:hacked = 1}{x}\)}",
+        r"\require{html}\href{javascript:hacked = 1}{x}",
+    ],
+)
+def test_formulas_cannot_do_harm(formula, page):
+    respond(page, f"Fine: $x$. Not fine: $${formula}$$")
+
+    assert typeset_formulas(page) == 1
+    assert "\\" in page.text(BODY)
+    assert page.js(f"document.querySelector('{BODY} a')") is None
+    assert page.blocked == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r"<code title='>'>\(</code>\href{javascript:hacked = 1}{x}<code>\)</code>",
+        r"<!--<code>-->\(\href{javascript:hacked = 1}{x}\)<!--</code>-->",
+        r"&#92;(\href{javascript:hacked = 1}{x}&#92;)",
+        "<code>\\(</code>\ue0000\ue001<code>\\)</code>",
+    ],
+)
+def test_mathjax_does_not_look_for_formulas(text, page):
+    page.js("var marked = {parse: function(text) { return text; }}; 1")
+
+    respond(page, text)
+
+    assert typeset_formulas(page) == 0
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        r"\def\sin{\cos}",
+        r"\let\sin\cos",
+        r"\renewcommand{\sin}{\cos}",
+        r"\DeclareMathOperator{\sin}{cos}",
+        r"\DeclarePairedDelimiter\sin{(}{)}",
+        r"\Newextarrow{\sin}{5,5}{65}",
+        r"\renewenvironment{matrix}{x}{y}",
+        r"\definecolor{red}{rgb}{0,0,1}",
+        r"\mathtoolsset{centercolon=true}",
+        r"\require{physics}",
+        r"\req\require{x}uire{physics}",
+    ],
+)
+def test_formulas_do_not_change_later_cards(formula, page):
+    later = r"\sin x := \color{red}{\cross} \begin{matrix}1\end{matrix}"
+    page.js("MathJax.tex2mml('x'); 1")
+    before = page.js(f"MathJax.tex2mml({json.dumps(later)})")
+
+    respond(page, f"${formula}$ and $x$")
+
+    assert typeset_formulas(page) in (1, 2)
+    assert page.js(f"MathJax.tex2mml({json.dumps(later)})") == before
 
 
 @pytest.mark.parametrize(
@@ -429,9 +556,15 @@ def test_formulas_are_typeset(page):
         ("<a href='data:text/html,x'>x</a>", "<a>x</a>"),
         ("<a href='//evil.example'>x</a>", "<a>x</a>"),
         (
-            "<a href='https://ok.example' target='_blank'>x</a>",
-            '<a href="https://ok.example">x</a>',
+            "<a href='https://ok.example/a/graphs' target='_blank'>x</a>",
+            '<a href="https://ok.example/a/graphs">x</a>',
         ),
+        ("<a href='mailto:a@ok.example'>x</a>", '<a href="mailto:a@ok.example">x</a>'),
+        # Anki 25.07 would open these in the window of the card.
+        ("<a href='https://evil.example/a/_anki/pages/b'>x</a>", "<a>x</a>"),
+        ("<a href='https://evil.example/x/../%67raphs?y'>x</a>", "<a>x</a>"),
+        ("<a href='https://evil.example/%ff'>x</a>", "<a>x</a>"),
+        ("<a href='https://'>x</a>", "<a>x</a>"),
         (
             "<b style='color: red; position: fixed; background-image: url(//e.x)'>x</b>",
             '<b style="color: red;">x</b>',
@@ -453,6 +586,45 @@ def test_answers_cannot_do_harm(text, html, page):
     assert shown_html(page, text) == html
     assert page.js("hacked") == 0
     assert page.blocked == []
+
+
+# =============================================================================
+# THE TIMER
+# =============================================================================
+
+
+def test_timer(card_page):
+    page = card_page()
+    page.js("var now = Date.now(); Date.now = function() { return now; }; 1")
+
+    def wait(seconds: int) -> None:
+        page.js(f"now += {seconds} * 1000")
+
+    def shown() -> str:
+        return page.text("#sheets2anki-timer")
+
+    page.show_question(TIMER_HTML + TIMER_JS_FRONT)
+    assert shown() == "00:00"
+    wait(65)
+    page.show_answer(TIMER_HTML + TIMER_JS_BACK)
+    assert shown() == "01:05"
+    # Regression: it went on when Anki showed the answer again, as after an edit.
+    wait(10)
+    page.show_answer(TIMER_HTML + TIMER_JS_BACK)
+    assert shown() == "01:05"
+
+    page.show_question(TIMER_HTML + TIMER_JS_FRONT)
+    wait(3)
+    page.show_answer(TIMER_HTML + TIMER_JS_BACK)
+    assert shown() == "00:03"
+
+
+def test_timer_of_an_answer_without_its_question(card_page):
+    page = card_page()
+
+    page.show_answer(TIMER_HTML + TIMER_JS_BACK)
+
+    assert page.text("#sheets2anki-timer") == "--:--"
 
 
 # =============================================================================

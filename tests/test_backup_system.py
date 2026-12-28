@@ -1,7 +1,10 @@
 """Backups must contain everything they claim, and a restore must never lose data."""
 
+import contextlib
 import json
 import os
+import sqlite3
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +21,19 @@ from src.backup_system import BackupError
 pytestmark = pytest.mark.integration
 
 ROW = ("1", "Q?", "A!", "true", "Ana")
+
+
+def edit_decks(path, change):
+    """Calls ``change`` with the database in a backup of ``old_backup``."""
+    package, collection = path.with_suffix(".edit"), path.with_suffix(".sqlite")
+    with zipfile.ZipFile(path) as archive:
+        package.write_bytes(archive.read(bs.DECK_FILE))
+    with zipfile.ZipFile(package) as archive:
+        collection.write_bytes(archive.read("collection.anki21"))
+    with contextlib.closing(sqlite3.connect(collection)) as db, db:
+        change(db)
+    edit_zip(package, **{"collection.anki21": collection.read_bytes()})
+    edit_zip(path, **{bs.DECK_FILE: package.read_bytes()})
 
 
 @pytest.fixture
@@ -51,6 +67,41 @@ def state(col):
     return [[*card[:-1], col.decks.name(card[-1])] for card in cards]
 
 
+def old_backup(col, path, meta=None, **info):
+    """
+    Creates a complete backup the way version 3.0.3 did: with Anki's old exporter, only
+    with the decks below the root deck, and with API keys.
+    """
+    exporter = AnkiPackageExporter(col)
+    exporter.did = col.decks.id("Sheets2Anki")
+    exporter.includeSched = True
+    exporter.includeMedia = True
+    package = path.with_suffix(".apkg")
+    exporter.exportInto(str(package))
+    info = {
+        "version": "2.0",
+        "created_at": datetime.now().isoformat(),
+        "apkg_included": True,
+        "config_only": False,
+        **info,
+    }
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.write(package, bs.DECK_FILE)
+        archive.writestr(bs.INFO_FILE, json.dumps(info))
+        archive.writestr(bs.SETTINGS_FILE, json.dumps(meta or cm.get_meta()))
+        archive.writestr("config/config.json", '{"config": {"debug": true}}')
+
+
+def move_to_filtered_deck(col, search):
+    """Studies some cards in a filtered deck, and returns its id."""
+    deck_id = col.decks.new_filtered("Cram")
+    config = col.decks.get(deck_id)
+    config["terms"] = [[search, 100, 0]]
+    col.decks.save(config)
+    col.sched.rebuild_filtered_deck(deck_id)
+    return deck_id
+
+
 def edit_zip(path, **changes):
     """Rewrites members of a ZIP file. None removes one."""
     with zipfile.ZipFile(path) as archive:
@@ -73,7 +124,7 @@ class TestCreating:
         assert not contents.has_deck
         assert contents.settings["decks"].keys() == {deck.key}
         assert contents.settings["students"]["enabled_students"] == ["Ana"]
-        assert files(tmp_path / "addon") == ["meta.json", "meta.json.bak"]
+        assert files(tmp_path / "addon") == ["meta.json", "user_files"]
 
     def test_a_complete_backup_has_the_decks(self, deck, tmp_path):
         assert bs.create_backup(tmp_path / "b.zip", with_deck=True) is True
@@ -165,6 +216,20 @@ class TestAutomaticBackup:
         assert files(folder) == sorted(
             [*others, "sheets2anki_backup_auto_simple_old.zip", new]
         )
+
+    def test_the_new_one_is_never_deleted(self, deck, folder):
+        """The clock may have been wrong when the others were made."""
+        cm.set_auto_backup_config(max_files=2)
+        folder.mkdir()
+        for name in ("a", "b", "c"):
+            path = folder / f"sheets2anki_backup_auto_simple_{name}.zip"
+            path.touch()
+            os.utime(path, (time.time() + 9999,) * 2)
+
+        new = Path(bs.create_auto_backup())
+
+        assert new.exists()
+        assert len(files(folder)) == 2
 
     def test_a_locked_old_backup_does_not_matter(self, deck, folder, monkeypatch):
         cm.set_auto_backup_config(max_files=1)
@@ -260,6 +325,21 @@ class TestDamagedFiles:
         assert cm.get_meta() == meta
         assert not folder.exists()
 
+    def test_any_byte_may_be_damaged(self, col, tmp_path):
+        # Regression: some of them kept the backup window from opening.
+        path = tmp_path / "sheets2anki_backup.zip"
+        bs.create_backup(path, with_deck=False)
+        good = path.read_bytes()
+        directory = good.rfind(b"PK\x01\x02")
+        for position in [*range(40), *range(directory, len(good))]:
+            damaged = bytearray(good)
+            damaged[position] ^= 0xFF
+            path.write_bytes(damaged)
+
+            assert bs._describe(path) is None or bs._describe(path).size == len(good)
+            with contextlib.suppress(BackupError):
+                bs.read_backup(path)
+
     def test_no_zip_file(self, col, tmp_path):
         (tmp_path / "b.zip").write_text("something else")
 
@@ -274,7 +354,7 @@ class TestDamagedFiles:
         edit_zip(path, **{bs.DECK_FILE: b"PK damaged"})
         before, meta, deck_id = state(col), cm.get_meta(), deck.deck_id
 
-        with pytest.raises(Exception, match="(?i)zip"):
+        with pytest.raises(BackupError, match="cannot be imported"):
             bs.restore_backup(path)
 
         assert state(col) == before
@@ -293,13 +373,14 @@ class TestFullRestore:
         deck.sync(("1", "changed", "A!", "true", "Ana"), ("3", "new", "n"))
         assert state(col) != before
 
-        safety = bs.restore_backup(path)
+        restored = bs.restore_backup(path)
 
         assert state(col) == before
+        assert restored.kept_cards == 0
         assert deck.info["local_deck_name"] == "Sheets2Anki::Biology"
         assert deck.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana")).unchanged == 2
-        assert Path(safety).parent == folder
-        assert bs.read_backup(safety).has_deck
+        assert Path(restored.safety_backup).parent == folder
+        assert bs.read_backup(restored.safety_backup).has_deck
 
     def test_the_safety_backup_brings_the_state_back(self, col, deck, study, tmp_path):
         path = tmp_path / "b.zip"
@@ -307,9 +388,9 @@ class TestFullRestore:
         study(deck.notes()["Ana_1"], interval=200, reviews=50)
         latest = state(col)
 
-        safety = bs.restore_backup(path)
+        safety_backup = bs.restore_backup(path).safety_backup
         assert state(col) != latest
-        bs.restore_backup(safety)
+        bs.restore_backup(safety_backup)
 
         assert state(col) == latest
 
@@ -345,6 +426,9 @@ class TestFullRestore:
 
         assert state(col) == before
         assert cm.get_meta() == meta
+        # Regression: these steps were undone already, and redoing them deleted all.
+        assert not col.undo_status().undo
+        assert not col.undo_status().redo
         assert deck.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana")).unchanged == 2
 
     def test_without_a_safety_backup_nothing_happens(self, col, deck, tmp_path):
@@ -359,17 +443,209 @@ class TestFullRestore:
 
         assert state(col) == before
 
-    def test_it_is_a_single_undo_step(self, col, deck, study, tmp_path):
+    def test_it_cannot_be_undone(self, col, deck, connect, tmp_path):
+        """That would leave the settings of the backup with the decks from before."""
         path = tmp_path / "b.zip"
         bs.create_backup(path, with_deck=True)
-        study(deck.notes()["Ana_1"], interval=77)
-        before = state(col)
-        bs.restore_backup(path)
-        assert col.undo_status().undo == "Restore Sheets2Anki backup"
+        connect("SHEET2", "Physics").sync(ROW)
 
-        col.undo()
+        bs.restore_backup(path)
+
+        assert not col.undo_status().undo
+
+    @pytest.mark.parametrize("info", [{}, {"created_at": None}, {"created_at": "?"}])
+    def test_cards_an_old_backup_left_out_stay(
+        self, col, deck, connect, study, tmp_path, info
+    ):
+        # Regression: they were deleted, because the backup claims to have everything.
+        moved = connect("SHEET2", "Physics")
+        moved.sync(ROW)
+        study(moved.notes()["Ana_1"], interval=365, reviews=50)
+        col.decks.rename(col.decks.get(moved.deck_id), "Medicine::Physics")
+        in_filtered_deck = deck.notes()["Ana_1"].cards()[0].id
+        cram = move_to_filtered_deck(col, f"cid:{in_filtered_deck}")
+        old_backup(col, tmp_path / "old.zip", **info)
+        study(deck.notes()["Ana_2"], interval=3)
+        col.decks.remove([cram])
+        before = {row[5]: row for row in state(col)}
+
+        restored = bs.restore_backup(tmp_path / "old.zip")
+
+        after = {row[5]: row for row in state(col)}
+        assert restored.kept_cards == 2
+        assert after.keys() == before.keys()
+        assert after[in_filtered_deck] == before[in_filtered_deck]
+        (card,) = moved.notes()["Ana_1"].cards()
+        assert after[card.id] == before[card.id]
+        # The one that is in the backup is what it was then.
+        assert deck.notes()["Ana_2"].cards()[0].ivl == 0
+        for connected in (deck, moved):
+            rows = [ROW, ("2", "Q2?", "A2!", "true", "Ana")][: len(connected.notes())]
+            assert connected.sync(*rows).unchanged == len(rows)
+
+    @pytest.mark.parametrize("own_deck", ["Sheets2Anki::Mine", "Sheets2Anki::Biology"])
+    def test_cards_of_the_user_since_then_stay(
+        self, col, deck, add_basic, study, tmp_path, own_deck
+    ):
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        card = study(add_basic(own_deck), interval=44)
+        deck.sync(("1", "changed", "A!", "true", "Ana"), ("3", "new", "n"))
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert restored.kept_cards == 1
+        assert col.get_card(card.id).ivl == 44
+        assert col.decks.name(col.get_card(card.id).did) == own_deck
+        assert [row for row in state(col) if row[5] != card.id] == before
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_note_types_are_read_again(self, col, deck, tmp_path, monkeypatch, fails):
+        # Regression: Anki kept using those it had read before the import.
+        (note_type_id,) = [int(i) for i in deck.info["note_types"]]
+
+        def front():
+            return col.models.get(note_type_id)["tmpls"][0]["qfmt"]
+
+        def make_newer(db):
+            """Anki only replaces note types that are older."""
+            note_types = json.loads(db.execute("select models from col").fetchone()[0])
+            note_types[str(note_type_id)]["mod"] += 1000
+            note_types[str(note_type_id)]["tmpls"][0]["qfmt"] += "in the backup"
+            db.execute("update col set models = ?", (json.dumps(note_types),))
+
+        def fail(*_, **__):
+            assert front().endswith("in the backup")
+            raise RuntimeError("something went wrong")
+
+        old_backup(col, tmp_path / "old.zip")
+        edit_decks(tmp_path / "old.zip", make_newer)
+        if fails:
+            monkeypatch.setattr(bs, "relink_local_decks", fail)
+        assert not front().endswith("in the backup")
+
+        with contextlib.suppress(RuntimeError):
+            bs.restore_backup(tmp_path / "old.zip")
+
+        assert front().endswith("in the backup") != fails
+
+    def test_a_deck_that_was_created_again(self, col, deck, study, tmp_path):
+        """
+        Its cards have other ids than those in the backup, and may be older than it. This
+        is also what a backup from another computer looks like.
+        """
+        rows = (ROW, ("5", "{{c1::a}} and {{c2::b}}", "", "true", "Ana"))
+        deck.sync(*rows)
+        bs.create_backup(tmp_path / "old.zip", with_deck=True)
+        old = state(col)
+        col.decks.remove([deck.deck_id])
+        decks.ensure_local_deck(col, deck.key)
+        assert deck.sync(*rows).created == 2
+        study(deck.notes()["Ana_5"], interval=5)
+        new = state(col)
+        assert {row[5] for row in old}.isdisjoint(row[5] for row in new)
+
+        restored = bs.restore_backup(tmp_path / "old.zip")
+        assert (state(col), restored.kept_cards) == (old, 0)
+
+        restored = bs.restore_backup(restored.safety_backup)
+        assert (state(col), restored.kept_cards) == (new, 0)
+        assert deck.sync(*rows).unchanged == 2
+
+    def test_notes_that_are_not_from_a_spreadsheet_stay(self, col, deck, tmp_path):
+        """The user added them by hand, with a note type of the add-on."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        note = col.new_note(deck.notes()["Ana_1"].note_type())
+        note["QUESTION"] = "mine"
+        col.add_note(note, col.decks.id("Sheets2Anki::Biology"))
+
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 1
+
+        assert col.get_note(note.id)["QUESTION"] == "mine"
+
+    def test_cards_of_the_user_next_to_a_moved_deck_are_not_touched(
+        self, col, deck, add_basic, study, tmp_path
+    ):
+        # Regression: a restore deleted everything the user had added below it.
+        col.decks.rename(col.decks.get(deck.deck_id), "Medicine::Biology")
+        old = study(add_basic("Medicine::Biology::Mine"), interval=44)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        study(old.note(), interval=55)
+        new = add_basic("Medicine::Biology::Mine", "newer").cards()[0]
+        study(deck.notes()["Ana_1"], interval=1)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert restored.kept_cards == 0
+        assert col.get_card(old.id).ivl == 55
+        assert col.decks.name(col.get_card(new.id).did) == "Medicine::Biology::Mine"
+        assert deck.notes()["Ana_1"].cards()[0].ivl == 30
+
+    def test_if_those_cards_cannot_stay_nothing_is_restored(
+        self, col, deck, add_basic, tmp_path, monkeypatch
+    ):
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        add_basic("Sheets2Anki::Mine")
+        before = state(col)
+        remove_decks = anki_ops.remove_decks
+        monkeypatch.setattr(
+            anki_ops, "remove_decks", lambda col, ids, _: remove_decks(col, ids)
+        )
+
+        with pytest.raises(BackupError, match=r"1 card\(s\) .* would be lost"):
+            bs.restore_backup(tmp_path / "b.zip")
 
         assert state(col) == before
+
+    @pytest.mark.parametrize("has_other_type", [False, True])
+    def test_part_of_a_note_may_be_missing(
+        self, col, deck, study, tmp_path, has_other_type
+    ):
+        deck.sync(("5", "{{c1::a}} and {{c2::b}}", "", "true", "Ana"))
+        first, second = deck.notes()["Ana_5"].cards()
+        study(first.note(), interval=20)
+        # Anki compares the times, in seconds, to see if a note was changed.
+        col.db.execute("update notes set mod = mod - 100")
+        old_backup(col, tmp_path / "old.zip")
+        # As some versions of Anki did when the card was in a filtered deck.
+        delete = f"delete from cards where id = {first.id}"
+        edit_decks(tmp_path / "old.zip", lambda db: db.execute(delete))
+        deck.sync(("5", "{{c1::a}} and {{c2::changed}}", "", "true", "Ana"))
+        if has_other_type:  # Then Anki does not import the other card, either.
+            own_type = col.models.copy(first.note_type())
+            col.db.execute(
+                "update notes set mid = ? where id = ?", own_type["id"], first.nid
+            )
+
+        restored = bs.restore_backup(tmp_path / "old.zip")
+
+        assert restored.kept_cards == (2 if has_other_type else 1)
+        note = deck.notes()["Ana_5"]
+        assert [card.id for card in note.cards()] == [first.id, second.id]
+        assert note.cards()[0].ivl == 20
+        assert note["QUESTION"] == "{{c1::a}} and {{c2::b}}"
+
+    @pytest.mark.parametrize("parent", ["Sheets2Anki", "Sheets2Anki::Biology"])
+    def test_the_default_deck_below_the_root_deck(
+        self, col, deck, study, add_basic, tmp_path, parent
+    ):
+        in_it, below_it = add_basic("Default"), add_basic("Default::Mine")
+        study(in_it, interval=200)
+        col.decks.id("Default::Empty")
+        col.decks.reparent([1], col.decks.id(parent))
+        path = tmp_path / "b.zip"
+        bs.create_backup(path, with_deck=True)
+        before = state(col)
+        since = add_basic(f"{parent}::Default", "since then")
+        study(in_it, interval=1)
+
+        bs.restore_backup(path)
+
+        assert [row for row in state(col) if row[5] != since.cards()[0].id] == before
+        assert col.decks.name(1) == f"{parent}::Default"
+        assert {in_it.cards()[0].did, since.cards()[0].did} == {1}
+        assert col.decks.name(below_it.cards()[0].did) == f"{parent}::Default::Mine"
+        assert deck.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana")).unchanged == 2
 
     def test_other_decks_of_the_user_are_not_touched(
         self, col, deck, add_basic, study, tmp_path
@@ -448,11 +724,7 @@ class TestFullRestore:
 
     @pytest.mark.parametrize("deleted_since", [False, True])
     def test_cards_in_a_filtered_deck(self, col, deck, tmp_path, deleted_since):
-        cram = col.decks.new_filtered("Cram")
-        config = col.decks.get(cram)
-        config["terms"] = [["deck:Sheets2Anki", 100, 0]]
-        col.decks.save(config)
-        col.sched.rebuild_filtered_deck(cram)
+        cram = move_to_filtered_deck(col, "deck:Sheets2Anki")
         path = tmp_path / "b.zip"
         bs.create_backup(path, with_deck=True)
         before = state(col)
@@ -484,20 +756,10 @@ class TestFullRestore:
         assert deck.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana")).unchanged == 2
 
     def test_a_backup_of_an_older_version(self, col, deck, study, tmp_path):
-        """Those were written by Anki's old exporter, and contain API keys."""
-        exporter = AnkiPackageExporter(col)
-        exporter.did = col.decks.id("Sheets2Anki")
-        exporter.includeSched = True
-        exporter.includeMedia = True
-        exporter.exportInto(str(tmp_path / "old.apkg"))
         meta = cm.get_meta()
-        meta["config"]["ai_assistance_api_keys"] = {"gemini": "old key"}
-        info = {"version": "2.0", "apkg_included": True, "config_only": False}
-        with zipfile.ZipFile(tmp_path / "old.zip", "w") as archive:
-            archive.write(tmp_path / "old.apkg", bs.DECK_FILE)
-            archive.writestr(bs.INFO_FILE, json.dumps(info))
-            archive.writestr(bs.SETTINGS_FILE, json.dumps(meta))
-            archive.writestr("config/config.json", '{"config": {"debug": true}}')
+        del meta["config"]["ai_assistance_api_keys"]
+        meta["config"]["ai_assistance_api_key"] = "old key"
+        old_backup(col, tmp_path / "old.zip", meta)
         before = [row[:3] + row[5:8] for row in state(col)]
         study(deck.notes()["Ana_1"], interval=1)
 
@@ -517,14 +779,51 @@ class TestRestoringSettings:
         cm.disconnect_deck(deck.url, remember=False)
         before = state(col)
 
-        safety = bs.restore_settings(path)
+        safety_backup = bs.restore_settings(path).safety_backup
 
         assert state(col) == before
         assert cm.get_timer_position() == "between_sections"
         assert cm.get_ai_assistance_config()["api_key"] == "current key"
         assert deck.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana")).unchanged == 2
-        assert not bs.read_backup(safety).has_deck
-        assert bs.read_backup(safety).settings["config"]["timer_position"] == "hidden"
+        safety = bs.read_backup(safety_backup)
+        assert not safety.has_deck
+        assert safety.settings["config"]["timer_position"] == "hidden"
+
+    @pytest.mark.parametrize("service", ["gemini", "claude"])
+    def test_every_service_gets_its_own_key(self, col, tmp_path, addon_dir, service):
+        # Regression: the present key was used for the service of the backup.
+        cm.set_ai_assistance_config(service="gemini", model="m")
+        bs.create_backup(tmp_path / "b.zip", with_deck=False)
+        old = {"ai_assistance_service": service, "ai_assistance_api_key": "a key"}
+        (addon_dir / "meta.json").write_text(json.dumps({"config": old}))
+
+        bs.restore_settings(tmp_path / "b.zip")
+
+        config = cm.get_ai_assistance_config()
+        assert (config["service"], config["api_keys"]) == ("gemini", {service: "a key"})
+        assert config["api_key"] == ("a key" if service == "gemini" else "")
+
+    def test_present_keys_win(self, col, tmp_path):
+        """Backups of older versions have keys, too. They may have been replaced."""
+        meta = cm.get_meta()
+        meta["config"]["ai_assistance_api_key"] = "old key"
+        meta["config"]["image_processor_imgbb_key"] = "old ImgBB key"
+        old_backup(col, tmp_path / "old.zip", meta)
+        cm.set_ai_assistance_config(service="claude", api_key="claude key")
+
+        bs.restore_settings(tmp_path / "old.zip")
+
+        keys = {"gemini": "old key", "claude": "claude key"}
+        assert cm.get_ai_assistance_config()["api_keys"] == keys
+        assert cm.get_image_processor_config()["imgbb_api_key"] == "old ImgBB key"
+
+        cm.set_ai_assistance_config(service="gemini", api_key="new key")
+        cm.set_image_processor_config(imgbb_api_key="new ImgBB key")
+        bs.restore_settings(tmp_path / "old.zip")
+
+        keys["gemini"] = "new key"
+        assert cm.get_ai_assistance_config()["api_keys"] == keys
+        assert cm.get_image_processor_config()["imgbb_api_key"] == "new ImgBB key"
 
     def test_data_of_anki_itself_stays(self, deck, tmp_path):
         bs.create_backup(tmp_path / "b.zip", with_deck=False)
@@ -534,12 +833,11 @@ class TestRestoringSettings:
 
         assert cm.get_meta()["mod"] == 999
 
-    def test_damaged_settings_can_be_restored(self, deck, addon_dir, tmp_path):
+    def test_damaged_settings_can_be_restored(self, deck, damage_settings, tmp_path):
         """This is when a backup is needed most."""
         bs.create_backup(tmp_path / "b.zip", with_deck=False)
         meta = cm.get_meta()
-        (addon_dir / "meta.json.bak").unlink()
-        (addon_dir / "meta.json").write_text("{damaged")
+        damage_settings()
         with pytest.raises(cm.MetaStoreError):
             cm.get_meta()
 
@@ -589,10 +887,9 @@ class TestRestoringSettings:
 
 
 def test_damaged_settings_are_not_backed_up_as_if_they_were_fine(
-    col, addon_dir, folder
+    col, damage_settings, folder
 ):
-    (addon_dir / "meta.json.bak").unlink(missing_ok=True)
-    (addon_dir / "meta.json").write_text("{damaged")
+    damage_settings()
 
     for with_deck in (False, True):
         with pytest.raises(cm.MetaStoreError, match="damaged"):

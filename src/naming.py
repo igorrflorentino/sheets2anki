@@ -1,4 +1,4 @@
-"""Names of the decks, note types and options groups that Sheets2Anki creates.
+"""Names of the decks, note types, options groups and notes that Sheets2Anki creates.
 
 This is the only place that builds or parses those names. Deck and student names may
 themselves contain the " - " separator, so parsing needs the known deck name; splitting
@@ -6,7 +6,9 @@ on the separator alone cannot tell "Ana - Silva" from deck "X - Ana", student "S
 """
 
 import unicodedata
+from collections.abc import Container
 from collections.abc import Iterable
+from typing import NamedTuple
 
 ROOT_DECK = "Sheets2Anki"
 PREFIX = f"{ROOT_DECK} - "
@@ -14,6 +16,8 @@ BASIC = "Basic"
 CLOZE = "Cloze"
 REVERSE = "Reverse"
 KINDS = (BASIC, CLOZE, REVERSE)
+
+REVERSE_SUFFIX = "_REV"
 
 SHARED_OPTIONS = f"{PREFIX}Default Options"
 ROOT_OPTIONS = f"{PREFIX}Root Options"
@@ -59,6 +63,36 @@ def parse_note_type_name(
     if matches:
         return max(matches, key=len), kind
     return None
+
+
+class KeyParts(NamedTuple):
+    """The parts of a note's ID field."""
+
+    student: str
+    row_id: str
+    is_reverse: bool
+
+
+def note_key(student: str, row_id: str, kind: str) -> str:
+    """Builds the ID field of a note: ``{student}_{row id}``, with ``_REV``."""
+    return f"{student}_{row_id}{REVERSE_SUFFIX if kind == REVERSE else ''}"
+
+
+def split_key(key: str, known_ids: Container[str]) -> list[KeyParts]:
+    """
+    Returns every way to split a note key so that its row id is a known one.
+
+    "Ana_B_1" may be row "1" of student "Ana_B" or row "B_1" of student "Ana".
+    """
+    bases = [(key, False)]
+    if key.endswith(REVERSE_SUFFIX):
+        bases.append((key.removesuffix(REVERSE_SUFFIX), True))
+    return [
+        KeyParts(base[:position], base[position + 1 :], is_reverse)
+        for base, is_reverse in bases
+        for position, character in enumerate(base)
+        if character == "_" and base[position + 1 :] in known_ids
+    ]
 
 
 def options_group_name(mode: str, deck: str | None) -> str | None:

@@ -604,7 +604,8 @@ def test_no_model():
 
 
 @pytest.mark.parametrize(
-    "setting", [{"service": "skynet"}, {"model": ""}, {"api_key": ""}]
+    "setting",
+    [{"service": "skynet"}, {"model": ""}, {"api_key": ""}, {"api_key": "sk-ant-…abc"}],
 )
 def test_phone_without_complete_settings(setting, web, card_page):
     ask = Phone(card_page(on_computer=False))

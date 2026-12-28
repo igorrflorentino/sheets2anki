@@ -54,8 +54,10 @@ def _describe_http_error(error: urllib.error.HTTPError) -> str:
     return f"HTTP Error {error.code}: {reason or error.reason}"
 
 
-def _request_json(request: urllib.request.Request, timeout: int) -> dict[str, Any]:
+def _post(url: str, data: bytes, content_type: str, timeout: int) -> dict[str, Any]:
+    """Sends data and returns the JSON object in the reply."""
     try:
+        request = urllib.request.Request(url, data, {"Content-Type": content_type})
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read()
     except urllib.error.HTTPError as e:
@@ -65,6 +67,9 @@ def _request_json(request: urllib.request.Request, timeout: int) -> dict[str, An
         raise ImageProcessorError(
             f"Connection error: {str(reason) or type(reason).__name__}"
         ) from e
+    except ValueError as e:
+        # For example a letter that cannot be part of an address. That of ImgBB is right.
+        raise ImageProcessorError("The Web App URL is not valid.") from e
     try:
         reply = json.loads(body)
     except ValueError as e:
@@ -93,13 +98,7 @@ def trigger_web_app(
         ImageProcessorError: The script could not be reached.
     """
     _check_web_app_url(url)
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    return _request_json(request, timeout)
+    return _post(url, json.dumps(payload).encode(), "application/json", timeout)
 
 
 def check_imgbb_key(key: str) -> None:
@@ -109,9 +108,9 @@ def check_imgbb_key(key: str) -> None:
     Raises:
         ImageProcessorError: It does not.
     """
-    data = urllib.parse.urlencode({"key": key, "image": _PIXEL, "expiration": 60})
-    request = urllib.request.Request(_IMGBB_UPLOAD, data=data.encode())
-    reply = _request_json(request, _TEST_TIMEOUT)
+    form = urllib.parse.urlencode({"key": key, "image": _PIXEL, "expiration": 60})
+    content_type = "application/x-www-form-urlencoded"
+    reply = _post(_IMGBB_UPLOAD, form.encode(), content_type, _TEST_TIMEOUT)
     if not reply.get("success"):
         raise ImageProcessorError(_error_message(reply) or "Unknown error")
 

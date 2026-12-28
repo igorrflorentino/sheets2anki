@@ -116,3 +116,10 @@ class SyncReport:
     def is_complete(self) -> bool:
         """Checks that every deck was synchronized and nothing failed."""
         return self.successful_decks == self.total_decks and not self.errors
+
+    @property
+    def has_failed(self) -> bool:
+        """Checks that nothing at all could be synchronized."""
+        stats = self.total_stats
+        has_result = self.successful_decks or stats.has_changes() or stats.unchanged
+        return not self.is_complete and not has_result

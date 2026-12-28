@@ -10,6 +10,7 @@ Writers must change only the fields they own on a freshly read ``meta``: writing
 copy read earlier undoes whatever other steps of a sync stored in the meantime.
 """
 
+import contextlib
 import copy
 import time
 from collections.abc import Iterable
@@ -27,10 +28,14 @@ from .meta_store import MetaStoreError
 
 try:
     from .debug import add_debug_message
+    from .sheet_url import extract_spreadsheet_id_from_url
     from .sheet_url import get_spreadsheet_id_from_url
+    from .sheet_url import link_to
 except ImportError:  # pragma: no cover - direct import
     from debug import add_debug_message
+    from sheet_url import extract_spreadsheet_id_from_url
     from sheet_url import get_spreadsheet_id_from_url
+    from sheet_url import link_to
 
 DECK_OPTIONS_MODES = ("shared", "individual", "manual")
 ANKIWEB_SYNC_MODES = ("none", "sync")
@@ -57,7 +62,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ai_assistance_enabled": False,
         "ai_assistance_service": "gemini",  # one of AI_SERVICES
         "ai_assistance_model": "",
-        "ai_assistance_api_key": "",
         "ai_assistance_api_keys": {},  # one key per service
         "ai_help_prompt": "",
         "ai_ask_prompt": "",
@@ -82,17 +86,28 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Decks disconnected without deleting their notes. Connecting the spreadsheet again
     # continues with the same local deck and note types.
     "disconnected_decks": {},
+    # {name: id} of the options groups the add-on created. The user may have given them
+    # other names since.
+    "options_groups": {},
 }
 
 DEFAULT_META = DEFAULT_CONFIG
 
+# What is kept of a disconnected deck, in case the spreadsheet is connected again
+_REMEMBERED = ("local_deck_id", "remote_deck_name", "note_types", "deletion_declined")
+
+# Settings that are one of several values
+_CHOICES: dict[str, tuple[str, ...]] = {
+    "deck_options_mode": DECK_OPTIONS_MODES,
+    "ankiweb_sync_mode": ANKIWEB_SYNC_MODES,
+    "timer_position": TIMER_POSITIONS,
+    "auto_backup_type": BACKUP_TYPES,
+    "ai_assistance_service": AI_SERVICES,
+}
+
 # Settings that give access to the user's accounts. They stay in meta.json: backups leave
 # them out.
-SECRET_SETTINGS = (
-    "ai_assistance_api_key",
-    "ai_assistance_api_keys",
-    "image_processor_imgbb_key",
-)
+SECRET_SETTINGS = ("ai_assistance_api_keys", "image_processor_imgbb_key")
 
 
 def add_debug_msg(message: str, category: str = "CONFIG") -> None:
@@ -114,34 +129,116 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _complete_section(stored: Any, defaults: dict[str, Any]) -> dict[str, Any]:
+    """Gives every setting that is missing, or that cannot be used, its default."""
+    section = _as_dict(stored)
+    for key, default in defaults.items():
+        value = section.get(key)
+        if type(value) is not type(default) or value not in _CHOICES.get(key, (value,)):
+            section[key] = copy.deepcopy(default)
+    return section
+
+
+def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
+    """
+    Returns the usable entries of a dictionary of decks.
+
+    One that is damaged must not keep the other decks from being synchronized.
+    """
+    entries = {k: v for k, v in _as_dict(stored).items() if isinstance(v, dict)}
+    for deck_info in entries.values():
+        deck_info["note_types"] = {
+            note_type_id: str(name)
+            for note_type_id, name in _as_dict(deck_info.get("note_types")).items()
+            if note_type_id.isdecimal()
+        }
+        if not isinstance(deck_info.get("local_deck_id"), int):
+            deck_info["local_deck_id"] = None
+    return entries
+
+
+def _complete_decks(stored: Any) -> dict[str, dict[str, Any]]:
+    """Returns the connected decks, each under the id of its spreadsheet."""
+    decks: dict[str, dict[str, Any]] = {}
+    for stored_key, deck_info in _deck_entries(stored).items():
+        url = str(deck_info.get("remote_deck_url") or "")
+        # Old versions had keys that say nothing about the spreadsheet.
+        key = extract_spreadsheet_id_from_url(url)
+        if key is None:
+            key, url = stored_key, link_to(stored_key)
+        if key != stored_key and key in decks:
+            continue
+        name = str(deck_info.get("remote_deck_name") or key)
+        local_name = deck_info.get("local_deck_name") or naming.local_deck_name(name)
+        deck_info["remote_deck_url"] = url
+        deck_info["remote_deck_name"] = name
+        deck_info["local_deck_name"] = str(local_name)
+        deck_info.setdefault("is_sync", True)
+        decks[key] = deck_info
+    return decks
+
+
+def _complete_students(stored: Any) -> dict[str, Any]:
+    students = _complete_section(stored, DEFAULT_CONFIG["students"])
+    for key in ("available_students", "enabled_students"):
+        students[key] = [name for name in students[key] if isinstance(name, str)]
+    history = students["sync_history"]
+    students["sync_history"] = {
+        name: _as_dict(entry) for name, entry in history.items()
+    }
+    students.pop("student_sync_enabled", None)
+    return students
+
+
+def _complete_config(stored: Any) -> dict[str, Any]:
+    config = _complete_section(stored, DEFAULT_CONFIG["config"])
+    # Older versions had a single key, which belongs to the service selected then. It
+    # must never go to another service.
+    single_key = config.pop("ai_assistance_api_key", None)
+    if single_key and not config["ai_assistance_api_keys"]:
+        service = config["ai_assistance_service"]
+        config["ai_assistance_api_keys"] = {service: str(single_key)}
+    # The same setting had this name once. Nothing has read it since.
+    config.pop("ai_help_api_key", None)
+    # A second switch, without which the first one had no effect
+    if config.pop("image_processor_auto_process", True) is False:
+        config["image_processor_enabled"] = False
+    return config
+
+
+def _complete_options_groups(stored: Any) -> dict[str, int]:
+    # 1 is the group Anki itself comes with.
+    return {
+        name: group_id
+        for name, group_id in _as_dict(stored).items()
+        if type(group_id) is int and group_id > 1
+    }
+
+
 def complete_meta(meta: dict[str, Any]) -> dict[str, Any]:
     """
-    Migrates legacy keys and fills every missing setting with its default.
+    Converts what older versions stored, and fills in defaults.
 
     Changes ``meta`` itself, and returns it.
     """
     legacy_decks = meta.pop("remote_decks", None)
     meta.pop("user_preferencies", None)
-    decks = _as_dict(meta.get("decks")) or _as_dict(legacy_decks)
-    disconnected = _as_dict(meta.get("disconnected_decks"))
-    for deck_info in (*decks.values(), *disconnected.values()):
-        deck_info["note_types"] = _as_dict(deck_info.get("note_types"))
-    for deck_info in decks.values():
-        deck_info.setdefault("is_sync", True)
-    meta["decks"] = decks
-    meta["disconnected_decks"] = disconnected
-
-    for section in ("config", "students"):
-        stored = _as_dict(meta.get(section))
-        for key, value in DEFAULT_CONFIG[section].items():
-            if stored.get(key) is None:
-                stored[key] = copy.deepcopy(value)
-        meta[section] = stored
-    meta["students"].pop("student_sync_enabled", None)
-    # A second switch, without which the first one had no effect
-    if meta["config"].pop("image_processor_auto_process", True) is False:
-        meta["config"]["image_processor_enabled"] = False
+    meta["decks"] = _complete_decks(meta.get("decks") or legacy_decks)
+    meta["disconnected_decks"] = _deck_entries(meta.get("disconnected_decks"))
+    meta["students"] = _complete_students(meta.get("students"))
+    meta["config"] = _complete_config(meta.get("config"))
+    meta["options_groups"] = _complete_options_groups(meta.get("options_groups"))
     return meta
+
+
+def check_meta() -> None:
+    """
+    Makes sure that ``meta.json`` is not damaged, before Anki writes to it.
+
+    If it is damaged beyond repair, every function that needs it says so.
+    """
+    with contextlib.suppress(MetaStoreError):
+        meta_store.check()
 
 
 def get_meta() -> dict[str, Any]:
@@ -289,6 +386,8 @@ def create_deck_info(
         "local_deck_name": local_deck_name,
         "remote_deck_name": remote_deck_name,
         "note_types": {},
+        # The user refused to delete notes that are not in the spreadsheet any more.
+        "deletion_declined": False,
         "is_test_deck": False,
         "is_sync": True,
         "local_deck_configurations_package_name": naming.options_group_name(
@@ -346,16 +445,18 @@ def disconnect_deck(url: str, remember: bool = True) -> None:
 
     Args:
         remember: Keep track of which local deck and note types belong to the
-            spreadsheet, so that connecting it again does not start from zero.
+            spreadsheet, so that connecting it again does not start from zero. False
+            also forgets them if the deck was disconnected before.
     """
     meta = get_meta()
     deck_key = get_deck_id(url)
     deck_info = meta["decks"].pop(deck_key, None)
-    if deck_info is None:
-        return
-    if remember:
-        kept = ("local_deck_id", "remote_deck_name", "note_types")
-        meta["disconnected_decks"][deck_key] = {k: deck_info.get(k) for k in kept}
+    if not remember:
+        meta["disconnected_decks"].pop(deck_key, None)
+    elif deck_info:
+        meta["disconnected_decks"][deck_key] = {
+            key: deck_info.get(key) for key in _REMEMBERED
+        }
     save_meta(meta)
 
 
@@ -528,6 +629,19 @@ def ensure_deck_configurations_consistency() -> int:
     return fixed
 
 
+def get_options_groups() -> dict[str, int]:
+    """Returns the ids of the options groups the add-on created, by their first name."""
+    groups: dict[str, int] = get_meta()["options_groups"]
+    return groups
+
+
+def save_options_groups(groups: dict[str, int]) -> None:
+    """Replaces what ``get_options_groups`` returns."""
+    meta = get_meta()
+    meta["options_groups"] = groups
+    save_meta(meta)
+
+
 def _apply_options_mode(meta: dict[str, Any]) -> int:
     mode = meta["config"]["deck_options_mode"]
     key = "local_deck_configurations_package_name"
@@ -589,14 +703,7 @@ def set_accumulate_logs(enabled: bool) -> None:
 def get_download_settings() -> tuple[int, int]:
     """Returns ``(timeout_in_seconds, attempts)`` for spreadsheet downloads."""
     config = get_meta()["config"]
-
-    def positive(key: str) -> int:
-        try:
-            return max(1, int(config[key]))
-        except (TypeError, ValueError):
-            return int(DEFAULT_CONFIG["config"][key])
-
-    return positive("sync_timeout_seconds"), positive("max_sync_retries")
+    return max(1, config["sync_timeout_seconds"]), max(1, config["max_sync_retries"])
 
 
 # =============================================================================
@@ -654,6 +761,10 @@ def get_auto_backup_directory() -> str:
     configured = get_auto_backup_config()["directory"]
     if configured:
         directory = Path(configured).expanduser()
+        if not directory.is_absolute():
+            # Such as a Windows folder on a Mac, after settings were restored there. It
+            # would become a folder somewhere below the current one.
+            raise OSError(f"'{configured}' is not a folder of this computer")
     else:
         directory = Path.home() / "Documents" / "Sheets2Anki" / "AutoBackups"
     directory.mkdir(parents=True, exist_ok=True)
@@ -674,11 +785,7 @@ def get_ai_assistance_config() -> dict[str, Any]:
     config = get_meta()["config"]
     language = config["ai_assistance_language"] or "en_us"
     service = config["ai_assistance_service"]
-    # Older versions had a single key, which belongs to the service selected then. Never
-    # offer it to another service once there is one key per service.
-    api_keys = config["ai_assistance_api_keys"] or {
-        service: config["ai_assistance_api_key"]
-    }
+    api_keys = config["ai_assistance_api_keys"]
 
     def prompt(setting: str, prompts: dict[str, str]) -> str:
         stored = custom_prompt(prompts, config[setting])
@@ -703,6 +810,7 @@ def set_ai_assistance_config(
     service: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
+    api_keys: dict[str, str] | None = None,
     prompt: str | None = None,
     prompt_ask: str | None = None,
     prompt_checker: str | None = None,
@@ -711,7 +819,11 @@ def set_ai_assistance_config(
 ) -> bool:
     """
     Saves AI Assistance settings. None keeps the stored value; an empty prompt goes
-    back to the default one. The API key is stored for the selected service.
+    back to the default one.
+
+    Args:
+        api_key: The key of the selected service.
+        api_keys: The keys of all services.
 
     Returns:
         False if the settings could not be saved.
@@ -732,11 +844,10 @@ def set_ai_assistance_config(
     try:
         current = get_ai_assistance_config()
         target = service or current["service"]
-        keys = current["api_keys"]
+        keys = current["api_keys"] if api_keys is None else api_keys
         if api_key is not None:
             keys = {**keys, target: api_key}
         changes["ai_assistance_api_keys"] = {k: v for k, v in keys.items() if v}
-        changes["ai_assistance_api_key"] = keys.get(target, "")
         update_settings(**changes)
         return True
     except MetaStoreError as e:

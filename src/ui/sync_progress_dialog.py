@@ -53,6 +53,7 @@ class SyncProgressDialog(QDialog):
         layout.addWidget(self.log_area)
 
         self.button = QPushButton("Cancel")
+        self.button.setAutoDefault(False)  # Enter must not cancel anything.
         self.button.clicked.connect(self.reject)
         layout.addWidget(self.button, 0, AlignRight)
 

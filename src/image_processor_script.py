@@ -19,8 +19,9 @@ _SCRIPT = r"""/**
  *   - "IMAGE" column: your images. The script never changes it.
  *   - "HTML IMAGE" column: receives an <img> tag for each image.
  *
- * Rows whose "HTML IMAGE" cell is filled are skipped. To process an image again, for
- * example because you replaced it, clear that cell.
+ * Rows without an "ID" are skipped, as in the synchronization, and so are those whose
+ * "HTML IMAGE" cell is filled. To process an image again, for example because you
+ * replaced it, clear that cell.
  *
  * Installation, once for all your spreadsheets:
  *   1. https://script.google.com > New project > paste this script > Save
@@ -119,13 +120,26 @@ function findSheet_(spreadsheetId, gid) {
 }
 
 /**
- * Returns the number of the column with this name, or 0. As in Sheets2Anki, the last one
- * counts if there are several.
+ * Returns the names of the columns.
+ */
+function readNames_(sheet) {
+  const width = Math.max(sheet.getLastColumn(), 1);
+  return sheet.getRange(1, 1, 1, width).getValues()[0].map((cell) => String(cell).trim());
+}
+
+/**
+ * Returns the number of a column that Sheets2Anki reads too, or 0. As there, capital
+ * letters matter, and the last one counts if there are several with this name.
  */
 function findColumn_(sheet, name) {
-  const width = Math.max(sheet.getLastColumn(), 1);
-  const names = sheet.getRange(1, 1, 1, width).getValues()[0];
-  return names.map((cell) => String(cell).trim().toUpperCase()).lastIndexOf(name) + 1;
+  return readNames_(sheet).lastIndexOf(name) + 1;
+}
+
+/**
+ * Returns the number of the column with the images, or 0. Only this script reads it.
+ */
+function findImageColumn_(sheet) {
+  return readNames_(sheet).map((name) => name.toUpperCase()).lastIndexOf("IMAGE") + 1;
 }
 
 /**
@@ -162,17 +176,21 @@ function processImages_(sheet, apiKey) {
   let done = 0;
   let left = 0;
 
-  readColumn_(sheet, findColumn_(sheet, "IMAGE")).forEach((image, index) => {
+  readColumn_(sheet, findImageColumn_(sheet)).forEach((image, index) => {
     if (!isImage_(image)) {
       return;
     }
-    found++;
-    if (!tagColumn) {
+    if (!idColumn || !tagColumn) {
       throw new Error(
-        "The tab '" + sheet.getName() + "' has images, but no column 'HTML IMAGE' for " +
-        "their links. Add this column to the first row."
+        "The tab '" + sheet.getName() + "' has images, but no column '" +
+        (idColumn ? "HTML IMAGE" : "ID") + "'. Add a column with exactly this name to " +
+        "the first row."
       );
     }
+    if (!String(ids[index]).trim()) {
+      return;
+    }
+    found++;
     if (String(tags[index]).trim()) {
       done++;
       return;
@@ -183,15 +201,7 @@ function processImages_(sheet, apiKey) {
     }
     const row = index + 2;
     try {
-      const url = upload_(image, apiKey, "sheets2anki_row" + row);
-      // The upload takes a while. Somebody may have sorted the rows, or added one.
-      SpreadsheetApp.flush();
-      if (idColumn && String(sheet.getRange(row, idColumn).getValue()) !== String(ids[index])) {
-        throw new Error("The rows of the spreadsheet were moved during the upload.");
-      }
-      sheet.getRange(row, tagColumn).setValue(
-        '<img src="' + url + '" style="max-width: 400px; height: auto;">'
-      );
+      writeLink_(sheet, row, ids[index], upload_(image, apiKey, "sheets2anki_row" + row));
       processed++;
     } catch (error) {
       errors.push("Row " + row + ": " + String(error.message).slice(0, 200));
@@ -206,6 +216,24 @@ function processImages_(sheet, apiKey) {
     already_processed: done,
     errors: errors,
   };
+}
+
+/**
+ * Writes the link of an image into its row.
+ */
+function writeLink_(sheet, row, id, url) {
+  // The upload took a while. Meanwhile, somebody may have moved rows or columns.
+  SpreadsheetApp.flush();
+  const idColumn = findColumn_(sheet, "ID");
+  const tagColumn = findColumn_(sheet, "HTML IMAGE");
+  const isSameRow =
+    idColumn && String(sheet.getRange(row, idColumn).getValue()) === String(id);
+  if (!isSameRow || !tagColumn) {
+    throw new Error("The rows of the spreadsheet were moved during the upload.");
+  }
+  sheet.getRange(row, tagColumn).setValue(
+    '<img src="' + url + '" style="max-width: 400px; height: auto;">'
+  );
 }
 
 function describe_(processed, done, left, errors) {

@@ -19,6 +19,7 @@ import http.server
 import io
 import json
 import os
+import shutil
 import sys
 import threading
 import types
@@ -324,6 +325,17 @@ def read_only(monkeypatch):
     monkeypatch.setattr(meta_store, "save", fail)
 
 
+@pytest.fixture
+def damage_settings(addon_dir):
+    """Damages ``meta.json`` beyond repair: ``damage_settings()``."""
+
+    def damage() -> None:
+        shutil.rmtree(addon_dir / "user_files", ignore_errors=True)
+        (addon_dir / "meta.json").write_text("{damaged")
+
+    return damage
+
+
 @pytest.fixture(autouse=True)
 def addon_dir(tmp_path, monkeypatch):
     """Points the add-on at an empty folder of its own."""
@@ -373,6 +385,25 @@ def col(mw, tmp_path):
 HEADERS = ("ID", "QUESTION", "ANSWER", "SYNC", "STUDENTS")
 
 
+def _read(rows, headers, url: str):
+    """Builds a RemoteDeck. SYNC is "true" and other cells are empty if left out."""
+    from src.data_processor import build_remote_deck_from_tsv
+    from src.data_processor import parse_tsv_data
+
+    full = []
+    for row in rows:
+        defaults = ["true" if h == "SYNC" else "" for h in headers]
+        full.append([*row, *defaults[len(row) :]])
+    tsv = "\r\n".join("\t".join(row) for row in [headers, *full])
+    return build_remote_deck_from_tsv(parse_tsv_data(tsv), url)
+
+
+@pytest.fixture
+def remote_deck():
+    """The content of a spreadsheet: ``remote_deck(["1", "q", "a"])``."""
+    return lambda *rows, headers=HEADERS: _read(rows, headers, "")
+
+
 class ConnectedDeck:
     """A connected spreadsheet, for tests of what a sync does to the notes."""
 
@@ -401,19 +432,11 @@ class ConnectedDeck:
         """
         Synchronizes the notes with these rows and returns the statistics.
 
-        Rows shorter than the header are filled up: SYNC with "true" and the other
-        columns with nothing.
+        Rows shorter than the header are filled up (see ``_read``).
         """
-        from src.data_processor import build_remote_deck_from_tsv
         from src.data_processor import create_or_update_notes
-        from src.data_processor import parse_tsv_data
 
-        full = []
-        for row in rows:
-            defaults = ["true" if h == "SYNC" else "" for h in headers]
-            full.append([*row, *defaults[len(row) :]])
-        tsv = "\r\n".join("\t".join(row) for row in [headers, *full])
-        remote = build_remote_deck_from_tsv(parse_tsv_data(tsv), self.url)
+        remote = _read(rows, headers, self.url)
         return create_or_update_notes(self._col, remote, self.url, **options)
 
     def notes(self) -> dict:

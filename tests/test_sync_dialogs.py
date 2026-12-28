@@ -1,6 +1,7 @@
 """Progress window, summary and question of a synchronization, with real event loops."""
 
 import pytest
+from aqt.qt import QApplication
 from aqt.qt import QDialog
 from aqt.qt import QLabel
 from aqt.qt import QPushButton
@@ -46,6 +47,18 @@ class TestProgress:
         assert progress.windowModality() == Qt.WindowModality.ApplicationModal
 
     @pytest.mark.parametrize(
+        "key", [Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space]
+    )
+    def test_typing_does_not_cancel(self, progress, key, wait_until):
+        # Regression: Enter starts the sync, and held a moment too long it cancelled it.
+        QApplication.setActiveWindow(progress)
+        wait_until(lambda: QApplication.focusWidget() is not None)
+
+        QTest.keyClick(QApplication.focusWidget(), key)
+
+        assert not progress.was_cancelled
+
+    @pytest.mark.parametrize(
         "action",
         [
             lambda dialog: dialog.button.click(),
@@ -70,10 +83,11 @@ class TestProgress:
         "action",
         [
             lambda dialog: dialog.button.click(),
+            lambda dialog: QTest.keyClick(dialog, Qt.Key.Key_Return),
             lambda dialog: QTest.keyClick(dialog, Qt.Key.Key_Escape),
             lambda dialog: dialog.close(),
         ],
-        ids=["button", "escape", "window close button"],
+        ids=["button", "enter", "escape", "window close button"],
     )
     @pytest.mark.parametrize("cancelled", [False, True])
     def test_waits_for_the_user_at_the_end(self, progress, action, cancelled):
@@ -118,8 +132,18 @@ class TestSummary:
         "report, title",
         [
             (report_of(deck_result()), "✅ Synchronization Completed Successfully"),
+            (report_of(), "✅ Synchronization Completed Successfully"),
+            (report_of(deck_result(success=False)), "❌ Synchronization Failed"),
             (
-                report_of(deck_result(success=False)),
+                report_of(deck_result(success=False), deck_result("Physics")),
+                "⚠️ Synchronization Completed with Issues",
+            ),
+            (
+                report_of(deck_result(success=False, stats=SyncStats(created=1))),
+                "⚠️ Synchronization Completed with Issues",
+            ),
+            (
+                report_of(deck_result(success=False, stats=SyncStats(unchanged=1))),
                 "⚠️ Synchronization Completed with Issues",
             ),
             (

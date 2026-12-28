@@ -7,6 +7,7 @@ touch, so code that reads or removes anything goes through these helpers instead
 """
 
 from collections.abc import Iterable
+from collections.abc import Iterator
 from typing import Any
 
 from .naming import PREFIX
@@ -34,6 +35,11 @@ def deck_tree_ids(col: Any, deck_id: Any) -> list[int]:
     if own_deck(col, deck_id) is None:
         return []
     return [int(did) for did in col.decks.deck_and_child_ids(int(deck_id))]
+
+
+def default_deck_tree_ids(col: Any) -> list[int]:
+    """Returns the ids of Anki's Default deck and of what the user placed below it."""
+    return [int(did) for did in col.decks.deck_and_child_ids(DEFAULT_DECK_ID)]
 
 
 def _placeholders(ids: Iterable[int]) -> str:
@@ -64,9 +70,15 @@ def note_ids_in_decks(col: Any, deck_ids: Iterable[int]) -> list[int]:
     return _ids_from_cards(col, "select distinct nid from cards where {}", deck_ids)
 
 
-def card_ids_in_decks(col: Any, deck_ids: Iterable[int]) -> list[int]:
-    """Returns the cards that belong to these decks."""
-    return _ids_from_cards(col, "select id from cards where {}", deck_ids)
+def card_ids_in_decks(
+    col: Any, deck_ids: Iterable[int], note_type_ids: Iterable[int] | None = None
+) -> list[int]:
+    """Returns the cards that belong to these decks, optionally of some note types."""
+    query = "select id from cards where {}"
+    if note_type_ids is not None:
+        mids = _placeholders(note_type_ids)
+        query += f" and nid in (select id from notes where mid in ({mids}))"
+    return _ids_from_cards(col, query, deck_ids)
 
 
 def note_type_ids_in_decks(col: Any, deck_ids: Iterable[int]) -> list[int]:
@@ -82,7 +94,9 @@ def home_deck_id(card: Any) -> int:
     return int(card.odid or card.did)
 
 
-def remove_decks(col: Any, deck_ids: Iterable[Any]) -> int:
+def remove_decks(
+    col: Any, deck_ids: Iterable[Any], keep_cards: Iterable[int] = ()
+) -> int:
     """
     Removes decks with their cards, the same way Anki does: a note goes when its last
     card goes, and cards that only visit a filtered deck go home.
@@ -90,16 +104,61 @@ def remove_decks(col: Any, deck_ids: Iterable[Any]) -> int:
     Exactly these decks are removed. Anki also removes everything below a deck, so one
     that still contains a deck not in the list stays, without cards.
 
+    Args:
+        keep_cards: Cards that stay, and their decks with them.
+
     Returns:
         Number of notes removed.
     """
     doomed = {int(did) for did in deck_ids if own_deck(col, did)}
     before = int(col.note_count())
-    col.remove_cards_and_orphaned_notes(card_ids_in_decks(col, doomed))
+    cards = set(card_ids_in_decks(col, doomed)) - set(keep_cards)
+    col.remove_cards_and_orphaned_notes(list(cards))
+    query = "select distinct case odid when 0 then did else odid end from cards"
+    doomed -= set(_ids_from_cards(col, query + " where {}", doomed))
     whole_trees = [did for did in doomed if doomed.issuperset(deck_tree_ids(col, did))]
     if whole_trees:
         col.decks.remove(whole_trees)
     return before - int(col.note_count())
+
+
+def remove_notes_from_decks(
+    col: Any, note_ids: Iterable[int], deck_ids: Iterable[int]
+) -> None:
+    """
+    Removes the cards of these notes that belong to these decks.
+
+    A note goes with its last card. If the user moved one somewhere else, both stay.
+    """
+    in_decks = set(card_ids_in_decks(col, deck_ids))
+    cards = [
+        card_id
+        for note_id in note_ids
+        for card_id in col.card_ids_of_note(note_id)
+        if card_id in in_decks
+    ]
+    col.remove_cards_and_orphaned_notes(cards)
+
+
+def forget_undo_history(col: Any) -> None:
+    """
+    Makes sure that nothing that happened so far can be undone, or done again.
+
+    Anki keeps the steps of a transaction that was rolled back. "Undo" and "Redo" would
+    apply them to a collection that never saw them.
+    """
+    # Anki drops the history when SQL changes the collection behind its back.
+    col.db.execute("update cards set usn = usn where 0")
+
+
+def reread_note_types(col: Any) -> None:
+    """
+    Makes Anki read the note types from the collection again.
+
+    It keeps those it has read before, and does not notice when the import of a package or
+    a transaction that is rolled back changes them.
+    """
+    col.models._clear_cache()
 
 
 def remove_unused_note_types(col: Any, note_type_ids: Iterable[Any]) -> list[int]:
@@ -124,31 +183,34 @@ def remove_unused_note_types(col: Any, note_type_ids: Iterable[Any]) -> list[int
     return gone
 
 
-def remove_empty_subdecks(
-    col: Any, deck_ids: Iterable[Any], keep: Iterable[Any] = ()
+def remove_empty_decks(
+    col: Any, deck_ids: Iterable[int], keep: Iterable[Any] = ()
 ) -> int:
     """
-    Removes subdecks without cards below each of the given decks, deepest first.
+    Removes those of the given decks that have no cards, deepest first.
+
+    Anki also removes everything below a deck. So one stays if there is a card below it,
+    or a deck that has to stay: filtered decks, which are empty most of the time, and
+    Anki's Default deck.
 
     Args:
-        keep: Decks that stay even when empty, as do the decks above them. Filtered
-            decks always stay: they are empty most of the time.
+        keep: Further decks that stay even when empty.
 
     Returns:
-        Number of subdecks removed.
+        Number of decks removed.
     """
-    kept = {int(did) for did in keep if did}
+    kept = {DEFAULT_DECK_ID, *(int(did) for did in keep if did)}
+    deepest_first = sorted(
+        set(deck_ids), key=lambda did: col.decks.name(did).count("::"), reverse=True
+    )
     removed = 0
-    for root_id in deck_ids:
-        children = [did for did in deck_tree_ids(col, root_id) if did != int(root_id)]
-        children.sort(key=lambda did: col.decks.name(did).count("::"), reverse=True)
-        for did in children:
-            tree = deck_tree_ids(col, did)
-            if kept & set(tree) or any(col.decks.is_filtered(d) for d in tree):
-                continue
-            if not card_ids_in_decks(col, tree):
-                col.decks.remove([did])
-                removed += 1
+    for did in deepest_first:
+        tree = [int(d) for d in col.decks.deck_and_child_ids(did)]
+        if kept.intersection(tree) or any(col.decks.is_filtered(d) for d in tree):
+            continue
+        if not card_ids_in_decks(col, tree):
+            col.decks.remove([did])
+            removed += 1
     return removed
 
 
@@ -165,3 +227,21 @@ def note_ids_of_types(col: Any, note_type_ids: Iterable[int]) -> list[int]:
     """Returns the notes of these note types, in any deck."""
     ids = _placeholders(list(note_type_ids))
     return col.db.list(f"select id from notes where mid in ({ids})") if ids else []
+
+
+def hold_all_notes_of(
+    col: Any, deck_ids: Iterable[int], note_type_ids: Iterable[int]
+) -> bool:
+    """Checks whether no note of these note types is only in other decks."""
+    notes = note_ids_of_types(col, note_type_ids)
+    return set(notes) <= set(note_ids_in_decks(col, deck_ids))
+
+
+def field_values(
+    col: Any, note_ids: Iterable[int], *names: str
+) -> Iterator[tuple[str, ...]]:
+    """Yields the content of these fields, for each note that has all of them."""
+    for note_id in note_ids:
+        note = col.get_note(note_id)
+        if all(name in note for name in names):
+            yield tuple(note[name] for name in names)

@@ -13,6 +13,8 @@ from ..compat import QRadioButton
 from ..compat import QVBoxLayout
 from ..debug import add_debug_message
 from ..meta_store import MetaStoreError
+from ..screen_fit import fill_dialog
+from ..screen_fit import resize_to_contents
 from ..theme import get_colors
 from ..theme import make_header
 from ..theme import primary_button_qss
@@ -59,24 +61,21 @@ class OptionDialog(QDialog):
     def __init__(self, selected: str, parent: Any = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(self.WINDOW_TITLE)
-        self.setMinimumWidth(550)
         self.colors = get_colors()
         self.setStyleSheet(f"QDialog {{ background-color: {self.colors['bg']}; }}")
 
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout()
         layout.setSpacing(15)
-        layout.setContentsMargins(20, 20, 20, 20)
         layout.addWidget(make_header(self.colors, self.HEADING, self.SUBTITLE))
         self.button_group = QButtonGroup(self)
         for number, option in enumerate(self.OPTIONS):
             layout.addWidget(self._make_card(number, option))
         keys = [option.key for option in self.OPTIONS]
-        radio = self.button_group.buttons()[
-            keys.index(selected) if selected in keys else 0
-        ]
+        radio = self.button_group.buttons()[keys.index(selected)]
         radio.setChecked(True)
         layout.addStretch()
-        layout.addLayout(self._make_buttons())
+        fill_dialog(self, layout, self._make_buttons())
+        resize_to_contents(self, 550)
         radio.setFocus()
 
     # =========================================================================
@@ -98,11 +97,6 @@ class OptionDialog(QDialog):
     # =========================================================================
     # INTERFACE
     # =========================================================================
-
-    def showEvent(self, event: Any) -> None:
-        """Makes the dialog high enough for descriptions with several lines."""
-        super().showEvent(event)
-        self.setMinimumHeight(self.heightForWidth(self.minimumWidth()))
 
     def _make_card(self, number: int, option: Option) -> QFrame:
         radio = self._make_radio(option)
@@ -194,7 +188,6 @@ class OptionDialog(QDialog):
         save_button.setDefault(True)
         save_button.clicked.connect(self._on_save)
         row = QHBoxLayout()
-        row.setContentsMargins(0, 10, 0, 0)
         row.addStretch()
         row.addWidget(cancel_button)
         row.addWidget(save_button)

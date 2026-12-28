@@ -8,6 +8,8 @@ from ..compat import QVBoxLayout
 from ..compat import safe_exec
 from ..config_manager import MetaStoreError
 from ..config_manager import save_sync_selection
+from ..screen_fit import fill_dialog
+from ..screen_fit import resize_within_screen
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
@@ -25,15 +27,14 @@ class SyncDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Synchronize Decks")
         self.setModal(True)
-        self.setMinimumSize(750, 650)
+        resize_within_screen(self, 750, 650)
         self.colors = get_colors()
         self.setStyleSheet(list_dialog_qss(self.colors) + base_dialog_qss(self.colors))
         self._setup_ui()
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout()
         layout.setSpacing(15)
-        layout.setContentsMargins(20, 20, 20, 20)
         layout.addWidget(
             make_header(
                 self.colors,
@@ -59,11 +60,10 @@ class SyncDialog(QDialog):
         self.sync_button.setDefault(True)
         self.sync_button.clicked.connect(self.accept)
         buttons = QHBoxLayout()
-        buttons.setContentsMargins(0, 10, 0, 0)
         buttons.addStretch()
         buttons.addWidget(self.cancel_button)
         buttons.addWidget(self.sync_button)
-        layout.addLayout(buttons)
+        fill_dialog(self, layout, buttons)
 
         self.deck_list.selection_changed.connect(self._update_sync_button)
         decks = self.deck_list.decks

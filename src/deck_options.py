@@ -14,6 +14,7 @@ from .config_manager import get_disconnected_decks
 from .config_manager import get_remote_decks
 from .debug import add_debug_message
 from .decks import own_area
+from .options_groups import get_or_create_options_group
 
 try:
     from . import compat
@@ -26,21 +27,6 @@ _ROOT_LIMITS = {"new": 30, "rev": 150}
 
 def _col() -> Any | None:
     return compat.mw.col if compat.mw else None
-
-
-def get_or_create_options_group(col: Any, name: str, limits: dict[str, int]) -> int:
-    """Returns the id of the options group with this name, creating it if necessary."""
-    for group in col.decks.all_config():
-        if group["name"] == name:
-            return int(group["id"])
-
-    group = col.decks.add_config(name)
-    group["new"]["perDay"] = limits["new"]
-    group["new"]["delays"] = [1, 10]
-    group["rev"]["perDay"] = limits["rev"]
-    group["lapse"].update({"delays": [10], "minInt": 1, "mult": 0.0})
-    col.decks.update_config(group)
-    return int(group["id"])
 
 
 def _use_options_group(col: Any, deck_id: int, group_id: int) -> None:
@@ -75,11 +61,19 @@ def apply_options_to_deck(deck_key: str) -> bool:
     return True
 
 
-def _apply_root_options(col: Any) -> None:
-    """Gives the root deck its own limits, which cap all decks below it."""
-    root_id = col.decks.id(naming.ROOT_DECK)
+def _apply_root_options(col: Any) -> bool:
+    """
+    Gives the root deck its own limits, which cap all decks below it.
+
+    Returns:
+        False if there is no such deck, for example because the user renamed it.
+    """
+    root_id = col.decks.id_for_name(naming.ROOT_DECK)
+    if root_id is None:
+        return False
     group_id = get_or_create_options_group(col, naming.ROOT_OPTIONS, _ROOT_LIMITS)
     _use_options_group(col, root_id, group_id)
+    return True
 
 
 def _created_group_names() -> set[str]:
@@ -143,8 +137,7 @@ def apply_automatic_deck_options_system() -> dict[str, Any]:
 
     remote_decks = get_remote_decks()
     if remote_decks:
-        _apply_root_options(col)
-        result["root_deck_updated"] = True
+        result["root_deck_updated"] = _apply_root_options(col)
     for deck_key, deck_info in remote_decks.items():
         name = deck_info.get("remote_deck_name")
         try:

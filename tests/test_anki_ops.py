@@ -150,7 +150,7 @@ class TestRemoval:
         assert col.models.get(used["id"])
         assert col.models.get(users)
 
-    def test_empty_subdecks(self, col, add_basic, filtered):
+    def test_empty_decks(self, col, add_basic, filtered):
         root = col.decks.id("Bio")
         add_basic("Bio::Full::Deep")
         col.decks.id("Bio::Empty::Deeper::Deepest")
@@ -159,7 +159,10 @@ class TestRemoval:
         filtered("Bio::Filters::Cram", "deck:nothing")
         col.decks.id("Unrelated::Empty")
 
-        removed = anki_ops.remove_empty_subdecks(col, [root, 999], keep=[nested, None])
+        tree = anki_ops.deck_tree_ids(col, root)
+        removed = anki_ops.remove_empty_decks(
+            col, [*tree, *tree], keep=[root, nested, None]
+        )
 
         assert removed == 3
         assert names(col) == {
@@ -176,14 +179,69 @@ class TestRemoval:
             "Unrelated::Empty",
         }
 
-    def test_a_subdeck_is_not_empty_while_its_cards_are_elsewhere(
+    def test_a_deck_is_not_empty_while_its_cards_are_elsewhere(
         self, col, add_basic, filtered
     ):
         add_basic("Bio::Child")
         filtered("Cram", "deck:Bio")
 
-        assert anki_ops.remove_empty_subdecks(col, [col.decks.id("Bio")]) == 0
+        tree = anki_ops.deck_tree_ids(col, col.decks.id("Bio"))
+        assert anki_ops.remove_empty_decks(col, tree) == 0
         assert "Bio::Child" in names(col)
+
+    def test_the_default_deck_stays_wherever_it_is(self, col, add_basic):
+        # Anki would only empty it, but delete everything below it.
+        col.decks.reparent([1], col.decks.id("Bio::Empty"))
+        col.decks.id("Bio::Empty::Default::Mine")
+        tree = col.decks.deck_and_child_ids(col.decks.id("Bio"))
+        assert 1 in tree and 1 in anki_ops.default_deck_tree_ids(col)
+
+        assert anki_ops.remove_empty_decks(col, tree) == 1
+
+        assert names(col) == {"Bio", "Bio::Empty", "Bio::Empty::Default"}
+
+    def test_notes_only_lose_their_cards_in_the_decks(self, col, filtered):
+        notes = []
+        for deck in ("Bio", "Bio::Child", "Mine"):
+            note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+            note["Front"], note["Back"] = "a", "b"
+            col.add_note(note, col.decks.id(deck))
+            notes.append(note)
+        both, one_elsewhere, elsewhere = notes
+        moved = one_elsewhere.cards()[1].id
+        col.set_deck([moved], col.decks.id("Mine"))
+        filtered("Cram", "deck:Bio")
+        tree = anki_ops.deck_tree_ids(col, col.decks.id("Bio"))
+
+        anki_ops.remove_notes_from_decks(col, [note.id for note in notes], tree)
+
+        assert not col.find_cards(f"nid:{both.id}")
+        assert [card.id for card in one_elsewhere.cards()] == [moved]
+        assert len(elsewhere.cards()) == 2
+        assert col.note_count() == 2
+
+
+class TestNotes:
+    def test_the_content_of_some_fields(self, col, add_basic):
+        first, second = add_basic("A", "one"), add_basic("B", "two")
+        first["Back"] = "x"
+        col.update_note(first)
+        ids = [second.id, first.id]
+
+        assert list(anki_ops.field_values(col, ids, "Front", "Back")) == [
+            ("two", ""),
+            ("one", "x"),
+        ]
+        assert list(anki_ops.field_values(col, ids, "Front", "ID")) == []
+
+    def test_whether_all_notes_of_a_type_are_in_some_decks(self, col, add_basic):
+        note = add_basic("A")
+        a, b = col.decks.id("A"), col.decks.id("B")
+        unused = col.models.by_name("Cloze")["id"]
+
+        assert anki_ops.hold_all_notes_of(col, [a, b], [note.mid, unused])
+        assert not anki_ops.hold_all_notes_of(col, [b], [note.mid, unused])
+        assert anki_ops.hold_all_notes_of(col, [b], [unused])
 
 
 def test_note_types_of_the_add_on(col):

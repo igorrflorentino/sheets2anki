@@ -1,5 +1,8 @@
 """Note types of connected decks: ownership, creation, renaming and templates."""
 
+import json
+import re
+
 import pytest
 
 from src import config_manager as cm
@@ -83,21 +86,65 @@ class TestDeckNoteTypes:
 
         assert self.types(col, deck).get("Ana", "Basic")["id"] == created["id"]
 
-    def test_types_missing_in_the_configuration_are_adopted(
-        self, col, connect, students
-    ):
+    @pytest.fixture
+    def lost(self, col, students):
+        """Creates note types that ``meta.json`` does not mention."""
         students("Ana")
+        found = {}
+        for student in ("Ana", "Bia"):
+            for kind in ("Basic", "Cloze"):
+                name = naming.note_type_name(DECK, student, kind)
+                found[student, kind] = note_types.create_model(col, name, kind)["id"]
+        return found
+
+    def test_types_missing_in_the_configuration_are_adopted(self, col, connect, lost):
         deck = connect()
-        name = naming.note_type_name(DECK, "Ana", "Basic")
-        existing = note_types.create_model(col, name, "Basic")
-        note_types.create_model(col, naming.note_type_name(DECK, "Bia", "Basic"), "x")
+        asked = []
 
         found = self.types(col, deck)
-        found.adopt_by_name()
+        found.adopt_by_name(lambda ids: asked.append(sorted(ids)) or True)
 
-        assert found.registered == {existing["id"]}
-        assert found.owners == {existing["id"]: ("Ana", "Basic")}
-        assert deck.info["note_types"] == {str(existing["id"]): name}
+        # They are judged together. Nobody has heard of Bia.
+        ids = sorted([lost["Ana", "Basic"], lost["Ana", "Cloze"]])
+        assert asked == [ids]
+        assert found.registered == set(ids)
+        assert found.owners[lost["Ana", "Cloze"]] == ("Ana", "Cloze")
+        assert deck.info["note_types"] == {
+            str(lost["Ana", kind]): f"Sheets2Anki - Biology - Ana - {kind}"
+            for kind in ("Basic", "Cloze")
+        }
+        assert found.get("Ana", "Basic")["id"] == lost["Ana", "Basic"]
+        self.types(col, deck).adopt_by_name(lambda _: pytest.fail("nothing is lost"))
+
+    def test_types_of_another_spreadsheet_are_not(self, col, connect, lost):
+        deck = connect()
+
+        found = self.types(col, deck)
+        found.adopt_by_name(lambda _: False)
+
+        assert deck.info["note_types"] == {}
+        created = found.get("Ana", "Basic")
+        assert created["id"] not in lost.values()
+        # Anki keeps names unique. The registered one tells whose note type it is.
+        name = "Sheets2Anki - Biology - Ana - Basic"
+        assert created["name"].startswith(name) and created["name"] != name
+        assert deck.info["note_types"] == {str(created["id"]): name}
+
+    def test_types_of_the_user_are_not_registered(self, col, connect):
+        # Older versions registered every note type with a card in the local deck.
+        deck = connect()
+        mine = col.models.by_name("Basic")["id"]
+        renamed = self.types(col, deck).get("Ana", "Basic")
+        renamed["name"] = "My favorite"
+        col.models.update_dict(renamed)
+        copy = col.models.copy(renamed)
+        copy["name"] = "Sheets2Anki - Biology - Ana - Basic copy"
+        col.models.update_dict(copy)
+        cm.register_note_types(
+            deck.url, {mine: "Basic", copy["id"]: copy["name"], 77: "gone"}
+        )
+
+        assert self.types(col, deck).registered == {renamed["id"], copy["id"]}
 
     def test_types_of_other_decks_are_told_apart(self, col, connect):
         first, second = connect("S1", "One"), connect("S2", "Two")
@@ -207,19 +254,48 @@ class TestTemplateUpdate:
         names = [f["name"] for f in col.models.get(note_type["id"])["flds"]]
         assert cols.sanity_check in names
 
-    def test_a_second_card_of_the_user_stays(self, col):
+    @pytest.mark.parametrize("is_first", [False, True])
+    @pytest.mark.parametrize("is_renamed", [False, True])
+    @pytest.mark.parametrize("front", ["{{ANSWER}}?", "copy"])
+    def test_other_card_types_belong_to_the_user(
+        self, col, is_first, is_renamed, front
+    ):
+        # Regression: whichever was in the first place was overwritten.
         note_type = note_types.create_model(col, "Sheets2Anki - X - Basic", "Basic")
-        extra = col.models.new_template("Mine")
-        extra.update(qfmt="{{ANSWER}}?", afmt="{{QUESTION}}")
+        (own,) = note_type["tmpls"]
+        if is_renamed:
+            own["name"] = "Question"
+        extra = col.models.new_template("Card 2")
+        if front == "copy":  # as with "Add Card Type" in Anki
+            front = own["qfmt"].replace("orange", "green")
+        extra.update(qfmt=front, afmt="{{QUESTION}} mine")
         col.models.add_template(note_type, extra)
-        note_type["tmpls"][0]["qfmt"] = "{{QUESTION}}"
+        if is_first and not (is_renamed and "CONTEXT" in front):  # cannot be told apart
+            col.models.reposition_template(note_type, extra, 0)
         col.models.update_dict(note_type)
+        cm.set_timer_position("hidden")
 
         assert note_types.update_existing_note_type_templates(col) == (1, [])
 
-        first, second = col.models.get(note_type["id"])["tmpls"]
-        assert "CONTEXT" in first["qfmt"]
-        assert second["qfmt"] == "{{ANSWER}}?"
+        card_types = {t["name"]: t for t in col.models.get(note_type["id"])["tmpls"]}
+        wanted = cols.create_card_template()
+        name = "Question" if is_renamed else "Card 1"
+        assert card_types[name]["qfmt"] == wanted["qfmt"]
+        assert card_types[name]["afmt"] == wanted["afmt"]
+        assert card_types["Card 2"]["qfmt"] == front
+        assert card_types["Card 2"]["afmt"] == "{{QUESTION}} mine"
+
+    def test_the_card_of_the_add_on_was_replaced(self, col):
+        """Whoever has cards of their own design in its place can keep them."""
+        note_type = note_types.create_model(col, "Sheets2Anki - X - Basic", "Basic")
+        note_type["tmpls"][0].update(qfmt="{{QUESTION}}", afmt="{{ANSWER}}")
+        extra = col.models.new_template("Card 2")
+        extra.update(qfmt="{{ANSWER}}", afmt="{{QUESTION}}")
+        col.models.add_template(note_type, extra)
+        col.models.update_dict(note_type)
+
+        assert note_types.update_existing_note_type_templates(col) == (0, [])
+        assert self.front(col, note_type["id"]) == "{{QUESTION}}"
 
     def test_one_failure_does_not_stop_the_others(self, col, monkeypatch):
         bad = self.outdated(col, "Sheets2Anki - A - Basic")
@@ -241,6 +317,132 @@ class TestTemplateUpdate:
         # The failure is not forgotten: the next sync tries again.
         monkeypatch.undo()
         assert self.front(col, bad) == "{{QUESTION}}"
+
+
+@pytest.mark.integration
+class TestApiKeyInCards:
+    KEY = 'SECRET"q" \\ </script>{{x}} é'
+
+    @pytest.fixture
+    def note_type(self, col):
+        """A note type with the key in it."""
+        cm.set_ai_assistance_config(enabled=True, mobile_enabled=True, api_key=self.KEY)
+        note_type = note_types.create_model(col, "Sheets2Anki - X - Basic", "Basic")
+        assert "SECRET" in note_type["tmpls"][0]["afmt"]
+        return note_type
+
+    def everything(self, col):
+        return json.dumps([note_type["tmpls"] for note_type in col.models.all()])
+
+    @pytest.mark.parametrize("off", ["enabled", "mobile_enabled"])
+    def test_it_is_removed_wherever_it_is(self, col, note_type, off):
+        # Regression: it stayed in copies of the cards, while a message said otherwise.
+        copy = col.models.copy(note_type)
+        card_type = col.models.new_template("Card 2")
+        afmt = "MINE" + note_type["tmpls"][0]["afmt"]
+        card_type.update(qfmt="{{ANSWER}}", afmt=afmt)
+        col.models.add_template(note_type, card_type)
+        col.models.update_dict(note_type)
+        lacks_field = note_types.create_model(col, "Sheets2Anki - Y - Basic", "Basic")
+        field = next(f for f in lacks_field["flds"] if f["name"] == cols.tags_3)
+        col.models.remove_field(lacks_field, field)
+        col.models.update_dict(lacks_field)
+        assert note_types.card_types_with_api_key(col) == [
+            "Sheets2Anki - X - Basic: Card 1",
+            "Sheets2Anki - X - Basic: Card 2",
+            "Sheets2Anki - X - Basic copy: Card 1",
+            "Sheets2Anki - Y - Basic: Card 1",
+        ]
+        cm.set_ai_assistance_config(**{off: False})
+
+        updated, problems = note_types.update_existing_note_type_templates(
+            col, may_add_fields=False
+        )
+
+        assert updated == 1
+        assert problems == [f"Sheets2Anki - Y - Basic: lacks {cols.tags_3}"]
+        assert "SECRET" not in self.everything(col)
+        assert note_types.card_types_with_api_key(col) == []
+        # Nothing else in the user's own cards has changed.
+        changed = col.models.get(copy["id"])["tmpls"][0]["afmt"]
+        assert changed == copy["tmpls"][0]["afmt"].replace(
+            cols._js_string(self.KEY), '""'
+        )
+        assert "MINE" in col.models.get(note_type["id"])["tmpls"][1]["afmt"]
+        # "Undo" would bring it back.
+        assert not col.undo_status().undo
+
+    @pytest.mark.parametrize(
+        "script",
+        [
+            # as in the versions from 3.0.0 to 3.0.3
+            "// AI Help Config (embedded for mobile support)\nvar AI_CONFIG = {\n"
+            '  service: "gemini",\n  model: "gemini-2.5-flash",\n'
+            '  apiKey: "SECRET\\"1\\"",\n  prompt_help: _b64decode("QUJD"),',
+            # before that
+            "var AI_CONFIG = {\n  service: 'claude',\n  model: 'claude-x',\n"
+            "  apiKey: 'SECRET',\n  prompt_help: ``,",
+        ],
+    )
+    def test_cards_of_older_versions(self, col, script):
+        note_type = col.models.by_name("Basic")
+        note_type["tmpls"][0]["afmt"] = f"{{{{Back}}}}<script>{script}</script>"
+        note_type["tmpls"][0]["qfmt"] = "{{Front}}<script>apiKey: 'not ours'</script>"
+        col.models.update_dict(note_type)
+        assert note_types.card_types_with_api_key(col) == ["Basic: Card 1"]
+
+        assert note_types.update_existing_note_type_templates(col) == (0, [])
+
+        (card_type,) = col.models.by_name("Basic")["tmpls"]
+        assert "SECRET" not in card_type["afmt"]
+        assert '  apiKey: "",\n  prompt_help' in card_type["afmt"]
+        assert "not ours" in card_type["qfmt"]
+        assert note_types.card_types_with_api_key(col) == []
+
+    def test_cards_that_need_it_keep_it(self, col, note_type):
+        copy = col.models.copy(note_type)
+        assert col.undo_status().undo
+
+        assert note_types.update_existing_note_type_templates(col) == (0, [])
+
+        assert "SECRET" in col.models.get(note_type["id"])["tmpls"][0]["afmt"]
+        assert "SECRET" in col.models.get(copy["id"])["tmpls"][0]["afmt"]
+        assert col.undo_status().undo
+
+    def test_a_failure(self, col, note_type, monkeypatch):
+        copy = col.models.copy(note_type)
+        cm.set_ai_assistance_config(mobile_enabled=False)
+        update = col.models.update_dict
+
+        def fail_for_one(note_type, **options):
+            if note_type["id"] == copy["id"]:
+                raise RuntimeError("boom")
+            return update(note_type, **options)
+
+        monkeypatch.setattr(col.models, "update_dict", fail_for_one)
+
+        assert note_types.update_existing_note_type_templates(col) == (
+            1,
+            ["Sheets2Anki - X - Basic copy: still contains your API key. boom"],
+        )
+        assert note_types.card_types_with_api_key(col) == [
+            "Sheets2Anki - X - Basic copy: Card 1"
+        ]
+
+
+@pytest.mark.integration
+def test_names_that_existed_already(col):
+    """Anki alters them, for example if two spreadsheets have the same title."""
+    note_types.create_model(col, "Sheets2Anki - X - Cloze", "Cloze")
+    second = note_types.create_model(col, "Sheets2Anki - X - Cloze", "Cloze")
+    assert re.fullmatch("Sheets2Anki - X - Cloze-[0-9a-f]{5}", second["name"])
+    note_types.create_model(col, "Sheets2Anki - X - Reverse++", "Reverse")
+    note_types.create_model(col, "Sheets2Anki - X - Reverse copy", "Reverse")
+    note_types.create_model(col, "Mine - Basic", "Basic")
+
+    kinds = note_types.note_type_kinds(col).values()
+
+    assert sorted(kinds) == ["Cloze", "Cloze", "Reverse"]
 
 
 @pytest.mark.integration

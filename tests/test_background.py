@@ -51,6 +51,19 @@ def test_the_user_can_cancel():
     release.set()
 
 
+def test_cancelled_in_the_moment_in_which_the_call_ends():
+    # Regression: the result was used, although the user had cancelled.
+    cancelled = threading.Event()
+
+    def cancel_during_the_last_check():
+        cancelled.set()
+        time.sleep(0.1)
+
+    QTimer.singleShot(0, cancel_during_the_last_check)
+    with pytest.raises(OperationCancelled):
+        run_off_thread(cancelled.wait, 5, is_cancelled=cancelled.is_set)
+
+
 def test_a_finished_call_is_not_cancelled():
     calls = []
 

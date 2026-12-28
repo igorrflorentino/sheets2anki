@@ -56,7 +56,9 @@ class TestOldFiles:
     def test_old_keys_are_converted(self, meta_file):
         meta_file(
             {
-                "remote_decks": {"A": {"remote_deck_name": "Bio", "note_types": None}},
+                "remote_decks": {
+                    "a1b2c3": {"remote_deck_url": URL, "remote_deck_name": "Bio"},
+                },
                 "user_preferencies": {"x": 1},
                 "students": {"student_sync_enabled": True, "enabled_students": ["Ana"]},
             }
@@ -64,7 +66,14 @@ class TestOldFiles:
 
         meta = cm.get_meta()
         assert meta["decks"] == {
-            "A": {"remote_deck_name": "Bio", "note_types": {}, "is_sync": True}
+            "SHEET1": {
+                "remote_deck_url": URL,
+                "remote_deck_name": "Bio",
+                "local_deck_id": None,
+                "local_deck_name": "Sheets2Anki::Bio",
+                "note_types": {},
+                "is_sync": True,
+            }
         }
         assert "remote_decks" not in meta
         assert "user_preferencies" not in meta
@@ -77,6 +86,64 @@ class TestOldFiles:
         assert cm.get_deck_options_mode() == "shared"
         assert cm.get_meta()["config"]["debug"] is True
         assert cm.get_remote_decks() == {}
+
+    def test_a_deck_that_is_stored_twice(self, meta_file):
+        """Once with a key of an old version. The other entry is the one in use."""
+        old, new = (
+            {"remote_deck_url": URL, "remote_deck_name": name}
+            for name in ("old", "new")
+        )
+        for decks in ({"a1b2": old, "SHEET1": new}, {"SHEET1": new, "a1b2": old}):
+            meta_file({"decks": decks})
+
+            assert cm.get_remote_decks().keys() == {"SHEET1"}
+            assert cm.get_deck_remote_name(URL) == "new"
+
+    @pytest.mark.parametrize("link", [None, "", 5, "https://example.com"])
+    def test_a_deck_without_its_link(self, meta_file, link):
+        meta_file({"decks": {"SHEET1": {"remote_deck_url": link}}})
+
+        info = cm.get_remote_decks()["SHEET1"]
+        assert cm.get_deck_id(info["remote_deck_url"]) == "SHEET1"
+        assert info["remote_deck_name"] == "SHEET1"
+        assert info["local_deck_name"] == "Sheets2Anki::SHEET1"
+
+    @pytest.mark.parametrize("damaged", [None, "x", ["x"], 5])
+    def test_damaged_entries_do_not_matter(self, meta_file, damaged):
+        # Regression: a single one kept all decks from being synchronized.
+        good = {
+            "remote_deck_url": URL,
+            "local_deck_id": 5,
+            "note_types": {"7": "Sheets2Anki - Bio - Ana - Basic", "x": damaged},
+        }
+        meta_file(
+            {
+                "decks": {"SHEET1": good, "SHEET2": damaged},
+                "disconnected_decks": {"SHEET3": damaged, "SHEET4": {"note_types": 1}},
+                "students": {
+                    "enabled_students": ["Ana", damaged],
+                    "sync_history": {"Ana": damaged},
+                },
+                "config": {"auto_backup_max_files": damaged, "ankiweb_sync_mode": "x"},
+                "options_groups": {"a": 9, "b": damaged, "c": 1, "d": True, "e": 1.5},
+            }
+        )
+
+        meta = cm.get_meta()
+        assert meta["decks"].keys() == {"SHEET1"}
+        assert cm.get_deck_local_id(URL) == 5
+        assert list(cm.get_deck_note_type_ids(URL)) == ["7"]
+        assert meta["disconnected_decks"] == {
+            "SHEET4": {"note_types": {}, "local_deck_id": None}
+        }
+        assert cm.get_options_groups()["a"] == 9
+        assert cm.get_options_groups().get("b") in (None, 5)
+        assert cm.get_options_groups().keys() <= {"a", "b"}
+        assert "Ana" in cm.get_enabled_students()
+        assert cm.get_auto_backup_config()["max_files"] in (50, damaged)
+        assert cm.get_ankiweb_sync_mode() == "none"
+        cm.update_student_sync_history({"Ana"})
+        assert cm.get_students_with_sync_history() == {"Ana"}
 
     def test_keys_of_anki_are_kept(self, meta_file, addon_dir):
         meta_file({"mod": 5, "disabled": False, "config": {"unknown": 1}})
@@ -159,12 +226,22 @@ class TestConnectedDecks:
                 "local_deck_id": 10,
                 "remote_deck_name": "Bio",
                 "note_types": {"5": "Sheets2Anki - Bio - Ana - Basic"},
+                "deletion_declined": False,
             }
         }
         cm.add_remote_deck(URL, cm.create_deck_info(URL, 10, "x", "Bio"))
         assert cm.get_disconnected_decks() == {}
 
     def test_disconnecting_can_forget_everything(self, deck):
+        cm.disconnect_deck(URL, remember=False)
+
+        assert cm.get_disconnected_decks() == {}
+
+    def test_a_disconnected_deck_can_be_forgotten(self, deck):
+        cm.disconnect_deck(URL)
+        cm.disconnect_deck(URL)
+        assert list(cm.get_disconnected_decks()) == [deck]
+
         cm.disconnect_deck(URL, remember=False)
 
         assert cm.get_disconnected_decks() == {}
@@ -259,7 +336,7 @@ class TestSettings:
 
     @pytest.mark.parametrize(
         ("timeout", "attempts", "expected"),
-        [(10, 5, (10, 5)), ("20", 0, (20, 1)), ("soon", [], (60, 3)), (-4, 2, (1, 2))],
+        [(10, 5, (10, 5)), (20, 0, (20, 1)), ("soon", [], (60, 3)), (-4, 2, (1, 2))],
     )
     def test_download_settings(self, timeout, attempts, expected):
         cm.update_settings(sync_timeout_seconds=timeout, max_sync_retries=attempts)
@@ -304,6 +381,17 @@ class TestAutomaticBackup:
         with pytest.raises(OSError):
             cm.get_auto_backup_directory()
 
+    @pytest.mark.parametrize("folder", ["C:\\Users\\ana\\Backups", "Backups"])
+    def test_a_folder_of_another_computer(self, tmp_path, monkeypatch, folder):
+        # Regression: it became a folder below the one Anki was started from.
+        monkeypatch.chdir(tmp_path)
+        cm.set_auto_backup_config(directory=folder)
+        before = sorted(tmp_path.iterdir())
+
+        with pytest.raises(OSError, match="not a folder of this computer"):
+            cm.get_auto_backup_directory()
+        assert sorted(tmp_path.iterdir()) == before
+
 
 class TestAiAssistance:
     def test_each_service_has_its_own_key(self):
@@ -317,12 +405,19 @@ class TestAiAssistance:
         cm.set_ai_assistance_config(service="openai")
         assert cm.get_ai_assistance_config()["api_key"] == ""
 
-    def test_key_of_an_older_version(self):
-        cm.update_settings(ai_assistance_api_key="old", ai_assistance_api_keys={})
+    def test_key_of_an_older_version(self, meta_file):
+        old = {
+            "ai_assistance_service": "gemini",
+            "ai_assistance_api_key": "old",
+            "ai_help_api_key": "older",
+        }
+        meta_file({"config": old})
 
         config = cm.get_ai_assistance_config()
         assert config["api_key"] == "old"
         assert config["api_keys"] == {"gemini": "old"}
+        # Regression: it stayed there, and in the backups, for good.
+        assert "older" not in str(cm.get_meta())
 
         cm.set_ai_assistance_config(service="claude", api_key="c-key")
         assert cm.get_ai_assistance_config()["api_keys"] == {

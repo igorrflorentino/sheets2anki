@@ -6,10 +6,13 @@ Nothing here touches Anki's collection, so all of it can run on a worker thread.
 import csv
 import io
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from . import templates_and_definitions as cols
+from .cloze import clean_cloze_formatting
 from .naming import nfc
+from .naming import split_key
 from .sheet_url import RemoteDeckError
 from .sheet_url import download_tsv_data
 from .templates_and_definitions import DEFAULT_STUDENT
@@ -47,6 +50,11 @@ def is_marked_for_sync(row: Row) -> bool:
 def has_reverse(row: Row) -> bool:
     """Checks whether a row also asks for a reverse note."""
     return bool(row.get(cols.reverse, "").strip())
+
+
+def _comparable(question: str) -> str:
+    """Returns a question without what a sync may have changed in it."""
+    return "".join(nfc(clean_cloze_formatting(question)).split())
 
 
 def row_students(row: Row) -> list[str]:
@@ -87,7 +95,7 @@ class RemoteDeck:
 
     @property
     def total_potential_anki_notes(self) -> int:
-        """Notes there would be if every student were enabled."""
+        """Notes of the rows marked for sync, if every student were enabled."""
         return self.potential_student_notes + self.potential_missing_students_notes
 
     def add_note(self, row: Row) -> None:
@@ -108,10 +116,10 @@ class RemoteDeck:
 
         self.notes.append(row)
         self.valid_note_lines += 1
+        self._count_id(row_id(row))
         if is_marked_for_sync(row):
             self.sync_marked_lines += 1
-        self._count_id(row_id(row))
-        self._count_students(row)
+            self._count_students(row)
 
     def _count_id(self, note_id: str) -> None:
         if note_id in self._ids and note_id not in self.duplicate_ids:
@@ -129,6 +137,29 @@ class RemoteDeck:
             else:
                 self.potential_student_notes += per_student
                 self.unique_students.add(student)
+
+    def is_source_of(self, notes: Iterable[tuple[str, ...]]) -> bool:
+        """
+        Checks whether notes come from this spreadsheet, given their ID and QUESTION.
+
+        Another spreadsheet with the same title may have the same row ids, so the
+        questions have to match too. Half of them are enough, because rows may have been
+        edited or deleted since.
+        """
+        questions: dict[str, set[str]] = {}
+        for row in self.notes:
+            if row_id(row):
+                question = _comparable(row.get(cols.question, ""))
+                questions.setdefault(row_id(row), set()).add(question)
+        matches = [
+            any(
+                _comparable(question) in questions.get(candidate, ())
+                # Very old versions used the row id alone.
+                for candidate in (key, *(p.row_id for p in split_key(key, questions)))
+            )
+            for key, question in notes
+        ]
+        return 2 * sum(matches) >= len(matches)
 
     def get_statistics(self) -> dict[str, Any]:
         """Returns the metrics as a dictionary."""

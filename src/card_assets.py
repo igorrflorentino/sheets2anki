@@ -131,6 +131,7 @@ TIMER_JS_FRONT = """
   // Start timer when front side loads
   var startTime = Date.now();
   sessionStorage.setItem('sheets2anki_timer_start', startTime.toString());
+  sessionStorage.removeItem('sheets2anki_timer_elapsed');
 
   var timerEl = document.getElementById('sheets2anki-timer');
   if (!timerEl) return;
@@ -180,8 +181,12 @@ TIMER_JS_BACK = """
 
   var startTimeStr = sessionStorage.getItem('sheets2anki_timer_start');
   if (startTimeStr) {
-    var startTime = parseInt(startTimeStr, 10);
-    var elapsed = Date.now() - startTime;
+    // Anki also shows the answer again, for example after the note was edited.
+    var elapsed = sessionStorage.getItem('sheets2anki_timer_elapsed');
+    if (elapsed === null) {
+      elapsed = Date.now() - parseInt(startTimeStr, 10);
+      sessionStorage.setItem('sheets2anki_timer_elapsed', elapsed);
+    }
 
     function formatTime(ms) {
       var totalSeconds = Math.floor(ms / 1000);
@@ -753,7 +758,7 @@ AI_HELP_BUTTON_HTML = """
       <button class="ai-ask-input-close" onclick="closeAIAskInput()">&times;</button>
     </div>
     <textarea id="ai-ask-textarea" class="ai-ask-textarea" placeholder="Type your question here..."></textarea>
-    <button class="ai-ask-submit" onclick="submitAIAsk()">Send Question</button>
+    <button class="ai-ask-submit" onclick="submitAIAsk()" title="Ctrl+Enter">Send Question</button>
   </div>
 </div>
 
@@ -787,6 +792,7 @@ var KINDS = {
   checker: {button: 'ai-checker-btn', title: '🔍 AI Checker'}
 };
 var lastKind = 'help';
+var pressedElement = null;
 
 function byId(id) {
   return document.getElementById(id);
@@ -869,8 +875,24 @@ function openAIAskInput() {
 }
 
 function closeAIAskInput(event) {
-  if (event && event.target !== event.currentTarget) return;
+  if (event && !isClickOutside(event)) return;
   byId('ai-ask-input-modal').classList.remove('show');
+}
+
+// Closes a window, unless the user has only selected text in it and let go outside.
+function isClickOutside(event) {
+  return event.target === event.currentTarget && event.target === pressedElement;
+}
+
+function rememberPressed(event) {
+  pressedElement = event.target;
+}
+
+// While a button has the focus, Space and Enter still belong to Anki, which would take them
+// for the answer to the card. So the Tab key does not lead out of the question.
+function onQuestionKey(event) {
+  if (event.key === 'Tab') event.preventDefault();
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) submitAIAsk();
 }
 
 function submitAIAsk() {
@@ -930,7 +952,7 @@ function showResult(request, parts) {
 }
 
 function closeAIHelpModal(event) {
-  if (event && event.target !== event.currentTarget) return;
+  if (event && !isClickOutside(event)) return;
   byId('ai-help-modal').classList.remove('show');
 }
 
@@ -951,12 +973,23 @@ function describeUsage(usage) {
   return box;
 }
 
+// Commands that set links or styles, or that change how formulas on later cards look
+var UNSAFE_TEX = new RegExp('\\\\(href|style|class|cssId|data|mmlToken|bbox|unicode|fcolorbox|' +
+  '[gex]?def|let|global|(re)?new(command|environment|tagform)|usetagform|Newextarrow|' +
+  'Declare|setOptions|mathtoolsset|require)');
+
+// Only formulas that ``copySafely`` found: MathJax must not look for others on its own.
 function renderMathJax(box) {
   if (typeof MathJax === 'undefined') return;
+  var formulas = [];
+  box.querySelectorAll('.ai-formula').forEach(function(formula) {
+    if (!UNSAFE_TEX.test(formula.textContent)) formulas.push(formula);
+  });
+  if (!formulas.length) return;
   if (MathJax.typesetPromise) {
-    MathJax.typesetPromise([box]);
+    MathJax.typesetPromise(formulas);
   } else if (MathJax.Hub) {
-    MathJax.Hub.Queue(['Typeset', MathJax.Hub, box]);
+    MathJax.Hub.Queue(['Typeset', MathJax.Hub, formulas]);
   }
 }
 
@@ -990,6 +1023,8 @@ function loadMarked() {
 
 // Code (which has no formulas), then $$..$$, \[..\], \(..\) and $..$
 var FORMULAS = /(```[\s\S]*?(?:```|$)|`[^`\n]+`|<(pre|code)\b[\s\S]*?<\/\2>)|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(^|[^\\$])\$([^\s$](?:[^$\n]*[^\s$])?)\$(?![\d$])/g;
+// Models write this for packages that are always there.
+var REQUIRE = /\\require\s*\{[^}]*\}/g;
 // Models like to wrap a whole answer in HTML into a block of code.
 var WRAPPED = /^\s*```(?:html|markdown|md)\s*\n((?:(?!```)[\s\S])*)```\s*$/i;
 // For Markdown, indented HTML is code. Blocks of code (first part) stay as they are.
@@ -1001,8 +1036,8 @@ function renderAnswer(text) {
   // Markdown would change the formulas, so they are put back afterwards.
   var formulas = [];
   function keep(formula) {
-    formulas.push(
-      formula.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+    formulas.push(formula.replace(REQUIRE, '')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
     return '\uE000' + (formulas.length - 1) + '\uE001';
   }
   text = text.replace(
@@ -1032,6 +1067,8 @@ var SAFE_TAGS = ('a b blockquote br caption code dd del details div dl dt em h1 
 var SAFE_ATTRIBUTES = ['align', 'colspan', 'rowspan', 'start'];
 var SAFE_STYLES = ['color', 'background-color', 'font-style', 'font-weight', 'text-align',
   'text-decoration'];
+var ANKI_PAGES = new RegExp('_anki/|^/(graphs|congrats|card-info|change-notetype|deck-options|' +
+  'import-anki-package|import-csv|import-page|image-occlusion|preferences|editor)(/|$)');
 
 // The answer depends on what the card says, and a shared card can say anything. So only
 // harmless elements are built anew from it: no scripts, and no images, whose addresses
@@ -1040,8 +1077,13 @@ function copySafely(from, to, formulas) {
   for (var node = from.firstChild; node; node = node.nextSibling) {
     var tag = node.nodeName.toLowerCase();
     if (node.nodeType === Node.TEXT_NODE) {
-      to.appendChild(document.createTextNode(node.nodeValue.replace(
-        /\uE000(\d+)\uE001/g, function(match, i) { return formulas[i]; })));
+      // Every other part is the number of a formula.
+      node.nodeValue.split(/\uE000(\d+)\uE001/).forEach(function(part, i) {
+        to.appendChild(i % 2 ? newElement('span', formulas[part], 'ai-formula') :
+          document.createTextNode(part));
+      });
+    } else if (tag === 'input' && node.type === 'checkbox') {
+      to.appendChild(document.createTextNode(node.checked ? '☑' : '☐'));
     } else if (node.nodeType === Node.ELEMENT_NODE && tag !== 'script' && tag !== 'style') {
       var target = to;
       if (SAFE_TAGS.indexOf(tag) !== -1) {
@@ -1064,7 +1106,20 @@ function copyAttributes(from, to) {
     });
   }
   var link = from.getAttribute('href') || '';
-  if (/^(https?|mailto):/i.test(link)) to.setAttribute('href', link);
+  if (/^(https?|mailto):/i.test(link) && !looksLikePageOfAnki(link)) {
+    to.setAttribute('href', link);
+  }
+}
+
+// Some versions of Anki open these in the window of the card, no matter whose they are. A
+// stranger could then control Anki from there.
+function looksLikePageOfAnki(link) {
+  try {
+    var path = decodeURIComponent(new URL(link).pathname);
+  } catch (error) {
+    return true;
+  }
+  return ANKI_PAGES.test(path);
 }
 """
 
@@ -1235,7 +1290,8 @@ function readAnswer(response, body) {
 // Does the work of the add-on, and gives the answer to the same two functions
 function askProvider(request) {
   var provider = PROVIDERS[CONFIG.service];
-  if (!provider || !CONFIG.model || !CONFIG.apiKey) {
+  // A key with other characters, such as the "…" of a shortened one, cannot be sent.
+  if (!provider || !CONFIG.model || !/^[!-~]+$/.test(CONFIG.apiKey)) {
     window.sheets2ankiAIError(
       'Set up AI Assistance in Anki on your computer, then synchronize.', request);
     return;
@@ -1291,6 +1347,9 @@ window.submitAIAsk = submitAIAsk;
 window.closeAIHelpModal = closeAIHelpModal;
 window.sheets2ankiAIResponse = sheets2ankiAIResponse;
 window.sheets2ankiAIError = sheets2ankiAIError;
+byId('ai-ask-textarea').onkeydown = onQuestionKey;
+byId('ai-ask-input-modal').onmousedown = rememberPressed;
+byId('ai-help-modal').onmousedown = rememberPressed;
 captureOriginalContent();
 """
 

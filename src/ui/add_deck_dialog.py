@@ -22,18 +22,22 @@ from ..compat import QVBoxLayout
 from ..compat import QWidget
 from ..compat import TextFormat_PlainText
 from ..compat import mw
-from ..compat import not_none
 from ..compat import safe_exec
+from ..config_manager import MetaStoreError
 from ..config_manager import get_deck_info
 from ..config_manager import get_deck_local_name
 from ..config_manager import get_download_settings
 from ..debug import add_debug_message
 from ..decks import connect_deck
+from ..decks import current_name
 from ..decks import preview_local_deck
 from ..decks import resolve_remote_name_conflict
 from ..remote_deck import NotADeckError
 from ..remote_deck import RemoteDeck
 from ..remote_deck import getRemoteDeck
+from ..screen_fit import fill_dialog
+from ..screen_fit import move_into_screen
+from ..screen_fit import resize_to_contents
 from ..sheet_url import RemoteDeckError
 from ..sheet_url import extract_gid
 from ..sheet_url import extract_spreadsheet_id_from_url
@@ -68,9 +72,9 @@ class AddDeckDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Add Remote Deck")
         self.setModal(True)
-        self.setMinimumWidth(520)
 
         self.title = ""
+        self.remote_deck: RemoteDeck | None = None
         self.validation_timer = QTimer(self)
         self.validation_timer.setSingleShot(True)
         self.resize_timer = QTimer(self)
@@ -132,7 +136,6 @@ class AddDeckDialog(QDialog):
         """Sets up the modern user interface."""
         main_layout = QVBoxLayout()
         main_layout.setSpacing(16)
-        main_layout.setContentsMargins(20, 20, 20, 20)
 
         # ===== HEADER SECTION =====
         header_widget = self._create_header()
@@ -154,11 +157,7 @@ class AddDeckDialog(QDialog):
         # ===== SPACER =====
         main_layout.addStretch()
 
-        # ===== BUTTONS =====
-        buttons_layout = self._create_buttons()
-        main_layout.addLayout(buttons_layout)
-
-        self.setLayout(main_layout)
+        fill_dialog(self, main_layout, self._create_buttons())
 
     def _create_header(self):
         """Creates the gradient header banner (consistent with the other dialogs)."""
@@ -360,8 +359,6 @@ class AddDeckDialog(QDialog):
     def _create_buttons(self):
         """Creates the button section."""
         layout = QHBoxLayout()
-        layout.setContentsMargins(0, 8, 0, 0)
-        layout.setSpacing(12)
 
         # Cancel button
         self.cancel_button = QPushButton("Cancel")
@@ -372,6 +369,8 @@ class AddDeckDialog(QDialog):
         # Add button
         self.add_button = QPushButton("✓ Add Deck")
         self.add_button.setEnabled(False)
+        # Otherwise Enter after the link would press the first button, "Cancel".
+        self.add_button.setDefault(True)
         self.add_button.setMinimumHeight(40)
         self.add_button.setMinimumWidth(140)
         self.add_button.setStyleSheet(primary_button_qss(self.colors, "success"))
@@ -395,11 +394,9 @@ class AddDeckDialog(QDialog):
         self.resize_timer.start(10)
 
     def _adjust_size(self) -> None:
-        not_none(self.layout()).activate()
-        size_hint = self.sizeHint()
         # The five statistics need more room than the link.
-        min_width = 720 if self.step2_group.isVisible() else 520
-        self.resize(max(size_hint.width(), min_width), max(size_hint.height(), 300))
+        resize_to_contents(self, 720 if self.step2_group.isVisible() else 520)
+        move_into_screen(self)
 
     def done(self, result: int) -> None:
         """Closes the dialog. A check that is still running ends by itself."""
@@ -417,9 +414,15 @@ class AddDeckDialog(QDialog):
         self.add_button.setEnabled(False)
         self.step2_group.setVisible(False)
         self.title = ""
+        self.remote_deck = None
         self._adjust_dialog_size()
+        try:
+            self._check_url(self._url())
+        except MetaStoreError as e:
+            self._show_status(f"Error: {e}", "error")
 
-        url = self._url()
+    def _check_url(self, url: str) -> None:
+        """Tells what is wrong with a link, or prepares its download."""
         if not url:
             self._show_status("Waiting for URL...", "waiting")
         elif not url.startswith(("http://", "https://")):
@@ -432,8 +435,8 @@ class AddDeckDialog(QDialog):
             )
         elif extract_spreadsheet_id_from_url(url) is None:
             self._show_status("Please enter a valid Google Sheets URL", "error")
-        elif get_deck_info(url) is not None:
-            name = get_deck_local_name(url)
+        elif deck_info := get_deck_info(url):
+            name = current_name(mw.col, deck_info)
             self._show_status(f"Already registered as: {name}", "error")
         else:
             self._show_status("Validating URL...", "validating")
@@ -443,10 +446,10 @@ class AddDeckDialog(QDialog):
         """Downloads the spreadsheet and shows what is in it."""
         url = self._url()
         gid = extract_gid(url)
-        timeout, attempts = get_download_settings()
         self._show_progress(True)
         try:
-            remote_deck, self.title = run_off_thread(
+            timeout, attempts = get_download_settings()
+            self.remote_deck, self.title = run_off_thread(
                 _download,
                 url,
                 timeout,
@@ -454,12 +457,12 @@ class AddDeckDialog(QDialog):
                 gid,
                 is_cancelled=lambda: self._url() != url or not self.isVisible(),
             )
-            self._show_deck_preview(remote_deck)
+            self._show_deck_preview(self.remote_deck)
             self._show_status("URL validated successfully!", "success")
             self.add_button.setEnabled(True)
         except OperationCancelled:
             pass  # the link was edited meanwhile, or the dialog closed
-        except RemoteDeckError as e:
+        except (RemoteDeckError, MetaStoreError) as e:
             hint = _OTHER_TAB if gid and isinstance(e, NotADeckError) else ""
             self._show_status(f"Error: {e}{hint}", "error")
         finally:
@@ -517,7 +520,9 @@ class AddDeckDialog(QDialog):
         self._adjust_dialog_size()
 
     def _show_deck_name(self) -> None:
-        local_name, exists = preview_local_deck(mw.col, self._url(), self.title)
+        local_name, exists = preview_local_deck(
+            mw.col, self._url(), self.title, self.remote_deck
+        )
         remote_name = resolve_remote_name_conflict(self._url(), self.title)
         has_conflict = remote_name != self.title and not exists
         self.name_label.setText(
@@ -538,7 +543,9 @@ class AddDeckDialog(QDialog):
         """Connects the spreadsheet and closes the dialog."""
         url = self._url()
         try:
-            connect_deck(mw.col, url, self.title, sheet_gid=extract_gid(url))
+            connect_deck(
+                mw.col, url, self.title, self.remote_deck, sheet_gid=extract_gid(url)
+            )
         except Exception as e:
             add_debug_message(f"Error adding {url}: {e!r}", "ADD_DECK")
             StyledMessageBox.critical(

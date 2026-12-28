@@ -177,6 +177,9 @@ class TestSaving:
             ("url_input", URL.replace("exec", "dev"), "URL is missing or incomplete"),
             ("url_input", "https://script.google.com/home", "missing or incomplete"),
             ("url_input", URL.replace("https", "http"), "missing or incomplete"),
+            ("url_input", URL.replace("abc", "a…c"), "missing or incomplete"),
+            ("url_input", URL.replace("abc", "abç"), "missing or incomplete"),
+            ("url_input", URL.replace("abc", "a b"), "missing or incomplete"),
         ],
     )
     def test_incomplete(self, dialog, click, dialogs, field, text, message):

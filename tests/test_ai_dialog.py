@@ -243,12 +243,61 @@ def test_cancel(settings, dialogs):
     assert get_ai_assistance_config()["model"] == "claude-1"
 
 
+def test_the_keys_of_all_services_are_saved(dialog, dialogs, click):
+    # Regression: only the one on the screen was, without a word about the others.
+    click(dialog, "OpenAI")
+    dialog.api_key_input.setText(" openai-key ")
+    click(dialog, "Gemini")
+    dialog.api_key_input.setText(" ")
+    click(dialog, "Claude")
+    dialog.api_key_input.setText("new-key")
+
+    click(dialog, "Save")
+
+    keys = {"claude": "new-key", "openai": "openai-key"}
+    assert get_ai_assistance_config()["api_keys"] == keys
+
+
+def test_a_key_that_stays_in_the_cards(
+    col, connect, settings, dialogs, click, monkeypatch
+):
+    # Regression: the message said that it had been removed.
+    set_ai_assistance_config(mobile_enabled=True)
+    connect().sync(("1", "Q", "A"))
+    dialog = AIAssistanceConfigDialog()
+    dialog.mobile_checkbox.setChecked(False)
+
+    def fail(*_, **__):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(col.models, "update_dict", fail)
+    click(dialog, "Save")
+
+    assert "was removed from your cards" not in dialogs.text
+    assert "could not be removed from these card types:" in dialogs.text
+    assert "Sheets2Anki - Biology - [MISSING_STUDENT] - Basic: Card 1" in dialogs.text
+
+
+@pytest.mark.parametrize("was_enabled", [True, False])
+def test_there_was_no_key_in_the_cards(
+    was_enabled, col, connect, settings, dialogs, click
+):
+    set_ai_assistance_config(enabled=was_enabled)
+    connect().sync(("1", "Q", "A"))
+
+    click(AIAssistanceConfigDialog(), "Save")
+
+    assert "Configuration Saved" in dialogs.text
+    assert "removed" not in dialogs.text
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_the_key_leaves_the_cards(enabled, col, connect, settings, dialogs, click):
     # Regression: it stayed there until the next synchronization, without a word.
     set_ai_assistance_config(mobile_enabled=True)
     connect().sync(("1", "Q", "A"))
-    assert "claude-key" in templates(col)
+    col.models.copy(next(m for m in col.models.all() if "Sheets2Anki" in m["name"]))
+    assert templates(col).count("claude-key") == 2
     dialog = AIAssistanceConfigDialog()
     if enabled:
         dialog.mobile_checkbox.setChecked(False)
@@ -318,7 +367,7 @@ def test_settings_cannot_be_saved(dialog, dialogs, click, read_only):
 
 
 def test_key_of_an_older_version(col, click):
-    update_settings(ai_assistance_api_key="old-key", ai_assistance_api_keys={})
+    update_settings(ai_assistance_api_key="old-key")
     dialog = AIAssistanceConfigDialog()
 
     assert dialog.api_key_input.text() == "old-key"

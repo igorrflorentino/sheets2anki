@@ -19,6 +19,12 @@ def meta_path() -> str:
     return os.path.join(addon_dir(), "meta.json")
 
 
+def meta_copy_path() -> str:
+    """Returns the path of the copy of ``meta.json``."""
+    # Anki keeps this folder when it updates the add-on, and nothing else.
+    return os.path.join(addon_dir(), "user_files", "meta.json.bak")
+
+
 def debug_log_path() -> str:
     """Returns the path of the debug log."""
     return os.path.join(addon_dir(), DEBUG_LOG_NAME)

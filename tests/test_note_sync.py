@@ -368,6 +368,26 @@ class TestUpdate:
 
         assert len(deck.notes()["Ana_1"].cards()) == 1
 
+    @pytest.mark.parametrize(
+        "reviews, survivor", [((7, 0), 0), ((0, 9), 1), ((7, 9), 1), ((0, 0), 0)]
+    )
+    def test_the_card_with_most_reviews_goes_on(self, col, deck, reviews, survivor):
+        # Regression: Anki keeps the card of the first cloze, empty or not, and the
+        # reviews of the others were lost.
+        deck.sync(["1", "{{c1::a}} {{c2::b}}", "", "true", "Ana"])
+        cards = deck.notes()["Ana_1"].cards()
+        for card, count in zip(cards, reviews, strict=True):
+            card.reps, card.ivl = count, 10 * count
+            col.update_card(card)
+
+        deck.sync(["1", "plain", "", "true", "Ana"])
+
+        [left] = deck.notes()["Ana_1"].cards()
+        best = cards[survivor]
+        assert (left.id, left.ord) == (best.id, 0)
+        assert (left.reps, left.ivl) == (best.reps, best.ivl)
+        assert "plain" in left.question()
+
 
 class TestPlacement:
     ROW = ("1", "q", "a", "true", "Ana", "", "Old")
@@ -380,13 +400,18 @@ class TestPlacement:
         assert "::New::" in deck_names(col, deck.notes()["Ana_1"]).pop()
         assert stats.update_details[0]["changes"][-1].startswith("Moved to")
 
-    def test_cards_moved_inside_the_deck_return(self, col, deck):
+    def test_subdecks_the_user_arranged_stay_until_the_row_changes(self, col, deck):
+        # Regression: every sync moved the cards back.
         deck.sync(self.ROW, headers=FULL)
         note = deck.notes()["Ana_1"]
-        col.set_deck([note.cards()[0].id], deck.deck_id)
+        difficult = "Sheets2Anki::Biology::Ana::Difficult"
+        col.set_deck([note.cards()[0].id], col.decks.id(difficult))
 
-        assert counts(deck.sync(self.ROW, headers=FULL)) == {"updated": 1}
-        assert "::Old::" in deck_names(col, deck.notes()["Ana_1"]).pop()
+        assert counts(deck.sync(self.ROW, headers=FULL)) == {"unchanged": 1}
+        assert deck_names(col, deck.notes()["Ana_1"]) == {difficult}
+
+        assert counts(deck.sync(self.MOVED, headers=FULL)) == {"updated": 1}
+        assert "::New::" in deck_names(col, deck.notes()["Ana_1"]).pop()
 
     def test_cards_the_user_moved_away_stay_there(self, col, deck):
         deck.sync(self.ROW, headers=FULL)
@@ -446,10 +471,10 @@ class TestPlacement:
 
 
 class TestRemoval:
-    def test_removed_rows_and_students(self, deck):
+    def test_removed_rows(self, deck):
         deck.sync(
-            ["1", "q1", "a", "true", "Ana, Bia"],
-            ["2", "q2", "a", "true", "Ana"],
+            ["1", "q1", "a", "true", "Ana"],
+            ["2", "q2", "a", "true", "Ana, Bia"],
             ["3", "q3", "a", "true", "Ana"],
         )
 
@@ -459,31 +484,47 @@ class TestRemoval:
 
         assert counts(stats) == {"deleted": 2, "unchanged": 2}
         assert set(deck.notes()) == {"Ana_1", "Ana_3"}
-        assert stats.deletion_details == [
-            {
-                "student_note_id": "Bia_1",
-                "student": "Bia",
-                "note_id": "1",
-                "reason": "obsolete",
-                "question": "q1",
-            },
-            {
-                "student_note_id": "Ana_2",
-                "student": "Ana",
-                "note_id": "2",
-                "reason": "obsolete",
-                "question": "q2",
-            },
-        ]
-
-    def test_an_emptied_reverse_removes_only_the_reverse_note(self, deck):
-        deck.sync(["1", "q", "a", "true", "Ana", "rev"], headers=FULL)
-
-        assert counts(deck.sync(["1", "q", "a", "true", "Ana"])) == {
-            "deleted": 1,
-            "updated": 1,
+        assert stats.deletion_details[0] == {
+            "student_note_id": "Ana_2",
+            "student": "Ana",
+            "note_id": "2",
+            "reason": "obsolete",
+            "question": "q2",
         }
-        assert set(deck.notes()) == {"Ana_1"}
+
+    # What a row no longer asks for, although it is still there and switched on
+    BEFORE = (["1", "q", "a", "true", "Ana, Bia", "rev"], ["2", "q", "a", "true", ""])
+    AFTER = (["1", "q", "a", "true", "Ana", ""], ["2", "q", "a", "true", "Ana", ""])
+
+    def test_notes_a_row_no_longer_asks_for_stay_by_default(self, deck):
+        # Regression: version 3.0.3 kept them, but the first sync after an update deleted
+        # them, together with their review history.
+        deck.sync(*self.BEFORE, headers=FULL)
+        before = set(deck.notes())
+
+        stats = deck.sync(*self.AFTER, headers=FULL)
+
+        assert counts(stats) == {"created": 1, "updated": 1}
+        assert before == {
+            "Ana_1",
+            "Ana_1_REV",
+            "Bia_1",
+            "Bia_1_REV",
+            "[MISSING_STUDENT]_2",
+        }
+        assert set(deck.notes()) == before | {"Ana_2"}
+
+    def test_notes_a_row_no_longer_asks_for_are_removed_on_request(
+        self, deck, students
+    ):
+        deck.sync(*self.BEFORE, headers=FULL)
+        students("Ana", "Bia", auto_remove_disabled_students=True)
+
+        stats = deck.sync(*self.AFTER, headers=FULL, confirm_deletion=lambda *_: True)
+
+        assert counts(stats) == {"created": 1, "updated": 1, "deleted": 4}
+        assert {detail["reason"] for detail in stats.deletion_details} == {"not_listed"}
+        assert set(deck.notes()) == {"Ana_1", "Ana_2"}
 
     def test_switched_off_rows_keep_their_notes(self, deck):
         deck.sync(["1", "q", "a", "true", "Ana", "rev"], headers=FULL)
@@ -577,9 +618,51 @@ class TestMassDeletion:
         assert asked == [("Sheets2Anki::Biology", 15, 20)]
         assert counts(stats) == {"created": 5, "deleted": 15, "unchanged": 5}
 
+    def test_a_refusal_is_remembered(self, connect, students):
+        # Regression: after a refusal, the notes of the new rows counted too. The old ones
+        # were a small part then, and the next sync deleted them without a question.
+        students("Ana")
+        deck = connect()
+        old, new = self.rows(0, 5), self.rows(100, 130)
+        asked, reply = [], False
+
+        def confirm(_deck, *numbers):
+            asked.append(numbers)
+            return reply
+
+        deck.sync(*old)
+        deck.sync(*new, confirm_deletion=confirm)
+        assert asked == [(5, 5)] and not is_mass_deletion(5, 35)
+
+        deck.sync(*new, confirm_deletion=confirm)
+        config_manager.disconnect_deck(deck.url)
+        deck = connect()
+        stats = deck.sync(*new, confirm_deletion=confirm)
+        assert asked == [(5, 5), (5, 35), (5, 35)]
+        assert "5 of 35 notes are no longer in the spreadsheet" in stats.warnings[0]
+        assert len(deck.notes()) == 35
+
+        reply = True
+        assert deck.sync(*new, confirm_deletion=confirm).deleted == 5
+        # The answer was given, so a few rows less need no question.
+        assert deck.sync(*new[1:], confirm_deletion=confirm).deleted == 1
+        assert len(asked) == 4
+
+    def test_a_refusal_is_forgotten_when_the_rows_are_back(self, deck):
+        rows = self.rows(0, 5)
+        deck.sync(*rows)
+        deck.sync(*self.rows(5, 40))
+        assert deck.info["deletion_declined"] is True
+
+        assert deck.sync(*self.rows(0, 40)).unchanged == 40
+
+        assert deck.info["deletion_declined"] is False
+        assert deck.sync(*self.rows(1, 40)).deleted == 1
+
 
 class TestSheetProblems:
-    def test_duplicate_ids_use_the_first_row(self, deck):
+    def test_duplicate_ids_use_the_last_row(self, deck):
+        # As in version 3.0.3: an update must not change the text of existing notes.
         stats = deck.sync(
             ["1", "first", "a", "true", "Ana"],
             ["1", "second", "a", "true", "Ana"],
@@ -588,7 +671,8 @@ class TestSheetProblems:
 
         assert counts(stats) == {"created": 2, "errors": 1}
         assert "Duplicate IDs in the spreadsheet (1): 1." in stats.error_details[0]
-        assert deck.notes()["Ana_1"]["QUESTION"] == "first"
+        assert "only the last row" in stats.error_details[0]
+        assert deck.notes()["Ana_1"]["QUESTION"] == "second"
         assert deck.notes()["Bia_1"]["QUESTION"] == "for Bia"
 
     def test_many_duplicates_are_shortened(self, deck):
@@ -607,6 +691,7 @@ class TestSheetProblems:
 
         assert counts(stats) == {"created": 2, "errors": 1}
         assert "lead to the same note 'Ana_1_REV'" in stats.error_details[0]
+        assert deck.notes()["Ana_1_REV"]["QUESTION"] == "other"
 
 
 class TestAmbiguousKeys:
@@ -654,7 +739,8 @@ class TestAmbiguousKeys:
         assert counts(stats) == {}
         assert set(deck.notes()) == {"Ana_B_1"}
 
-    def test_the_kind_tells_reverse_notes_apart(self, deck):
+    def test_the_kind_tells_reverse_notes_apart(self, deck, students):
+        students("Ana", auto_remove_disabled_students=True)
         deck.sync(
             ["1", "q", "a", "true", "Ana", "rev"],
             ["1_REV", "off", "a", "false", "Ana", ""],
@@ -705,12 +791,36 @@ class TestOldInstallations:
         col.update_note(note)
         col.set_deck([note.cards()[0].id], deck.deck_id)
 
-        stats = deck.sync(
-            ["1", "q", "a", "true", "Ana"], ["2", "q", "a", "true", "Ana"]
-        )
+        rows = (["1", "q", "a", "true", "Ana"], ["2", "q", "a", "true", "Ana"])
 
-        assert counts(stats) == {"created": 1, "deleted": 1, "unchanged": 1}
-        assert stats.deletion_details[0]["student"] == "Unknown"
+        # Nothing tells whose it is, so it may as well be the user's.
+        assert counts(deck.sync(*rows)) == {"created": 1, "unchanged": 1}
+        assert set(deck.notes()) == {"1", "Ana_1", "Ana_2"}
+
+    def test_a_bare_id_in_another_deck(self, col, deck):
+        # The name of this deck is as long as "Sheets2Anki::Biology".
+        deck.sync(["1", "q", "a", "true", "Ana"])
+        note = deck.notes()["Ana_1"]
+        note["ID"] = "1"
+        col.update_note(note)
+        col.set_deck([note.cards()[0].id], col.decks.id("Sheets2Anki::Zoology::Ana"))
+
+        assert counts(deck.sync(["1", "q", "a", "true", "Ana"])) == {"created": 1}
+        assert col.get_note(note.id)["ID"] == "1"
+
+    def test_notes_of_a_student_who_is_not_in_the_settings_any_more(
+        self, deck, students
+    ):
+        students("Ana", "Zoe")
+        deck.sync(["1", "q", "a", "true", "Ana, Zoe"], ["2", "q", "a", "true", "Ana"])
+        meta = config_manager.get_meta()
+        meta["students"] = {"enabled_students": ["Ana"]}
+        config_manager.save_meta(meta)
+
+        stats = deck.sync(["2", "q", "a", "true", "Ana"])
+
+        # The note type tells that both notes are the add-on's.
+        assert counts(stats) == {"unchanged": 1, "deleted": 2}
 
     def test_notes_without_an_id_are_left_alone(self, col, deck):
         deck.sync(["1", "q", "a", "true", "Ana"])
@@ -754,7 +864,7 @@ class TestOldInstallations:
         deck.sync(["1", "q", "a", "true", "Ana"])
         original = deck.notes()["Ana_1"]
         copy = col.new_note(original.note_type())
-        copy["ID"], copy["QUESTION"] = "Ana_1", "q"
+        copy.fields = list(original.fields)
         col.add_note(copy, deck.deck_id)
         study(copy if studied == "copy" else original)
 
@@ -765,6 +875,141 @@ class TestOldInstallations:
         assert "Ana_1" in stats.warnings[0]
         questions = [col.get_note(note.id)["QUESTION"] for note in (original, copy)]
         assert questions == (["q", "new"] if studied == "copy" else ["new", "q"])
+
+    @pytest.mark.parametrize("studied", ["first", "second"])
+    def test_two_notes_of_rows_with_the_same_id(self, col, deck, study, studied):
+        # Regression: version 3.0.3 made two notes of two new rows with the same ID. The
+        # first sync after an update wrote the text of one row into the note of the other.
+        rows = (["1", "first", "a", "true", "Ana"], ["1", "second", "b", "true", "Ana"])
+        deck.sync(rows[0])
+        first = deck.notes()["Ana_1"]
+        second = col.new_note(first.note_type())
+        second.fields = list(first.fields)
+        second["QUESTION"], second["ANSWER"] = "second", "b"
+        second.tags = list(first.tags)
+        col.add_note(second, first.cards()[0].did)
+        notes = {"first": first, "second": second}
+        study(notes[studied])
+
+        assert counts(deck.sync(*rows)) == {"unchanged": 1, "errors": 1}
+        # The user corrects the ID of the second row.
+        assert counts(deck.sync(rows[0], ["3", *rows[1][1:]])) == {
+            "created": 1,
+            "unchanged": 1,
+        }
+        for text, note in notes.items():
+            assert col.get_note(note.id)["QUESTION"] == text
+
+
+class TestNotesOfTheUser:
+    """What the user added by hand stays, even with the note types of the add-on."""
+
+    ROWS = tuple([str(n), f"q{n}", "a", "true", "Ana"] for n in range(5))
+
+    @pytest.fixture
+    def add_by_hand(self, col, deck):
+        """Adds a note to the local deck, with the note type of a synchronized one."""
+
+        def add(note_id, question="mine"):
+            note = col.new_note(deck.notes()["Ana_1"].note_type())
+            note["ID"], note["QUESTION"] = note_id, question
+            col.add_note(note, deck.deck_id)
+            return note
+
+        return add
+
+    @pytest.mark.parametrize("note_id", ["mine", "77", "my_77", "Anabel_77", ""])
+    def test_an_id_of_their_own(self, col, deck, add_by_hand, note_id):
+        # Regression: the next sync deleted the note, because no row has its ID.
+        deck.sync(*self.ROWS)
+        mine = add_by_hand(note_id)
+
+        assert counts(deck.sync(*self.ROWS)) == {"unchanged": 5}
+        assert col.get_note(mine.id)["QUESTION"] == "mine"
+
+    def test_they_do_not_count_as_notes_of_the_spreadsheet(self, deck, add_by_hand):
+        deck.sync(*self.ROWS)
+        for number in range(10):
+            add_by_hand(f"mine {number}")
+        asked = []
+
+        deck.sync(
+            ["9", "q", "a", "true", "Ana"], confirm_deletion=lambda *a: asked.append(a)
+        )
+
+        assert asked == [("Sheets2Anki::Biology", 5, 5)]
+
+    def test_a_note_type_of_their_own(self, col, deck):
+        # Regression: version 3.0.3 registered every note type with a card in the local
+        # deck. All notes of it with a field "ID" were deleted.
+        deck.sync(*self.ROWS)
+        note_type = col.models.copy(deck.notes()["Ana_1"].note_type())
+        note_type["name"] = "Vocabulary"
+        col.models.update_dict(note_type)
+        mine = col.new_note(note_type)
+        mine["ID"], mine["QUESTION"] = "Ana_77", "mine"
+        col.add_note(mine, deck.deck_id)
+        config_manager.register_note_types(deck.url, {note_type["id"]: "Vocabulary"})
+
+        assert counts(deck.sync(*self.ROWS)) == {"unchanged": 5}
+        assert col.get_note(mine.id)["QUESTION"] == "mine"
+
+    @pytest.mark.parametrize("registered_for", ["Ana - Silva", "Silva"])
+    def test_a_name_an_older_version_misunderstood(
+        self, col, deck, students, registered_for
+    ):
+        # Version 3.0.3 took everything after the last " - " for the student.
+        students("Ana - Silva", "Silva")
+        deck.sync(
+            ["1", "q", "a", "true", "Ana - Silva"], ["2", "q", "a", "true", "Bia"]
+        )
+        note = deck.notes()["Ana - Silva_1"]
+        name = f"Sheets2Anki - Biology - {registered_for} - Basic"
+        config_manager.update_deck_info(deck.key, note_types={str(note.mid): name})
+
+        stats = deck.sync(["3", "q", "a", "true", "Silva"])
+
+        # The note is the add-on's under both names, so it goes with its row.
+        assert counts(stats) == {"created": 1, "deleted": 1}
+        assert set(deck.notes()) == {"Silva_3"}
+
+    def test_a_card_in_another_deck(self, col, deck):
+        # Regression: a note that lost its row was deleted with all of its cards.
+        cloze = ["9", "{{c1::a}} {{c2::b}}", "", "true", "Ana"]
+        deck.sync(cloze, *self.ROWS)
+        note = deck.notes()["Ana_9"]
+        moved = note.cards()[1].id
+        col.set_deck([moved], col.decks.id("Favorites"))
+
+        assert counts(deck.sync(*self.ROWS)) == {"unchanged": 5, "deleted": 1}
+
+        assert [card.id for card in col.get_note(note.id).cards()] == [moved]
+        assert "Ana_9" not in deck.notes()
+
+
+class TestSpreadsheetsWithTheSameTitle:
+    """Version 3.0.3 did not remember a disconnected deck. Its notes are still there."""
+
+    OLD = tuple([str(n), f"old {n}", "a", "true", "Ana"] for n in range(4))
+    NEW = tuple([str(n), f"new {n}", "b", "true", "Ana"] for n in range(3))
+
+    def test_do_not_take_over_each_others_notes(self, col, connect, students, study):
+        # Regression: the notes of the first one were overwritten or deleted.
+        students("Ana")
+        first = connect("S1")
+        first.sync(*self.OLD)
+        before = {key: study(note).id for key, note in first.notes().items()}
+        config_manager.disconnect_deck(first.url, remember=False)
+
+        second = connect("S2")
+        assert counts(second.sync(*self.NEW)) == {"created": 3}
+
+        assert len(before) == 4
+        for card_id in before.values():
+            card = col.get_card(card_id)
+            assert card.ivl == 30
+            assert card.note()["QUESTION"].startswith("old")
+        assert counts(second.sync(*self.NEW)) == {"unchanged": 3}
 
 
 class TestSeveralDecks:

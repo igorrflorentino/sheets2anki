@@ -77,6 +77,11 @@ def get_spreadsheet_id_from_url(url: str | None) -> str:
     return spreadsheet_id
 
 
+def link_to(spreadsheet_id: str) -> str:
+    """Returns the link of a spreadsheet."""
+    return f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
+
+
 def extract_gid(url: str) -> str | None:
     """
     Returns the id of the tab that a link names, or None.

@@ -4,6 +4,7 @@ import io
 import json
 import urllib.error
 import urllib.parse
+import urllib.request
 from email.message import Message
 
 import pytest
@@ -21,6 +22,8 @@ pytestmark = pytest.mark.unit
 
 APP = "https://script.google.com/macros/s/abc/exec"
 SHEET = "https://docs.google.com/spreadsheets/d/SHEET1/edit"
+# Before the fixtures replace it
+REAL_URLOPEN = urllib.request.urlopen
 
 
 def http_error(code, body, reason="Bad Request"):
@@ -50,7 +53,7 @@ class TestWebApp:
         assert trigger_web_app(APP, {"a": 1}) == {"success": True, "message": "ok"}
 
         [request] = web.requests
-        assert (request.full_url, request.method) == (APP, "POST")
+        assert (request.full_url, request.get_method()) == (APP, "POST")
         assert request.headers["Content-type"] == "application/json"
         assert json.loads(request.data) == {"a": 1}
 
@@ -81,6 +84,21 @@ class TestWebApp:
 
         with pytest.raises(ImageProcessorError, match="expected format"):
             trigger_web_app(APP, {})
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            # Copied from a page that shortens long links
+            "https://script.google.com/macros/s/AKfycb…x/exec",
+            "https://[script.google.com/macros/s/abc/exec",
+        ],
+    )
+    def test_an_address_that_cannot_exist(self, monkeypatch, url):
+        # Regression: the error of Python's own library stopped the whole sync.
+        monkeypatch.setattr(urllib.request, "urlopen", REAL_URLOPEN)
+
+        with pytest.raises(ImageProcessorError, match="Web App URL is not valid"):
+            trigger_web_app(url, {})
 
     @pytest.mark.parametrize("url", ["http://script.google.com/x", "", "file:///etc"])
     def test_the_key_never_travels_unencrypted(self, web, url):
@@ -133,6 +151,7 @@ class TestImgbbKey:
 
         [request] = web.requests
         assert request.full_url == "https://api.imgbb.com/1/upload"
+        assert request.headers["Content-type"] == "application/x-www-form-urlencoded"
         data = urllib.parse.parse_qs(request.data.decode())
         assert data["key"] == ["KEY&1"] and data["image"][0].startswith("iVBOR")
         assert data["expiration"] == ["60"]

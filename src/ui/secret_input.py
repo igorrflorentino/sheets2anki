@@ -16,7 +16,6 @@ def make_secret_row(line_edit: QLineEdit) -> QHBoxLayout:
 
     button = QPushButton()
     button.setCheckable(True)
-    button.setAutoDefault(False)
     button.toggled.connect(show)
     show(False)
     row = QHBoxLayout()

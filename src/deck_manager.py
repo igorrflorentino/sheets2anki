@@ -5,6 +5,7 @@ the caller (the menu), which reports them.
 """
 
 import traceback
+from functools import partial
 
 from . import anki_ops
 from .ankiweb_sync import one_way_sync_notice
@@ -14,11 +15,12 @@ from .compat import mw
 from .config_manager import disconnect_deck
 from .config_manager import get_deck_id
 from .config_manager import get_deck_info
-from .config_manager import get_deck_local_name
+from .config_manager import get_remote_decks
 from .config_manager import unregister_note_types
 from .debug import add_debug_message
 from .deck_options import cleanup_orphaned_deck_option_groups
 from .decks import connect_deck
+from .decks import current_name
 from .decks import own_area
 from .note_types import DeckNoteTypes
 from .sheet_url import fetch_spreadsheet_title
@@ -58,11 +60,12 @@ def import_test_deck() -> None:
     if not confirmed or name not in urls:
         return
     url = urls[name]
-    if get_deck_info(url) is not None:
+    if deck_info := get_deck_info(url):
+        local_name = current_name(mw.col, deck_info)
         StyledMessageBox.warning(
             mw,
             "Already Configured",
-            f"This test deck is already configured as '{get_deck_local_name(url)}'.",
+            f"This test deck is already configured as '{local_name}'.",
         )
         return
     title = run_off_thread(fetch_spreadsheet_title, url) or name
@@ -75,6 +78,10 @@ def import_test_deck() -> None:
 # =============================================================================
 
 
+class _IncompleteDeletionError(Exception):
+    """A deck was disconnected, but some of its local data is still there."""
+
+
 def removeRemoteDeck() -> None:
     """Lets the user disconnect decks, and either keep or delete their local data."""
     confirmed, urls, delete_local_data = show_disconnect_dialog(mw)
@@ -83,17 +90,17 @@ def removeRemoteDeck() -> None:
 
     had_schema_changes = mw.col.schema_changed()
     disconnected = []
-    errors = []
-    for url in urls:
-        name = get_deck_local_name(url) or url
+    incomplete = []
+    still_connected = []
+    for name, url in _deepest_first(urls):
         try:
-            if delete_local_data:
-                _delete_local_data(url)
-            disconnect_deck(url, remember=not delete_local_data)
+            _disconnect(url, delete_local_data)
             disconnected.append(name)
+        except _IncompleteDeletionError as e:
+            incomplete.append(f"{name}: {e}")
         except Exception as e:
             add_debug_message(traceback.format_exc(), "DECK_MANAGER")
-            errors.append(f"{name}: {e}")
+            still_connected.append(f"{name}: {e}")
     if delete_local_data:
         mw.reset()
 
@@ -107,29 +114,69 @@ def removeRemoteDeck() -> None:
             "Selected decks have been disconnected.",
             detailed_text=message,
         )
-    if errors:
+    if incomplete:
+        StyledMessageBox.critical(
+            mw,
+            "Local Data Not Deleted",
+            "These decks have been disconnected, but an error occurred while their "
+            "local data was deleted. Delete what is left in Anki.",
+            detailed_text="\n\n".join(incomplete),
+        )
+    if still_connected:
         StyledMessageBox.critical(
             mw,
             "Error Disconnecting Decks",
             "These decks are still connected, because an error occurred.",
-            detailed_text="\n\n".join(errors),
+            detailed_text="\n\n".join(still_connected),
         )
 
 
-def _delete_local_data(url: str) -> None:
+def _deepest_first(urls: list[str]) -> list[tuple[str, str]]:
     """
-    Deletes the local deck of a spreadsheet and the note types only it used.
+    Returns the names and links of decks.
+
+    A deck inside of another one comes first. Otherwise that one would not be empty when
+    it is its turn, and stay.
+    """
+    decks = get_remote_decks()
+    named = [(current_name(mw.col, decks[get_deck_id(url)]), url) for url in urls]
+    return sorted(named, key=lambda deck: deck[0].count("::"), reverse=True)
+
+
+def _disconnect(url: str, delete_local_data: bool) -> None:
+    """
+    Disconnects a deck, and deletes the local data only it uses.
 
     Decks of other spreadsheets below it stay, and so do notes the user moved elsewhere.
+
+    Raises:
+        _IncompleteDeletionError: The deck is disconnected all the same.
+        Exception: The deck is still connected, and nothing was deleted.
     """
-    col = mw.col
-    note_types = DeckNoteTypes(col, url)
-    note_types.adopt_by_name()
-    notes = anki_ops.remove_decks(col, own_area(col, get_deck_id(url)))
-    gone = anki_ops.remove_unused_note_types(col, note_types.exclusive)
+    if not delete_local_data:
+        disconnect_deck(url)
+        return
+    # Only a connected deck has an area and note types.
+    area = own_area(mw.col, get_deck_id(url))
+    note_types = DeckNoteTypes(mw.col, url)
+    note_types.adopt_by_name(partial(anki_ops.hold_all_notes_of, mw.col, area))
+    # Comes first: if the settings cannot be written, nothing must be deleted either.
+    disconnect_deck(url)
+    try:
+        _delete_local_data(url, area, note_types.exclusive)
+    except Exception as e:
+        add_debug_message(traceback.format_exc(), "DECK_MANAGER")
+        raise _IncompleteDeletionError(str(e)) from e
+
+
+def _delete_local_data(url: str, area: list[int], note_type_ids: set[int]) -> None:
+    """Deletes the local data of a deck that was just disconnected, and forgets it."""
+    notes = anki_ops.remove_decks(mw.col, area)
+    gone = anki_ops.remove_unused_note_types(mw.col, note_type_ids)
     unregister_note_types(gone)
-    # Only while the deck is still connected is it known which options group was its own.
+    # What is remembered of the deck still tells which options group was its own.
     cleanup_orphaned_deck_option_groups()
+    disconnect_deck(url, remember=False)
     add_debug_message(
         f"Deleted {notes} notes and {len(gone)} note types of {url}", "DECK_MANAGER"
     )

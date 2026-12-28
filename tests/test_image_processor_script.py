@@ -37,23 +37,34 @@ var Range = class {
   }
   getValues() {
     const cell = (row, column) => {
-      const cells = this.sheet.rows[row - 1] || [];
+      const cells = this.sheet.read()[row - 1] || [];
       return cells[column - 1] === undefined ? "" : cells[column - 1];
     };
     return Array.from({ length: this.height }, (_, y) =>
       Array.from({ length: this.width }, (_, x) => cell(this.row + y, this.column + x)));
   }
   getValue() { return this.getValues()[0][0]; }
-  setValue(value) { this.sheet.rows[this.row - 1][this.column - 1] = value; }
+  setValue(value) {
+    for (const rows of [this.sheet.rows, this.sheet.read()]) {
+      rows[this.row - 1][this.column - 1] = value;
+    }
+  }
 };
+
+// What others change after a script has read a tab: it only sees that after a flush().
+var copies = new Map();
 
 var Sheet = class {
   constructor(name, gid, rows, hidden) { Object.assign(this, { name, gid, rows, hidden }); }
+  read() {
+    if (!copies.has(this)) copies.set(this, this.rows.map((row) => [...row]));
+    return copies.get(this);
+  }
   getName() { return this.name; }
   getSheetId() { return this.gid; }
   isSheetHidden() { return Boolean(this.hidden); }
-  getLastRow() { return this.rows.length; }
-  getLastColumn() { return Math.max(0, ...this.rows.map((row) => row.length)); }
+  getLastRow() { return this.read().length; }
+  getLastColumn() { return Math.max(0, ...this.read().map((row) => row.length)); }
   getRange(row, column, height = 1, width = 1) {
     return new Range(this, row, column, height, width);
   }
@@ -65,7 +76,7 @@ var SpreadsheetApp = {
     if (!spreadsheets[id]) throw new Error("You do not have permission.");
     return { getSheets: () => spreadsheets[id] };
   },
-  flush: () => {},
+  flush: () => copies.clear(),
 };
 
 var UrlFetchApp = {
@@ -154,6 +165,7 @@ class AppsScript:
         return self.post(imgbb_api_key="KEY", spreadsheet_id="SHEET1", sheet_gid=gid)
 
     def _reply(self, call: str) -> dict:
+        self.js("copies.clear()")
         reply = json.loads(self.js(f"JSON.stringify({call})"))
         assert reply["type"] == "JSON"
         return json.loads(reply["text"])
@@ -283,14 +295,28 @@ def test_nothing_to_do(script, rows):
     assert (reply["success"], reply["message"]) == (True, "No images")
 
 
-def test_no_column_for_the_links(script):
-    # Regression: this was reported as a success.
-    script.add_tab("Cards", 0, '[["ID", "IMAGE"], ["1", image("a")]]')
+@pytest.mark.parametrize(
+    "headers, missing",
+    [
+        # Regression: this was reported as a success.
+        ('["ID", "IMAGE"]', "HTML IMAGE"),
+        # Regression: the script used this column, but the add-on does not read it.
+        ('["ID", "IMAGE", "Html Image"]', "HTML IMAGE"),
+        ('["Id", "IMAGE", "HTML IMAGE"]', "ID"),
+        ('["", "IMAGE", "HTML IMAGE"]', "ID"),
+    ],
+)
+def test_a_missing_column(script, headers, missing):
+    script.add_tab("Cards", 0, f'[{headers}, ["1", image("a"), ""]]')
 
     reply = script.run()
 
     assert not reply["success"]
-    assert "The tab 'Cards' has images, but no column 'HTML IMAGE'" in reply["message"]
+    assert (
+        f"The tab 'Cards' has images, but no column '{missing}'. Add a column with "
+        "exactly this name" in reply["message"]
+    )
+    assert script.js("LogOfUploads.length") == 0
 
 
 # =============================================================================
@@ -303,7 +329,7 @@ def test_new_images_get_a_link(script):
         "Notes",
         0,
         """[
-          ["ID", " html image ", "Image", "QUESTION"],
+          ["ID", " HTML IMAGE ", "Image", "QUESTION"],
           ["1", "", image("a"), "q"],
           ["2", "", "", "q"],
           ["3", "<img src='mine'>", image("c"), "q"],
@@ -333,6 +359,39 @@ def test_new_images_get_a_link(script):
         {"key": "KEY", "image": "base64:d", "name": "sheets2anki_row5"},
     ]
     assert script.run()["message"] == "Images: 3 uploaded earlier"
+
+
+def test_the_last_column_with_a_name_counts(script):
+    # As in the synchronization
+    script.add_tab(
+        "Notes",
+        0,
+        '[["ID", "HTML IMAGE", "IMAGE", "Image", "ID", "HTML IMAGE"],'
+        ' ["", "", "", image("a"), "1", ""], ["2", "", "", image("b"), "", ""],'
+        ' ["", "", image("c"), "", "3", ""]]',
+    )
+
+    assert script.run()["message"] == "Images: 1 uploaded"
+
+    assert script.cells()[1:] == [
+        ["", "", "", "IMAGE", "1", tag(2)],
+        ["2", "", "", "IMAGE", "", ""],
+        ["", "", "IMAGE", "", "3", ""],
+    ]
+
+
+def test_rows_without_an_id_are_skipped(script):
+    """They are not synchronized, and nothing would tell if they are moved."""
+    script.add_tab(
+        "Notes",
+        0,
+        '[["ID", "IMAGE", "HTML IMAGE"], ["", image("a"), ""], [" ", image("b"), ""],'
+        ' ["0", image("c"), ""], [5, image("d"), ""]]',
+    )
+
+    assert script.run()["message"] == "Images: 2 uploaded"
+
+    assert [row[2] for row in script.cells()[1:]] == ["", "", tag(4), tag(5)]
 
 
 @pytest.fixture
@@ -391,6 +450,36 @@ def test_the_rest_is_left_for_the_next_time(script, three_images):
     assert not reply["success"]
     assert reply["message"] == "Images: 2 uploaded, 1 left for the next synchronization"
     assert script.run()["message"] == "Images: 1 uploaded, 2 uploaded earlier"
+
+
+def test_a_new_column_during_the_upload(script, three_images):
+    # Regression: the links replaced the images themselves.
+    script.js(
+        "onUpload = (payload) => { if (payload.image === 'base64:b')"
+        " spreadsheets.SHEET1[0].rows.forEach((row) => row.unshift('')); }; 1"
+    )
+
+    assert script.run()["success"]
+
+    assert script.cells() == [
+        ["", "ID", "IMAGE", "HTML IMAGE"],
+        ["", "1", "IMAGE", tag(2)],
+        ["", "2", "IMAGE", tag(3)],
+        ["", "3", "IMAGE", tag(4)],
+    ]
+
+
+@pytest.mark.parametrize("change", ["'Links'", "''"])
+def test_the_column_for_the_links_goes_during_the_upload(script, three_images, change):
+    script.js(
+        f"onUpload = () => {{ spreadsheets.SHEET1[0].rows[0][2] = {change}; }}; 1"
+    )
+
+    reply = script.run()
+
+    assert not reply["success"]
+    assert "were moved during the upload" in reply["errors"][0]
+    assert [row[1:] for row in script.cells()[1:]] == [["IMAGE"]] * 3
 
 
 def test_rows_that_move_during_the_upload(script, three_images):

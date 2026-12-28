@@ -71,8 +71,9 @@ def run_off_thread(
         loop.exec()
     timer.stop()
 
-    # The loop also ends when the application quits, with the request still running.
-    if worker.is_alive():
+    # The loop also ends when the application quits, with the request still running. And
+    # the caller may have cancelled in the moment in which the worker finished.
+    if worker.is_alive() or is_cancelled():
         raise OperationCancelled("The operation was cancelled.")
     if "error" in outcome:
         raise outcome["error"]

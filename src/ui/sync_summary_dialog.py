@@ -12,12 +12,13 @@ from ..compat import QTextBrowser
 from ..compat import QVBoxLayout
 from ..compat import TextFormat_PlainText
 from ..compat import not_none
+from ..screen_fit import fill_dialog
+from ..screen_fit import resize_within_screen
 from ..sync_report import generate_detailed_html_view
 from ..sync_report import generate_errors_view
 from ..sync_report import generate_simplified_view
 from ..sync_report import report_css
 from ..sync_stats import SyncReport
-from ..theme import MARGIN
 from ..theme import RADIUS_CONTROL
 from ..theme import SPACE_ELEMENT
 from ..theme import base_dialog_qss
@@ -39,23 +40,21 @@ class SyncSummaryDialog(QDialog):
         self.report = report
         self.colors = get_colors()
         self.setWindowTitle("Synchronization Summary")
-        self.setMinimumSize(850, 650)
-        self.resize(950, 750)
+        resize_within_screen(self, 950, 750)
         self.setStyleSheet(
             f"QDialog {{ background-color: {self.colors['bg']}; }}"
             f"QLabel {{ color: {self.colors['text']}; }}" + base_dialog_qss(self.colors)
         )
 
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout()
         layout.setSpacing(SPACE_ELEMENT)
-        layout.setContentsMargins(MARGIN, MARGIN, MARGIN, MARGIN)
         layout.addWidget(self._make_banner())
         layout.addLayout(self._make_cards())
         if report.notices:
             layout.addWidget(self._make_notices())
         layout.addLayout(self._make_view_buttons())
         layout.addWidget(self._make_details(), 1)
-        layout.addLayout(self._make_close_button())
+        fill_dialog(self, layout, self._make_close_button())
         self._show_view(0)
 
     # -- parts ----------------------------------------------------------------
@@ -64,6 +63,8 @@ class SyncSummaryDialog(QDialog):
         """Returns the title and the kind of color that go with the result."""
         if self.report.was_cancelled:
             return "🛑 Synchronization Cancelled", "warning"
+        if self.report.has_failed:
+            return "❌ Synchronization Failed", "error"
         if not self.report.is_complete:
             return "⚠️ Synchronization Completed with Issues", "warning"
         return "✅ Synchronization Completed Successfully", "success"
@@ -150,7 +151,6 @@ class SyncSummaryDialog(QDialog):
         for number, (name, _) in enumerate(_VIEWS):
             button = QPushButton(name)
             button.setCheckable(True)
-            button.setAutoDefault(False)
             button.setStyleSheet(f"""
                 QPushButton {{
                     background-color: {self.colors['button_bg']};

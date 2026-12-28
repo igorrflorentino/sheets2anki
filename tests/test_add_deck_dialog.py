@@ -1,11 +1,15 @@
 """Dialog that checks the link of a spreadsheet and connects it."""
 
 import threading
+import time
 
 import pytest
 from aqt.qt import QApplication
 from aqt.qt import QLabel
+from aqt.qt import QPoint
+from aqt.qt import Qt
 from aqt.qt import QTimer
+from PyQt6.QtTest import QTest
 
 from src import config_manager as cm
 from src.compat import DialogAccepted
@@ -80,6 +84,17 @@ class TestLink:
         assert text == "Already registered as: Sheets2Anki::Biology"
         assert web.requests == []
 
+    def test_a_connected_spreadsheet_whose_deck_was_renamed(self, dialog, connect, col):
+        deck = connect("S1", "Biology")
+        col.decks.rename(deck.deck_id, "Renamed")
+
+        enter(dialog, deck.url)
+
+        assert dialog.status_label.text() == "Already registered as: Renamed"
+
+    def test_the_link_can_be_pasted_at_once(self, dialog, wait_until):
+        assert wait_until(dialog.focusWidget) is dialog.url_edit
+
     def test_waits_until_the_user_stops_typing(self, dialog, web):
         dialog.url_edit.setText(web.url("S1"))
 
@@ -153,8 +168,78 @@ class TestPreview:
         assert dialog.name_label.text() == "Continues with your existing deck:"
         assert dialog.name_preview.text() == "My biology"
 
+    @pytest.mark.parametrize("same", [True, False])
+    def test_a_deck_of_an_older_version(self, dialog, connect, web, same):
+        # Regression: version 3.0.3 did not remember a disconnected deck. Another
+        # spreadsheet with the same title got it, and deleted the notes in it.
+        first = connect("S1", "Biology")
+        first.sync(["1", "q1", "a", "true", ""])
+        old_id = first.deck_id
+        cm.disconnect_deck(first.url, remember=False)
+        question = "q1" if same else "something else"
+        rows = [["1", question, "a", "true", ""], ["2", "new", "a", "true", ""]]
+
+        enter(dialog, web.sheet("S2", [HEADERS, *rows], title="Biology"))
+        label, name = dialog.name_label.text(), dialog.name_preview.text()
+        dialog.add_button.click()
+
+        info = cm.get_remote_decks()["S2"]
+        assert info["local_deck_name"] == name
+        if same:
+            assert label == "Continues with your existing deck:"
+            assert info["local_deck_id"] == old_id
+        else:
+            assert label == "Deck will be created as:"
+            assert name == "Sheets2Anki::Biology_2"
+
+    def test_the_window_grows_with_the_preview(self, dialog, connect, web, wait_until):
+        connect("S1", "Biology")
+        screen = dialog.screen().availableGeometry()
+        width, height = dialog.width(), dialog.height()
+        # The window is at the lower right corner of the screen.
+        dialog.move(screen.right() - width, screen.bottom() - height)
+
+        enter(dialog, web.sheet("S2", [HEADERS, *ROWS], title="Biology"))
+        wait_until(lambda: dialog.width() > width and dialog.height() > height)
+
+        assert dialog.conflict_warning.isVisible()
+        # Regression: the button was below the edge of the screen.
+        assert screen.contains(dialog.frameGeometry())
+        button = dialog.add_button
+        corner = button.mapToGlobal(QPoint(button.width(), button.height()))
+        assert screen.contains(corner)
+
 
 class TestErrors:
+    @pytest.fixture
+    def no_uncaught_errors(self, monkeypatch):
+        """Anki shows a window with the text of the program for each of them."""
+        errors = []
+        monkeypatch.setattr("sys.excepthook", lambda *error: errors.append(error))
+        yield
+        assert not errors
+
+    def test_damaged_settings(self, dialog, web, damage_settings, no_uncaught_errors):
+        damage_settings()
+
+        dialog.url_edit.setText(web.url("S1"))
+
+        assert dialog.status_label.text().startswith("Error: ")
+        assert "meta.json" in dialog.status_label.text()
+        assert not dialog.validation_timer.isActive()
+
+    def test_settings_damaged_before_the_download(
+        self, dialog, web, damage_settings, no_uncaught_errors
+    ):
+        dialog.url_edit.setText(web.sheet("S1", [HEADERS, *ROWS]))
+        damage_settings()
+
+        dialog.validation_timer.timeout.emit()
+
+        assert "meta.json" in dialog.status_label.text()
+        assert not dialog.progress_bar.isVisible()
+        assert not dialog.add_button.isEnabled()
+
     def test_a_private_spreadsheet(self, dialog, web):
         web.respond(web.response("<html>Sign in</html>", "text/html"))
 
@@ -186,6 +271,31 @@ class TestErrors:
         assert "valid Google Sheets URL" in dialog.status_label.text()
         assert not dialog.step2_group.isVisible()
         assert not dialog.progress_bar.isVisible()
+
+    def test_the_link_changes_when_the_download_ends(self, dialog, web, monkeypatch):
+        # Regression: the first spreadsheet was shown, and connected to the second link.
+        first = web.sheet("S1", [HEADERS, *ROWS], title="Biology")
+        second = web.sheet("S2", [HEADERS, ROWS[0]], title="Physics")
+        released = threading.Event()
+        download = add_deck_dialog._download
+
+        def wait_and_download(*args):
+            released.wait(10)
+            return download(*args)
+
+        def paste():
+            dialog.url_edit.setText(second)
+            released.set()
+            time.sleep(0.1)  # Meanwhile, the download ends.
+
+        monkeypatch.setattr(add_deck_dialog, "_download", wait_and_download)
+        QTimer.singleShot(50, paste)
+
+        enter(dialog, first)
+
+        assert "Validating" in dialog.status_label.text()
+        assert not dialog.add_button.isEnabled()
+        assert not dialog.step2_group.isVisible()
 
     def test_the_dialog_is_closed_during_the_download(self, dialog, web, monkeypatch):
         released = threading.Event()
@@ -220,6 +330,20 @@ class TestAdding:
         assert info["sheet_gid"] is None
         assert info["last_sync"] is None
         assert col.decks.name(info["local_deck_id"]) == "Sheets2Anki::Biology"
+
+    @pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Enter])
+    def test_enter_adds_the_deck(self, dialog, web, key):
+        # Regression: Enter pressed "Cancel".
+        url = web.sheet("S1", [HEADERS, *ROWS], title="Biology")
+        dialog.url_edit.setText(url)
+
+        QTest.keyClick(dialog.url_edit, key)
+        assert dialog.isVisible(), "The link is not checked yet."
+        enter(dialog, f"{url}#gid=0")
+        QTest.keyClick(dialog.url_edit, key)
+
+        assert dialog.result() == DialogAccepted
+        assert cm.get_deck_info(url) is not None
 
     def test_the_tab_in_the_link_is_remembered(self, dialog, web):
         url = web.sheet("S1", [HEADERS, *ROWS]).replace("?usp=sharing", "#gid=77")

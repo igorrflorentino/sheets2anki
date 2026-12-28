@@ -162,6 +162,21 @@ class TestRemoval:
         assert col.get_note(note.id)["ID"] == "Bia_1"
         assert "Sheets2Anki - Biology - Bia - Basic" in note_type_names(col)
 
+    def test_a_card_in_another_deck(self, col, connect, students):
+        # Regression: the note was deleted with all of its cards.
+        students("Ana", "Bia")
+        deck = connect()
+        deck.sync(("1", "{{c1::a}} {{c2::b}}", "", "true", "Ana, Bia"))
+        note = deck.notes()["Bia_1"]
+        moved = note.cards()[1].id
+        col.set_deck([moved], col.decks.id("Favorites"))
+
+        assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 1}
+        assert sm.remove_student_data(col, {"Bia"}) == 1
+
+        assert [card.id for card in col.get_note(note.id).cards()] == [moved]
+        assert set(deck.notes()) == {"Ana_1"}
+
     def test_note_types_missing_from_the_settings(self, col, connect, students):
         students("Ana", "Bia")
         deck = connect()

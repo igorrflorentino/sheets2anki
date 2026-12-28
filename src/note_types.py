@@ -6,9 +6,15 @@ Losing track of one means recreating its notes and with them the review history.
 """
 
 import copy
+import itertools
+import re
+from collections.abc import Callable
 from typing import Any
 
 from . import naming
+from .anki_ops import add_on_note_type_ids
+from .anki_ops import forget_undo_history
+from .config_manager import get_ai_assistance_config
 from .config_manager import get_deck_id
 from .config_manager import get_disconnected_decks
 from .config_manager import get_global_student_config
@@ -23,6 +29,18 @@ from .templates_and_definitions import create_card_template
 
 # (student, kind); the student is None for a note type that does not name one.
 Owner = tuple[str | None, str]
+
+# The end of a note type's name. Anki adds one of the signs to a name it has already.
+_KIND = re.compile(rf" - ({'|'.join(naming.KINDS)})(?:\++|(?:-[0-9a-f]{{5}})+)?$")
+# What the front of the add-on's cards has in every version, and the names Anki shows for
+# them in a note type
+_FRONT_SIGN = ">CONTEXT</h2>"
+_CARD_NAMES = {naming.BASIC: "Card 1", naming.REVERSE: "Card 1", naming.CLOZE: "Cloze"}
+# Where every version has the API key, in cards that work without the add-on
+_API_KEY = re.compile(
+    r"(var (?:AI_)?CONFIG = \{\s*service: .*\n\s*model: .*\n\s*apiKey: )"
+    r"""("(?:[^"\\\n]|\\.)+"|'(?:[^'\\\n]|\\.)+')"""
+)
 
 
 def known_students() -> list[str]:
@@ -71,8 +89,11 @@ class DeckNoteTypes:
         deck_info = get_remote_decks()[deck_key]
         self._deck = deck_info["remote_deck_name"]
         self._foreign = note_types_of_other_decks(deck_key)
-        self.registered = {int(i) for i in deck_info["note_types"]}
         self.owners = note_type_owners(deck_info)
+        # Older versions also registered note types of the user's own, if they had cards
+        # in the local deck.
+        registered = {int(i) for i in deck_info["note_types"]}
+        self.registered = registered & add_on_note_type_ids(col) | set(self.owners)
         self._cache: dict[Owner, dict[str, Any]] = {}
         for note_type_id, owner in self.owners.items():
             note_type = col.models.get(note_type_id)
@@ -89,27 +110,28 @@ class DeckNoteTypes:
         """Note types registered only for other decks."""
         return self._foreign - self.registered
 
-    def adopt_by_name(self) -> None:
+    def adopt_by_name(self, is_ours: Callable[[list[int]], bool]) -> None:
         """
         Registers note types that exist in Anki but are missing from ``meta.json``.
 
         This is what saves the review history after the file was lost or restored from
         an old backup.
-        """
-        for student in known_students():
-            for kind in naming.KINDS:
-                if (student, kind) not in self._cache:
-                    self._find_by_name(student, kind)
 
-    def _find_by_name(self, student: str, kind: str) -> dict[str, Any] | None:
-        name = naming.note_type_name(self._deck, student, kind)
-        note_type: dict[str, Any] | None = self._col.models.by_name(name)
-        # Anki ignores case here, so this may be the note type of another student, or
-        # that of another spreadsheet with the same title.
-        if note_type is None or note_type["id"] in self.registered | self._foreign:
-            return None
-        self._remember(student, kind, note_type)
-        return note_type
+        Args:
+            is_ours: Looks at the notes of these note types. Their name is no proof:
+                another spreadsheet with the same title may have been connected before.
+        """
+        known = itertools.product(known_students(), naming.KINDS)
+        found: dict[int, tuple[str, str]] = {}
+        for owner in (owner for owner in known if owner not in self._cache):
+            name = naming.note_type_name(self._deck, *owner)
+            note_type_id = self._col.models.id_for_name(name)
+            # Anki ignores case here, so this may be the note type of another student.
+            if note_type_id and note_type_id not in self.registered | self._foreign:
+                found.setdefault(int(note_type_id), owner)
+        if found and is_ours(list(found)):
+            for note_type_id, (student, kind) in found.items():
+                self._remember(student, kind, self._col.models.get(note_type_id))
 
     def _remember(self, student: str, kind: str, note_type: dict[str, Any]) -> None:
         note_type_id = int(note_type["id"])
@@ -123,8 +145,7 @@ class DeckNoteTypes:
 
     def get(self, student: str, kind: str) -> dict[str, Any]:
         """Returns the note type for a student and kind."""
-        found = self._cache.get((student, kind)) or self._find_by_name(student, kind)
-        if found:
+        if found := self._cache.get((student, kind)):
             return found
         name = naming.note_type_name(self._deck, student, kind)
         note_type = create_model(self._col, name, kind)
@@ -140,7 +161,7 @@ def create_model(col: Any, name: str, kind: str) -> dict[str, Any]:
         note_type["type"] = 1
     for field_name in NOTE_FIELDS:
         col.models.add_field(note_type, col.models.new_field(field_name))
-    template = col.models.new_template("Cloze" if is_cloze else "Card 1")
+    template = col.models.new_template(_CARD_NAMES[kind])
     template.update(
         create_card_template(is_cloze=is_cloze, is_reverse=kind == naming.REVERSE)
     )
@@ -194,9 +215,18 @@ def _kind_by_name(name: str) -> str | None:
     Returns the kind of a note type that is not registered, for example of a deck
     disconnected long ago. A copy the user made has another ending and is left alone.
     """
-    if not name.startswith(naming.PREFIX):
-        return None
-    return next((kind for kind in naming.KINDS if name.endswith(f" - {kind}")), None)
+    found = _KIND.search(name) if name.startswith(naming.PREFIX) else None
+    return found[1] if found else None
+
+
+def note_type_kinds(col: Any) -> dict[int, str]:
+    """Returns the kind of every note type in Anki that belongs to the add-on."""
+    registered = _registered_kinds()
+    kinds = {
+        int(entry.id): registered.get(int(entry.id)) or _kind_by_name(entry.name)
+        for entry in col.models.all_names_and_ids()
+    }
+    return {note_type_id: kind for note_type_id, kind in kinds.items() if kind}
 
 
 def _missing_fields(note_type: dict[str, Any]) -> list[str]:
@@ -204,14 +234,69 @@ def _missing_fields(note_type: dict[str, Any]) -> list[str]:
     return [name for name in NOTE_FIELDS if name not in existing]
 
 
-def _refresh_template(note_type: dict[str, Any], wanted: dict[str, str]) -> bool:
-    # Only the add-on's own card. Further cards were added by the user, and Anki rejects
-    # two cards with the same front.
-    current = note_type["tmpls"][0]
-    if all(current[side].strip() == wanted[side].strip() for side in wanted):
+def _own_card_type(note_type: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    """
+    Returns the card type of the add-on, or None if the user replaced it.
+
+    The user can add others and put them in any order. In Anki, a new one starts as a
+    copy of the one on the screen, so several may look like ours. Its name is another.
+    """
+    card_types: list[dict[str, Any]] = note_type["tmpls"]
+    if len(card_types) == 1:
+        return card_types[0]
+    own = [c for c in card_types if _FRONT_SIGN in c["qfmt"]]
+    return next(
+        (c for c in own if c["name"] == _CARD_NAMES[kind]), own[0] if own else None
+    )
+
+
+def _refresh_template(
+    note_type: dict[str, Any], kind: str, wanted: dict[str, str]
+) -> bool:
+    current = _own_card_type(note_type, kind)
+    if current is None or all(
+        current[side].strip() == wanted[side].strip() for side in wanted
+    ):
         return False
     current.update(wanted)
     return True
+
+
+def card_types_with_api_key(col: Any) -> list[str]:
+    """Returns the names of all card types in Anki that contain an API key."""
+    return [
+        f"{note_type['name']}: {card_type['name']}"
+        for note_type in col.models.all()
+        for card_type in note_type["tmpls"]
+        if any(_API_KEY.search(card_type[side]) for side in ("qfmt", "afmt"))
+    ]
+
+
+def _remove_api_keys(col: Any) -> list[str]:
+    """
+    Removes the API key from the card types that were not brought up to date.
+
+    They are copies the user made of a note type or a card type of the add-on, and those
+    the add-on could not change. Nothing else in them is touched.
+
+    Returns:
+        What went wrong.
+    """
+    problems = []
+    for entry in col.models.all_names_and_ids():
+        note_type = copy.deepcopy(col.models.get(entry.id))
+        found = 0
+        for card_type in note_type["tmpls"]:
+            for side in ("qfmt", "afmt"):
+                card_type[side], count = _API_KEY.subn(r'\1""', card_type[side])
+                found += count
+        if not found:
+            continue
+        try:
+            col.models.update_dict(note_type)
+        except Exception as e:
+            problems.append(f"{entry.name}: still contains your API key. {e}")
+    return problems
 
 
 def update_existing_note_type_templates(
@@ -220,6 +305,8 @@ def update_existing_note_type_templates(
     """
     Brings the fields and card templates of all add-on note types up to date.
 
+    When the cards do not need the API key (any more), it is removed from all of them.
+
     Args:
         may_add_fields: False to leave note types alone that lack a field. Adding one
             makes the next synchronization with AnkiWeb a one-way synchronization.
@@ -227,33 +314,36 @@ def update_existing_note_type_templates(
     Returns:
         ``(number_updated, problems)``. One broken note type does not stop the others.
     """
-    kinds = _registered_kinds()
     templates = {
         kind: create_card_template(
             is_cloze=kind == naming.CLOZE, is_reverse=kind == naming.REVERSE
         )
         for kind in naming.KINDS
     }
+    ai = get_ai_assistance_config()
+    must_remove_key = not (ai["enabled"] and ai["mobile_enabled"])
+    had_key = must_remove_key and bool(card_types_with_api_key(col))
     updated = 0
     problems = []
-    for entry in col.models.all_names_and_ids():
-        kind = kinds.get(int(entry.id)) or _kind_by_name(entry.name)
-        if kind is None:
-            continue
+    for note_type_id, kind in note_type_kinds(col).items():
         # A copy, because Anki caches the original: a failed save must not leave it
         # looking as if it were up to date.
-        note_type = copy.deepcopy(col.models.get(entry.id))
+        note_type = copy.deepcopy(col.models.get(note_type_id))
+        name = note_type["name"]
         missing = _missing_fields(note_type)
         if missing and not may_add_fields:
-            problems.append(f"{entry.name}: lacks {', '.join(missing)}")
+            problems.append(f"{name}: lacks {', '.join(missing)}")
             continue
         try:
-            for name in missing:
-                col.models.add_field(note_type, col.models.new_field(name))
-            if _refresh_template(note_type, templates[kind]) or missing:
+            for field in missing:
+                col.models.add_field(note_type, col.models.new_field(field))
+            if _refresh_template(note_type, kind, templates[kind]) or missing:
                 col.models.update_dict(note_type)
                 updated += 1
         except Exception as e:
-            add_debug_message(f"Error updating '{entry.name}': {e}", "TEMPLATES")
-            problems.append(f"{entry.name}: {e}")
+            add_debug_message(f"Error updating '{name}': {e}", "TEMPLATES")
+            problems.append(f"{name}: {e}")
+    if had_key:
+        problems += _remove_api_keys(col)
+        forget_undo_history(col)  # "Undo" would bring it back.
     return updated, problems

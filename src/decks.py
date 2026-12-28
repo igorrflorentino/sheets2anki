@@ -16,6 +16,8 @@ from .config_manager import update_deck_info
 from .debug import add_debug_message
 from .note_types import note_types_of_other_decks
 from .note_types import rename_deck_in_note_types
+from .options_groups import rename_options_group
+from .remote_deck import RemoteDeck
 from .sheet_url import get_spreadsheet_id_from_url
 
 
@@ -81,18 +83,29 @@ def get_subdeck_name(
 # =============================================================================
 
 
+def current_name(col: Any, deck_info: dict[str, Any]) -> str:
+    """Returns the name a local deck has in Anki, or the last one if it was deleted."""
+    deck = anki_ops.own_deck(col, deck_info.get("local_deck_id"))
+    return str(deck["name"] if deck else deck_info["local_deck_name"])
+
+
 def own_area(col: Any, deck_key: str) -> list[int]:
     """
     Returns the local deck of a spreadsheet and its subdecks.
 
-    Leaves out the decks of other spreadsheets that the user placed below it.
+    Leaves out what the user placed below it: the decks of other spreadsheets, and Anki's
+    Default deck.
     """
     remote_decks = get_remote_decks()
     own_id = int(remote_decks[deck_key].get("local_deck_id") or 0)
     area = anki_ops.deck_tree_ids(col, own_id)
-    for key, info in remote_decks.items():
-        other = anki_ops.deck_tree_ids(col, info.get("local_deck_id"))
-        if key != deck_key and own_id not in other:
+    others = [
+        anki_ops.deck_tree_ids(col, info.get("local_deck_id"))
+        for key, info in remote_decks.items()
+        if key != deck_key
+    ]
+    for other in (*others, anki_ops.default_deck_tree_ids(col)):
+        if own_id not in other:
             area = [did for did in area if did not in other]
     return area
 
@@ -107,13 +120,23 @@ def _claimed_deck_ids(deck_key: str) -> set[int]:
     }
 
 
-def _can_adopt(col: Any, deck: dict[str, Any], deck_key: str, remote_name: str) -> bool:
+def _can_adopt(
+    col: Any,
+    deck: dict[str, Any],
+    deck_key: str,
+    remote_name: str,
+    remote_deck: RemoteDeck | None = None,
+) -> bool:
     """
     Checks whether an existing deck may become the local deck of a spreadsheet.
 
-    That is the case if it is empty, or holds nothing but notes the add-on created for a
-    spreadsheet of this name. A deck with the user's own cards must never be taken over
-    just because it has the same name.
+    That is the case if it is empty, or holds nothing but notes the add-on created for
+    this spreadsheet. A deck with the user's own cards, or those of another spreadsheet,
+    must never be taken over just because it has the same name.
+
+    Args:
+        remote_deck: The content of the spreadsheet. Without it, notes created for any
+            spreadsheet of this name will do.
     """
     tree = anki_ops.deck_tree_ids(col, deck["id"])
     if not tree or deck["dyn"] or _claimed_deck_ids(deck_key) & set(tree):
@@ -124,11 +147,16 @@ def _can_adopt(col: Any, deck: dict[str, Any], deck_key: str, remote_name: str) 
         ours = naming.parse_note_type_name(name, remote_name)
         if ours is None or note_type_id in foreign:
             return False
-    return True
+    if remote_deck is None:
+        return True
+    notes = anki_ops.note_ids_in_decks(col, tree)
+    return remote_deck.is_source_of(
+        anki_ops.field_values(col, notes, cols.identifier, cols.question)
+    )
 
 
 def _choose_local_deck(
-    col: Any, remote_name: str, deck_key: str
+    col: Any, remote_name: str, deck_key: str, remote_deck: RemoteDeck | None
 ) -> tuple[str, dict[str, Any] | None]:
     """
     Finds a name for the local deck of a spreadsheet.
@@ -140,21 +168,26 @@ def _choose_local_deck(
     base = naming.local_deck_name(remote_name)
     name, number = base, 1
     while (existing := col.decks.by_name(name)) is not None:
-        if _can_adopt(col, existing, deck_key, remote_name):
+        if _can_adopt(col, existing, deck_key, remote_name, remote_deck):
             return existing["name"], existing
         number += 1
         name = f"{base}_{number}"
     return name, None
 
 
-def create_local_deck(col: Any, remote_name: str, deck_key: str) -> tuple[int, str]:
+def create_local_deck(
+    col: Any, remote_name: str, deck_key: str, remote_deck: RemoteDeck | None = None
+) -> tuple[int, str]:
     """
     Creates the local deck for a spreadsheet, or adopts the one it had before.
+
+    Args:
+        remote_deck: See ``_can_adopt``.
 
     Returns:
         ``(deck_id, deck_name)``
     """
-    name, existing = _choose_local_deck(col, remote_name, deck_key)
+    name, existing = _choose_local_deck(col, remote_name, deck_key, remote_deck)
     if existing:
         return int(existing["id"]), name
     deck_id = int(col.decks.id(name))
@@ -170,7 +203,9 @@ def _remembered_deck(col: Any, deck_key: str) -> dict[str, Any] | None:
     return deck
 
 
-def preview_local_deck(col: Any, url: str, title: str) -> tuple[str, bool]:
+def preview_local_deck(
+    col: Any, url: str, title: str, remote_deck: RemoteDeck | None = None
+) -> tuple[str, bool]:
     """
     Tells which local deck ``connect_deck`` would use, without changing anything.
 
@@ -181,11 +216,13 @@ def preview_local_deck(col: Any, url: str, title: str) -> tuple[str, bool]:
     if deck := _remembered_deck(col, key):
         return deck["name"], True
     remote_name = resolve_remote_name_conflict(url, title)
-    name, existing = _choose_local_deck(col, remote_name, key)
+    name, existing = _choose_local_deck(col, remote_name, key, remote_deck)
     return name, existing is not None
 
 
-def connect_deck(col: Any, url: str, title: str, **extra: Any) -> dict[str, Any]:
+def connect_deck(
+    col: Any, url: str, title: str, remote_deck: RemoteDeck | None = None, **extra: Any
+) -> dict[str, Any]:
     """
     Connects a spreadsheet and prepares its local deck.
 
@@ -194,35 +231,40 @@ def connect_deck(col: Any, url: str, title: str, **extra: Any) -> dict[str, Any]
 
     Args:
         title: Name for the remote deck, made unique if another deck has it.
+        remote_deck: See ``_can_adopt``.
         extra: Further fields for ``create_deck_info``.
 
     Returns:
         The stored deck information.
     """
     key = get_deck_id(url)
-    deck = _remembered_deck(col, key)
     remote_name = resolve_remote_name_conflict(url, title)
-    if deck is None:
-        deck_id, deck_name = create_local_deck(col, remote_name, key)
-        info = create_deck_info(url, deck_id, deck_name, remote_name, **extra)
-        add_remote_deck(url, info)
-        return info
+    if deck := _remembered_deck(col, key):
+        deck_id, deck_name = int(deck["id"]), deck["name"]
+    else:
+        deck_id, deck_name = create_local_deck(col, remote_name, key, remote_deck)
 
-    before = get_disconnected_decks()[key]
+    # Even if the deck is gone, its note types may have notes in another one.
+    before = get_disconnected_decks().get(key, {})
     old_name = before.get("remote_deck_name") or remote_name
-    extra = {"note_types": before["note_types"], **extra}
-    info = create_deck_info(url, int(deck["id"]), deck["name"], old_name, **extra)
+    kept = {k: before[k] for k in ("note_types", "deletion_declined") if k in before}
+    info = create_deck_info(url, deck_id, deck_name, old_name, **kept, **extra)
     add_remote_deck(url, info)
     if old_name != remote_name:
         _rename_remote_deck(col, url, remote_name)
     return get_remote_decks()[key]
 
 
-def ensure_local_deck(col: Any, deck_key: str) -> tuple[int, str, bool]:
+def ensure_local_deck(
+    col: Any, deck_key: str, remote_deck: RemoteDeck | None = None
+) -> tuple[int, str, bool]:
     """
     Returns the local deck of a connected spreadsheet, recreating it if it was deleted.
 
     A deck the user renamed or moved is still the same deck: it is found by id.
+
+    Args:
+        remote_deck: See ``_can_adopt``.
 
     Returns:
         ``(deck_id, deck_name, was_recreated)``
@@ -234,7 +276,8 @@ def ensure_local_deck(col: Any, deck_key: str) -> tuple[int, str, bool]:
             update_deck_info(deck_key, local_deck_name=deck["name"])
         return int(deck["id"]), deck["name"], False
 
-    deck_id, name = create_local_deck(col, info["remote_deck_name"], deck_key)
+    remote_name = info["remote_deck_name"]
+    deck_id, name = create_local_deck(col, remote_name, deck_key, remote_deck)
     update_deck_info(deck_key, local_deck_id=deck_id, local_deck_name=name)
     add_debug_msg(f"Local deck recreated: '{name}' ({deck_id})")
     return deck_id, name, True
@@ -280,13 +323,25 @@ def apply_remote_title(col: Any, url: str, title: str | None) -> tuple[str, str]
     """
     if not title:
         return None
-    old = get_remote_decks()[get_deck_id(url)]["remote_deck_name"]
-    # A stored "Title #conflict1" already stands for this title.
-    if re.fullmatch(re.escape(title) + r"( #conflict\d+)?", old):
-        return None
+    info = get_remote_decks()[get_deck_id(url)]
+    old = info["remote_deck_name"]
+    # "Title #conflict1" becomes "Title" once no other spreadsheet has that name.
     new = resolve_remote_name_conflict(url, title)
+    if old in (title, new):
+        return None
+    if re.fullmatch(re.escape(title) + r" #conflict\d+", old) and _is_taken(
+        col, info, naming.local_deck_name(new)
+    ):
+        # The deck of a spreadsheet that was disconnected still has the name.
+        return None
     _rename_remote_deck(col, url, new)
     return old, new
+
+
+def _is_taken(col: Any, info: dict[str, Any], deck_name: str) -> bool:
+    """Checks whether a deck other than the local deck has this name."""
+    deck = col.decks.by_name(deck_name)
+    return deck is not None and int(deck["id"]) != int(info.get("local_deck_id") or 0)
 
 
 def _rename_remote_deck(col: Any, url: str, new: str) -> None:
@@ -294,7 +349,7 @@ def _rename_remote_deck(col: Any, url: str, new: str) -> None:
     info = get_remote_decks()[key]
     old = info["remote_deck_name"]
     rename_deck_in_note_types(col, url, old, new)
-    _rename_options_group(col, old, new)
+    rename_options_group(col, old, new, is_shared=_is_name_of_another(key, old))
     update_deck_info(key, remote_deck_name=new)
     ensure_deck_configurations_consistency()
     _rename_local_deck(col, key, info, old, new)
@@ -308,22 +363,18 @@ def _rename_local_deck(
     target = naming.local_deck_name(new)
     if deck is None or deck["name"] != naming.local_deck_name(old):
         return
-    taken = col.decks.by_name(target)
-    if taken is not None and int(taken["id"]) != int(deck["id"]):
+    if _is_taken(col, info, target):
         add_debug_msg(f"Keeping '{deck['name']}': '{target}' already exists")
         return
     col.decks.rename(deck, target)
     update_deck_info(key, local_deck_name=col.decks.name(deck["id"]))
 
 
-def _rename_options_group(col: Any, old: str, new: str) -> None:
-    """Renames the deck's own options group, keeping the user's changes to it."""
-    old_name = naming.options_group_name("individual", old)
-    new_name = naming.options_group_name("individual", new)
-    groups = {group["name"]: group for group in col.decks.all_config()}
-    # Only the group this add-on created for the deck. Whatever preset the user chose
-    # for it keeps its name.
-    if old_name in groups and new_name not in groups:
-        group = groups[old_name]
-        group["name"] = new_name
-        col.decks.update_config(group)
+def _is_name_of_another(deck_key: str, remote_name: str) -> bool:
+    """Checks whether another spreadsheet, connected or not, has this remote name."""
+    return any(
+        info.get("remote_deck_name") == remote_name
+        for decks in (get_remote_decks(), get_disconnected_decks())
+        for key, info in decks.items()
+        if key != deck_key
+    )

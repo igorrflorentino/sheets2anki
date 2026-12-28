@@ -59,6 +59,24 @@ def test_secrets_are_hidden(log, enabled):
     assert "SECRET" not in text
 
 
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://docs.google.com/spreadsheets/d/ABCDsecret_id-1/edit#gid=0",
+        "https://docs.google.com/spreadsheets/u/0/d/ABCDsecret_id-1/edit",
+        "https://docs.google.com/a/school.com/spreadsheets/u/12/d/ABCDsecret_id-1",
+        # Regression: these were written in full.
+        "https://docs.google.com/spreadsheets/d/e/ABCDsecret_id-1/pubhtml",
+        "https://script.google.com/macros/s/ABCDsecret_id-1/exec",
+        "https://script.google.com/a/macros/school.com/s/ABCDsecret_id-1/exec",
+    ],
+)
+def test_links_are_shortened(link):
+    assert debug.redact(f"Error: '{link}'.") == "Error: '{}'.".format(
+        link.replace("ABCDsecret_id-1", "ABCD…")
+    )
+
+
 def test_a_damaged_configuration_only_turns_logging_off(addon_dir):
     (addon_dir / "meta.json").write_text("{damaged", encoding="utf-8")
 

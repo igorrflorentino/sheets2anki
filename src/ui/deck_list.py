@@ -1,10 +1,13 @@
 """List of the connected decks, for dialogs in which the user selects some of them."""
 
+import html
 from collections.abc import Iterable
 from typing import Any
 
 from .. import anki_ops
 from ..compat import AlignCenter
+from ..compat import CheckBoxContents
+from ..compat import ElideMiddle
 from ..compat import QCheckBox
 from ..compat import QFrame
 from ..compat import QGroupBox
@@ -13,15 +16,43 @@ from ..compat import QLabel
 from ..compat import QPushButton
 from ..compat import QScrollArea
 from ..compat import QSizePolicy
+from ..compat import QStyleOptionButton
 from ..compat import QVBoxLayout
 from ..compat import QWidget
 from ..compat import copy_text
 from ..compat import mw
+from ..compat import not_none
 from ..compat import pyqtSignal
 from ..config_manager import get_remote_decks
-from ..note_sync import shorten
+from ..decks import current_name
+from ..decks import own_area
 
-_MAX_NAME = 40
+
+class _NameCheckBox(QCheckBox):
+    """
+    A checkbox with the name of a deck. If there is no room for all of it, the middle is
+    left out: long names often differ only at their end.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self._name = name
+        self._show(name)
+        # Takes the room that is left, whatever the length of the name: what follows
+        # must stay visible.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def _show(self, text: str) -> None:
+        # Qt would underline the letter after an "&".
+        self.setText(text.replace("&", "&&"))
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        style = not_none(self.style())
+        room = style.subElementRect(CheckBoxContents, option, self).width()
+        self._show(self.fontMetrics().elidedText(self._name, ElideMiddle, room))
 
 
 class DeckList(QWidget):
@@ -154,26 +185,19 @@ class DeckList(QWidget):
 
         remote_name = info.get("remote_deck_name") or key
         url = info["remote_deck_url"]
-        deck = anki_ops.own_deck(mw.col, info.get("local_deck_id"))
-        if deck:
-            cards = anki_ops.card_ids_in_decks(
-                mw.col, anki_ops.deck_tree_ids(mw.col, deck["id"])
-            )
-            text, local_name = f"{len(cards)} card(s)", deck["name"]
+        local_name = current_name(mw.col, info)
+        if deck_ids := own_area(mw.col, key):
+            text = f"{len(anki_ops.card_ids_in_decks(mw.col, deck_ids))} card(s)"
         else:
             text = self._deleted_note
-            local_name = f"{info.get('local_deck_name')} (deleted in Anki)"
+            local_name += " (deleted in Anki)"
 
-        # Qt would underline the letter after an "&".
-        checkbox = QCheckBox(shorten(remote_name, _MAX_NAME).replace("&", "&&"))
-        checkbox.setToolTip(
-            f"Remote deck: {remote_name}\nLocal deck: {local_name}\nURL: {url}"
-        )
+        checkbox = _NameCheckBox(remote_name)
+        details = f"Remote deck: {remote_name}\nLocal deck: {local_name}\nURL: {url}"
+        # Qt would take a name with something like a tag in it for HTML.
+        checkbox.setToolTip(f"<p style='white-space: pre'>{html.escape(details)}</p>")
         checkbox.toggled.connect(self._on_toggled)
         self.checkboxes[key] = checkbox
-        # Takes the room that is left, whatever the length of the name: what follows
-        # must stay visible.
-        checkbox.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(checkbox, 1)
 
         note = QLabel(text)
@@ -212,8 +236,6 @@ class DeckList(QWidget):
         colors = self._colors
         button = QPushButton(text)
         button.setToolTip(tooltip)
-        # Otherwise Enter would press the first of them instead of the dialog's own.
-        button.setAutoDefault(False)
         button.setStyleSheet(f"""
             QPushButton {{
                 background-color: {colors['button_bg']};

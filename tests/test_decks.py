@@ -5,6 +5,7 @@ import pytest
 from src import anki_ops
 from src import config_manager as cm
 from src import decks
+from src.deck_options import apply_automatic_deck_options_system
 from src.decks import connect_deck
 from src.decks import ensure_local_deck
 from src.decks import get_subdeck_name
@@ -12,6 +13,7 @@ from src.decks import get_subdeck_name
 pytestmark = pytest.mark.integration
 
 ROW = ("1", "q", "a", "true", "Ana")
+OTHER_ROW = ("1", "something else", "b", "true", "Ana")
 
 
 @pytest.fixture(autouse=True)
@@ -21,6 +23,10 @@ def ana(students):
 
 def deck_name(col, deck):
     return col.decks.name(deck.deck_id)
+
+
+def options_of(col, deck):
+    return col.decks.config_dict_for_deck_id(deck.deck_id)
 
 
 class TestSubdeckNames:
@@ -155,6 +161,44 @@ class TestReconnecting:
         assert again.deck_id == deck_id
         assert again.sync(ROW).unchanged == 1
 
+    @pytest.mark.parametrize("row, name", [(ROW, "Biology"), (OTHER_ROW, "Biology_2")])
+    def test_a_forgotten_deck_is_adopted_by_its_content(
+        self, col, connect, web, remote_deck, row, name
+    ):
+        # Regression: version 3.0.3 did not remember a disconnected deck. Another
+        # spreadsheet with the same title got it, and deleted the notes in it.
+        first = connect("S1")
+        first.sync(ROW)
+        cm.disconnect_deck(first.url, remember=False)
+        url, content = web.url("S2"), remote_deck(row)
+        expected = f"Sheets2Anki::{name}"
+
+        preview = decks.preview_local_deck(col, url, "Biology", content)
+        info = connect_deck(col, url, "Biology", content)
+
+        assert preview == (expected, row == ROW)
+        assert info["local_deck_name"] == expected
+
+    def test_the_deck_is_gone_but_not_its_notes(self, col, connect, study):
+        # Regression: the note types were forgotten as well, so the notes the user had
+        # moved elsewhere were not recognized. The next sync made a copy of each.
+        deck = connect()
+        deck.sync(ROW)
+        note = deck.notes()["Ana_1"]
+        study(note)
+        cm.disconnect_deck(deck.url)
+        col.set_deck([card.id for card in note.cards()], col.decks.id("Mine"))
+        col.decks.remove([deck_id_of(cm.get_disconnected_decks()["SHEET1"])])
+
+        again = connect(name="Biology 2")
+
+        assert deck_name(col, again) == "Sheets2Anki::Biology 2"
+        assert again.sync(ROW).unchanged == 1
+        assert col.note_count() == 1
+        [name] = again.info["note_types"].values()
+        assert name == note.note_type()["name"]
+        assert name == "Sheets2Anki - Biology 2 - Ana - Basic"
+
 
 def deck_id_of(info):
     return info["local_deck_id"]
@@ -188,6 +232,31 @@ class TestLocalDeck:
         assert ensure_local_deck(col, deck.key)[2] is True
         assert deck.deck_id != 1
 
+    @pytest.mark.parametrize("row, name", [(ROW, "Biology"), (OTHER_ROW, "Biology_2")])
+    def test_a_deck_with_the_same_notes_is_not_doubled(
+        self, col, connect, remote_deck, row, name
+    ):
+        """The local deck was deleted, and another one has its name now."""
+        first, second = connect("S1", "Physics"), connect("S2", "Biology")
+        second.sync(ROW)
+        in_anki = second.deck_id
+        cm.disconnect_deck(second.url, remember=False)
+        col.decks.remove([first.deck_id])
+        cm.update_deck_info(first.key, remote_deck_name="Biology")
+
+        deck_id, *found = ensure_local_deck(col, first.key, remote_deck(row))
+
+        assert found == [f"Sheets2Anki::{name}", True]
+        assert (deck_id == in_anki) == (row == ROW)
+
+    def test_the_name_a_deck_has_now(self, col, connect):
+        deck = connect()
+        col.decks.rename(deck.deck_id, "Renamed")
+        assert decks.current_name(col, deck.info) == "Renamed"
+
+        col.decks.remove([deck.deck_id])
+        assert decks.current_name(col, deck.info) == "Sheets2Anki::Biology"
+
 
 class TestArea:
     def test_decks_of_other_spreadsheets_are_left_out(self, col, connect):
@@ -199,6 +268,22 @@ class TestArea:
 
         assert decks.own_area(col, "S1") == [outer.deck_id, sub]
         assert decks.own_area(col, "S2") == [inner.deck_id, deep]
+
+    def test_the_default_deck_is_left_out(self, col, connect):
+        # Regression: a sync removed "empty" decks below the local deck. Below this one,
+        # it deleted the user's cards.
+        deck = connect()
+        col.decks.reparent([1], deck.deck_id)
+        col.decks.id("Sheets2Anki::Biology::Default::Mine")
+
+        assert decks.own_area(col, deck.key) == [deck.deck_id]
+
+    def test_a_deck_below_the_default_deck(self, col, connect):
+        deck = connect()
+        col.decks.reparent([deck.deck_id], 1)
+        sub = col.decks.id("Default::Biology::Sub")
+
+        assert decks.own_area(col, deck.key) == [deck.deck_id, sub]
 
 
 class TestRenamedSpreadsheet:
@@ -246,6 +331,37 @@ class TestRenamedSpreadsheet:
         assert self.rename(col, second, "Biology") is None
         assert second.info["remote_deck_name"] == "Biology #conflict1"
 
+    def test_a_conflict_suffix_goes_when_the_title_is_free(self, col, connect):
+        # Regression: the suffix stayed for ever.
+        first = connect("S1", "Biology")
+        second = connect("S2", "Biology")
+        second.sync(ROW)
+        self.rename(col, first, "Botany")
+
+        assert self.rename(col, second, "Biology") == (
+            "Biology #conflict1",
+            "Biology",
+        )
+
+        assert deck_name(col, second) == "Sheets2Anki::Biology"
+        assert second.info["local_deck_name"] == "Sheets2Anki::Biology"
+        (name,) = second.info["note_types"].values()
+        assert name == "Sheets2Anki - Biology - Ana - Basic"
+        assert second.sync(ROW).unchanged == 1
+        assert self.rename(col, second, "Biology") is None
+
+    def test_a_conflict_suffix_stays_while_the_old_deck_exists(self, col, connect):
+        first = connect("S1", "Biology")
+        second = connect("S2", "Biology")
+        first.sync(ROW)
+        cm.disconnect_deck(first.url)
+
+        assert self.rename(col, second, "Biology") is None
+
+        col.decks.remove([col.decks.id("Sheets2Anki::Biology")])
+        assert self.rename(col, second, "Biology") is not None
+        assert deck_name(col, second) == "Sheets2Anki::Biology"
+
     def test_a_name_of_the_user_is_kept(self, col, connect):
         deck = connect()
         col.decks.rename(deck.deck_id, "Mine")
@@ -292,6 +408,47 @@ class TestRenamedSpreadsheet:
 
         names = {group["name"] for group in col.decks.all_config()}
         assert {"Sheets2Anki - Bio 2", "Sheets2Anki - Biology"} <= names
+
+    @pytest.mark.parametrize("disconnected", [False, True])
+    def test_an_options_group_two_decks_use(self, col, connect, disconnected):
+        # Regression: the first deck lost its options, and the second one kept the name.
+        cm.set_deck_options_mode("individual")
+        first, second = connect("S1", "Biology"), connect("S2", "Physics")
+        # Older versions did not make names unique.
+        cm.update_deck_info(second.key, remote_deck_name="Biology")
+        apply_automatic_deck_options_system()
+        group = options_of(col, first)
+        group["new"]["perDay"] = 77
+        col.decks.update_config(group)
+        if disconnected:
+            first_id = first.deck_id
+            cm.disconnect_deck(first.url)
+
+        self.rename(col, second, "Chemistry")
+        apply_automatic_deck_options_system()
+
+        own = options_of(col, second)
+        assert (own["name"], own["new"]["perDay"]) == ("Sheets2Anki - Chemistry", 77)
+        deck_id = first_id if disconnected else first.deck_id
+        kept = col.decks.config_dict_for_deck_id(deck_id)
+        assert (kept["name"], kept["id"]) == ("Sheets2Anki - Biology", group["id"])
+
+    def test_a_group_the_user_renamed_is_still_the_decks(self, col, connect):
+        # Regression: the deck got a new group, and lost the options of the user.
+        cm.set_deck_options_mode("individual")
+        deck = connect()
+        apply_automatic_deck_options_system()
+        group = options_of(col, deck)
+        group["name"] = "My settings"
+        col.decks.update_config(group)
+
+        self.rename(col, deck, "Bio 2")
+        apply_automatic_deck_options_system()
+
+        now = options_of(col, deck)
+        assert (now["name"], now["id"]) == ("My settings", group["id"])
+        assert cm.get_options_groups()["Sheets2Anki - Bio 2"] == group["id"]
+        assert "Sheets2Anki - Biology" not in cm.get_options_groups()
 
     def test_the_local_deck_is_gone(self, col, connect):
         deck = connect()

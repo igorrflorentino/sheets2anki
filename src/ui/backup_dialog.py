@@ -36,12 +36,16 @@ from ..compat import QSpinBox
 from ..compat import QVBoxLayout
 from ..compat import QWidget
 from ..compat import ScrollBarAlwaysOff
+from ..compat import TextFormat_RichText
 from ..compat import mw
 from ..compat import safe_exec_dialog
 from ..config_manager import get_auto_backup_config
 from ..config_manager import get_auto_backup_directory
 from ..config_manager import set_auto_backup_config
 from ..debug import add_debug_message
+from ..note_types import card_types_with_api_key
+from ..screen_fit import breakable
+from ..screen_fit import resize_within_screen
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
@@ -58,8 +62,8 @@ class BackupDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Backup & Restore - Sheets2Anki")
-        self.setMinimumSize(700, 750)
-        self.resize(750, 800)
+        self.setMinimumSize(700, 400)
+        resize_within_screen(self, 750, 800)
 
         self._setup_colors()
         self._setup_ui()
@@ -130,6 +134,9 @@ class BackupDialog(QDialog):
         main_layout.addWidget(self._create_bottom_buttons())
 
         self.setLayout(main_layout)
+        # Otherwise Enter in a field would press the first button, and create a backup.
+        # Qt only keeps to a default button that is in the window already.
+        self.save_button.setDefault(True)
 
     def _create_header(self):
         """Creates the header section with gradient background."""
@@ -463,6 +470,7 @@ class BackupDialog(QDialog):
         info_layout.setSpacing(8)
 
         self.backup_status_label = QLabel("Loading backup information...")
+        self.backup_status_label.setTextFormat(TextFormat_RichText)
         self.backup_status_label.setStyleSheet(f"""
             font-size: 12pt;
             color: {self.colors['text']};
@@ -515,9 +523,9 @@ class BackupDialog(QDialog):
         button_layout.setContentsMargins(0, 0, 0, 0)
 
         # Save settings button
-        save_btn = QPushButton("✓ Save")
-        save_btn.setStyleSheet(primary_button_qss(self.colors, "success"))
-        save_btn.clicked.connect(self._save_settings)
+        self.save_button = QPushButton("✓ Save")
+        self.save_button.setStyleSheet(primary_button_qss(self.colors, "success"))
+        self.save_button.clicked.connect(self._save_settings)
 
         button_layout.addStretch()
 
@@ -526,7 +534,7 @@ class BackupDialog(QDialog):
         close_btn.setStyleSheet(secondary_button_qss(self.colors))
         close_btn.clicked.connect(self.accept)
         button_layout.addWidget(close_btn)
-        button_layout.addWidget(save_btn)
+        button_layout.addWidget(self.save_button)
 
         return button_frame
 
@@ -743,14 +751,14 @@ class BackupDialog(QDialog):
         text = f"{'Complete' if has_deck else 'Simple'} backup created successfully!"
         if with_deck and not has_deck:
             text += "\n\nThere are no cards yet, so it contains only the configuration."
+        secrets = "For your security, backups do not contain your API keys."
+        if has_deck and card_types_with_api_key(mw.col):
+            secrets = (
+                "⚠️ Do not share this file: with mobile support turned on, your AI key is "
+                "written into your cards, so it is also in this backup."
+            )
         StyledMessageBox.success(
-            self,
-            "Backup Created",
-            text,
-            detailed_text=(
-                f"Location: {path}\n\n"
-                "For your security, backups do not contain your API keys."
-            ),
+            self, "Backup Created", text, detailed_text=f"Location: {path}\n\n{secrets}"
         )
         self._refresh_backup_status()
 
@@ -774,15 +782,15 @@ class BackupDialog(QDialog):
             destructive=True,
         ):
             return
-        safety_backup = self._run(
+        restored = self._run(
             "Restoring configuration from backup...",
             "Restore Failed",
             lambda: backup_system.restore_settings(path),
         )
-        if safety_backup:
+        if restored:
             self._show_restored(
                 "Settings restored successfully!\n\nNo notes or cards were changed.",
-                safety_backup,
+                restored,
             )
 
     def _restore_full_backup(self):
@@ -795,13 +803,16 @@ class BackupDialog(QDialog):
             detailed_text=(
                 "This operation will:\n"
                 "• Create a safety backup of your current state\n"
-                "• Remove the current 'Sheets2Anki' deck and all its subdecks\n"
-                "• Import the decks from the backup, with the review history they had "
-                "then\n"
+                "• Replace the 'Sheets2Anki' deck, everything below it and the connected "
+                "decks you moved elsewhere with those from the backup, including the "
+                "review history they had then\n"
+                "• Delete the cards the add-on has created since the backup. The next "
+                "synchronization creates them again\n"
                 "• Restore settings from the backup\n"
                 "• Recreate all links between remote and local decks\n\n"
-                "Changes and reviews made since the backup are only in the safety "
-                "backup afterwards."
+                "Cards of your own that are not in the backup stay as they are. Anki's "
+                "'Undo' does not work here: changes and reviews made since the backup are "
+                "only in the safety backup afterwards."
             ),
             yes_text="Restore",
             no_text="Cancel",
@@ -809,19 +820,23 @@ class BackupDialog(QDialog):
         ):
             return
         had_schema_changes = bool(mw and mw.col and mw.col.schema_changed())
-        safety_backup = self._run(
+        restored = self._run(
             "Restoring full backup (configuration + deck data)...\n"
             "This may take a moment.",
             "Restore Failed",
             lambda: backup_system.restore_backup(path),
         )
-        if safety_backup:
-            mw.reset()
-            notice = one_way_sync_notice(had_schema_changes)
-            text = "Backup restored successfully!"
-            self._show_restored(f"{text}\n\n{notice}".strip(), safety_backup)
+        mw.reset()  # Also after a failure: its steps were undone one by one.
+        if restored:
+            parts = ["Backup restored successfully!"]
+            if restored.kept_cards:
+                parts.append(
+                    f"{restored.kept_cards} card(s) that are not in the backup were kept."
+                )
+            parts.append(one_way_sync_notice(had_schema_changes))
+            self._show_restored("\n\n".join(filter(None, parts)), restored)
 
-    def _show_restored(self, text: str, safety_backup: str) -> None:
+    def _show_restored(self, text: str, restored: backup_system.Restored) -> None:
         """Reports a restore, and shows the settings that are in effect now."""
         self._load_current_settings()
         self._refresh_backup_status()
@@ -830,9 +845,10 @@ class BackupDialog(QDialog):
             "Restore Complete",
             text,
             detailed_text=(
-                f"📦 Safety backup saved at:\n{safety_backup}\n\n"
+                f"📦 Safety backup saved at:\n{restored.safety_backup}\n\n"
                 "• The next synchronization applies the settings to your cards\n"
-                "• Backups do not contain API keys, so the current ones were kept"
+                "• Your current API keys were kept. Those in a backup of an older version "
+                "are only used where you had none"
             ),
         )
 
@@ -845,8 +861,9 @@ class BackupDialog(QDialog):
         try:
             summary = backup_system.summarize_backup_folder()
         except OSError as e:
+            reason = html.escape(breakable(str(e)))
             self.backup_status_label.setText(
-                f"❌ The backup directory cannot be used: {html.escape(str(e))}"
+                f"❌ The backup directory cannot be used: {reason}"
             )
             return
         self.backup_status_label.setText("<br>".join(self._status_lines(summary)))

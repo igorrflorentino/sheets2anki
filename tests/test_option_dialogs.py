@@ -95,11 +95,12 @@ class TestAll:
         assert "Settings Not Saved" in dialogs.text
 
     def test_an_unknown_setting(self, col, show, dialog_class):
+        default = chosen(show(dialog_class))
         cm.update_settings(
             timer_position="?", deck_options_mode="?", ankiweb_sync_mode="?"
         )
 
-        assert chosen(show(dialog_class)) == dialog_class.OPTIONS[0].key
+        assert chosen(show(dialog_class)) == default
 
 
 @pytest.mark.parametrize(

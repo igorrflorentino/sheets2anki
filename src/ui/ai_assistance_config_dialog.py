@@ -29,10 +29,13 @@ from ..compat import QTabWidget
 from ..compat import QTextEdit
 from ..compat import QVBoxLayout
 from ..compat import QWidget
+from ..compat import mw
 from ..compat import safe_exec_dialog
 from ..config_manager import AI_SERVICES
 from ..config_manager import get_ai_assistance_config
 from ..config_manager import set_ai_assistance_config
+from ..note_types import card_types_with_api_key
+from ..screen_fit import resize_within_screen
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
@@ -65,14 +68,20 @@ _MOBILE_WARNING = (
     "⚠️ Security warning: phones and AnkiWeb cannot use this add-on, so your API key is "
     "written into the card templates in plain text. They are part of your Anki "
     "collection: the key goes to AnkiWeb, to every device of your account, and into any "
-    "deck you export or share. Anyone who can read the cards can use the key. Turn this "
-    "on only if you accept that, and prefer a key with a low limit that you can replace."
+    "deck you export or share. Anyone who can read the cards can use the key, and so can "
+    "scripts in your spreadsheets and in the decks of others. Turn this on only if you "
+    "accept that, and prefer a key with a low limit that you can replace."
 )
 _KEY_REMOVED = (
     "Your API key was removed from your cards on this computer. Synchronize with AnkiWeb "
     "to remove it from there and from your other devices, too.\n\n"
-    "If you shared or exported decks in the meantime, they still contain the key: "
-    "replace it on the website of the service."
+    "Backups, and decks you exported or shared in the meantime, still contain the key: "
+    "if anyone else has them, replace it on the website of the service."
+)
+_KEY_LEFT = (
+    "⚠️ Your API key could not be removed from these card types:\n{names}\n\n"
+    "Remove it by hand (Tools → Manage Note Types → Cards), or replace the key on the "
+    "website of the service."
 )
 _OTHER_DEVICES = "Synchronize with AnkiWeb to use the buttons on your other devices."
 
@@ -83,8 +92,8 @@ class AIAssistanceConfigDialog(QDialog):
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Configure AI Assistance")
-        self.setMinimumSize(550, 500)
-        self.resize(650, 700)
+        self.setMinimumSize(550, 400)
+        resize_within_screen(self, 650, 700)
         self.config = get_ai_assistance_config()
         self.colors = get_colors()
         self.setStyleSheet(self._stylesheet() + base_dialog_qss(self.colors))
@@ -276,7 +285,6 @@ class AIAssistanceConfigDialog(QDialog):
         self.model_combo = QComboBox()
         self.fetch_button = QPushButton("Fetch Models")
         self.fetch_button.setStyleSheet(primary_button_qss(self.colors))
-        self.fetch_button.setAutoDefault(False)
         self.fetch_button.clicked.connect(self._fetch_models)
         row = QHBoxLayout()
         row.addWidget(self.model_combo, 1)
@@ -304,7 +312,6 @@ class AIAssistanceConfigDialog(QDialog):
             tabs.addTab(tab, button)
         layout.addWidget(tabs)
         reset_button = QPushButton("↻ Reset to Default")
-        reset_button.setAutoDefault(False)
         reset_button.clicked.connect(self._reset_prompts)
         layout.addWidget(reset_button, alignment=AlignLeft)
         return frame
@@ -430,17 +437,19 @@ class AIAssistanceConfigDialog(QDialog):
             )
             return
 
+        self._keys[self._service()] = api_key
         # A default prompt is stored as "", so it follows the language and updates.
         prompts = {
             setting: custom_prompt(defaults, self.prompt_edits[setting].toPlainText())
             for setting, _, defaults, _ in _PROMPTS
         }
         mobile_enabled = self.mobile_checkbox.isChecked()
+        had_key = bool(card_types_with_api_key(mw.col))
         if not set_ai_assistance_config(
             enabled=enabled,
             service=self._service(),
             model=model,
-            api_key=api_key,
+            api_keys={name: key.strip() for name, key in self._keys.items()},
             mobile_enabled=mobile_enabled,
             language=self.language_combo.currentData(),
             **prompts,
@@ -448,18 +457,19 @@ class AIAssistanceConfigDialog(QDialog):
             show_settings_not_saved(self)
             return
 
-        key_was_in_cards = self.config["enabled"] and self.config["mobile_enabled"]
-        key_is_in_cards = enabled and mobile_enabled
-        hint = ""
-        if key_is_in_cards:
-            hint = _OTHER_DEVICES
-        elif key_was_in_cards:
-            hint = _KEY_REMOVED
+        def get_hint() -> str:
+            if enabled and mobile_enabled:
+                return _OTHER_DEVICES
+            left = card_types_with_api_key(mw.col)
+            if left:
+                return _KEY_LEFT.format(names="\n".join(left))
+            return _KEY_REMOVED if had_key else ""
+
         apply_to_cards(
             self,
             "AI Assistance Configuration Saved",
             f"AI buttons are now {'enabled' if enabled else 'disabled'}.",
-            hint,
+            get_hint,
         )
         self.accept()
 

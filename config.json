@@ -14,7 +14,6 @@
         "ai_assistance_enabled": false,
         "ai_assistance_service": "gemini",
         "ai_assistance_model": "",
-        "ai_assistance_api_key": "",
         "ai_assistance_api_keys": {},
         "ai_help_prompt": "",
         "ai_ask_prompt": "",
@@ -33,5 +32,6 @@
         "sync_history": {}
     },
     "decks": {},
-    "disconnected_decks": {}
+    "disconnected_decks": {},
+    "options_groups": {}
 }

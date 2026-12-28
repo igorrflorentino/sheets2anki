@@ -13,15 +13,17 @@ from . import paths
 
 MAX_LOG_BYTES = 5 * 1024 * 1024
 _OLD = ".old"  # added to the name of the log when it gets too long
-# Spreadsheet links are enough to open a shared sheet, so logs only keep their start:
-# users attach these files to public bug reports.
-_SHEET_ID = re.compile(r"(/spreadsheets/d/)([\w-]{4})[\w-]+")
+# Such a link is enough to open a shared spreadsheet, or to run the script of the image
+# processor, so logs only keep its start: users attach these files to public bug reports.
+_LINK_ID = re.compile(
+    r"(/(?:spreadsheets/(?:u/\d+/)?d/(?:e/)?|macros/(?:[^/\s]+/)*?s/))([\w-]{4})[\w-]+"
+)
 _KEY_PARAM = re.compile(r"([?&]key=)[^&\s]+")
 
 
 def redact(message: str) -> str:
-    """Hides spreadsheet ids and API keys in a log message."""
-    message = _SHEET_ID.sub(r"\1\2…", message)
+    """Hides the ids of spreadsheets and scripts, and API keys, in a log message."""
+    message = _LINK_ID.sub(r"\1\2…", message)
     return _KEY_PARAM.sub(r"\1…", message)
 
 

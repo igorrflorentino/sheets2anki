@@ -28,6 +28,8 @@ from ..config_manager import save_global_student_config
 from ..config_manager import unique_names
 from ..debug import add_debug_message
 from ..meta_store import MetaStoreError
+from ..screen_fit import fill_dialog
+from ..screen_fit import resize_within_screen
 from ..student_manager import MISSING_STUDENTS
 from ..student_manager import discover_all_students
 from ..styled_messages import StyledMessageBox
@@ -46,15 +48,13 @@ class GlobalStudentConfigDialog(QDialog):
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Global Student Configuration - Sheets2Anki")
-        self.setMinimumSize(650, 600)
-        self.resize(750, 680)
+        resize_within_screen(self, 750, 680)
         self.colors = get_colors()
         self.setStyleSheet(self._stylesheet() + base_dialog_qss(self.colors))
         config = get_global_student_config()
 
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout()
         layout.setSpacing(15)
-        layout.setContentsMargins(20, 20, 20, 20)
         layout.addWidget(
             make_header(
                 self.colors,
@@ -65,7 +65,7 @@ class GlobalStudentConfigDialog(QDialog):
         )
         layout.addWidget(self._make_options(config))
         layout.addWidget(self._make_students(config), 1)
-        layout.addLayout(self._make_buttons())
+        fill_dialog(self, layout, self._make_buttons())
 
     # =========================================================================
     # INTERFACE
@@ -222,7 +222,6 @@ class GlobalStudentConfigDialog(QDialog):
     ) -> QPushButton:
         button = QPushButton(text)
         button.setStyleSheet(stylesheet)
-        button.setAutoDefault(False)
         button.clicked.connect(lambda _: function())
         return button
 
@@ -241,7 +240,6 @@ class GlobalStudentConfigDialog(QDialog):
         )
         save_button.setDefault(True)
         row = QHBoxLayout()
-        row.setSpacing(10)
         row.addWidget(self.discover_button)
         row.addWidget(add_button)
         row.addStretch()

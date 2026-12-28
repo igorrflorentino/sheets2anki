@@ -29,6 +29,8 @@ from . import naming
 from .compat import mw
 from .decks import own_area
 from .decks import relink_local_decks
+from .note_types import note_type_kinds
+from .templates_and_definitions import identifier
 
 try:
     from .config_manager import DEFAULT_CONFIG
@@ -87,12 +89,19 @@ def _root_tree(col: Any) -> list[int]:
     return anki_ops.deck_tree_ids(col, root["id"]) if root else []
 
 
-def _covered_decks(col: Any, deck_keys: Iterable[str]) -> set[int]:
-    """Returns the root deck and the given connected decks, wherever they are now."""
-    decks = set(_root_tree(col))
+def _covered_cards(col: Any, deck_keys: Iterable[str]) -> set[int]:
+    """
+    Returns the cards a backup is about.
+
+    They are all cards below the root deck and, where the user moved one of these decks
+    somewhere else, the cards the add-on created in it. The others are the user's own.
+    """
+    cards = set(anki_ops.card_ids_in_decks(col, _root_tree(col)))
+    note_types = note_type_kinds(col)
     for deck_key in deck_keys:
-        decks.update(own_area(col, deck_key))
-    return decks
+        area = own_area(col, deck_key)
+        cards.update(anki_ops.card_ids_in_decks(col, area, note_types))
+    return cards
 
 
 def _export_decks(col: Any, deck_keys: Iterable[str], path: Path) -> bool:
@@ -106,7 +115,7 @@ def _export_decks(col: Any, deck_keys: Iterable[str], path: Path) -> bool:
     from anki.collection import CardIdsLimit
     from anki.collection import ExportAnkiPackageOptions
 
-    card_ids = anki_ops.card_ids_in_decks(col, _covered_decks(col, deck_keys))
+    card_ids = _covered_cards(col, deck_keys)
     if not card_ids:
         return False
     col.export_anki_package(
@@ -141,7 +150,7 @@ def _write_backup(
         has_deck = with_deck and _export_decks(col, meta["decks"], deck_path)
         info = {
             "version": FORMAT_VERSION,
-            "created_at": datetime.now().isoformat(),
+            "created_at": datetime.now().astimezone().isoformat(),
             "apkg_included": has_deck,
             "config_only": not with_deck,
         }
@@ -221,18 +230,24 @@ def create_auto_backup() -> str | None:
     if not config["enabled"]:
         return None
     path, _ = create_backup_in_folder(AUTO, config["type"] == "complete")
-    _rotate(Path(path).parent, max(1, int(config["max_files"])))
+    _rotate(Path(path), config["max_files"])
     return path
 
 
-def _rotate(folder: Path, max_files: int) -> None:
-    """Deletes the oldest automatic backups. Manual and safety backups stay."""
-    backups = sorted(
-        folder.glob(f"{_PREFIX}{AUTO}_*.zip"),
+def _rotate(newest: Path, max_files: int) -> None:
+    """
+    Deletes the oldest automatic backups. Manual and safety backups stay.
+
+    Args:
+        newest: The backup that was just made. It stays, too, even if the clock of the
+            computer was wrong before, and the others seem to be newer.
+    """
+    others = sorted(
+        (p for p in newest.parent.glob(f"{_PREFIX}{AUTO}_*.zip") if p != newest),
         key=lambda path: path.stat().st_mtime,
         reverse=True,
     )
-    for path in backups[max_files:]:
+    for path in others[max(0, max_files - 1) :]:
         try:
             path.unlink()
         except OSError as e:
@@ -250,6 +265,27 @@ class Contents:
 
     settings: dict[str, Any]  # went through ``complete_meta``
     has_deck: bool
+    created: float | None  # seconds since 1970, or None if it is not known
+
+
+@contextmanager
+def _open(path: str | Path) -> Iterator[zipfile.ZipFile]:
+    """Opens a backup. If it cannot be read, a ``BackupError`` says so."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            yield archive
+    except OSError as e:
+        raise BackupError(f"The backup file cannot be read: {e}") from e
+    except Exception as e:  # Which one it is depends on the byte that is damaged.
+        raise BackupError("This is not a Sheets2Anki backup, or it is damaged.") from e
+
+
+def _created(info: dict[str, Any]) -> float | None:
+    try:
+        # Older versions did not store the time zone. It is most likely the same.
+        return datetime.fromisoformat(str(info.get("created_at"))).timestamp()
+    except ValueError:
+        return None
 
 
 def read_backup(path: str | Path) -> Contents:
@@ -259,15 +295,10 @@ def read_backup(path: str | Path) -> Contents:
     Raises:
         BackupError: The file is damaged, or no backup at all.
     """
-    try:
-        with zipfile.ZipFile(path) as archive:
-            info = json.loads(archive.read(INFO_FILE))
-            settings = json.loads(archive.read(SETTINGS_FILE))
-            has_deck = DECK_FILE in archive.namelist()
-    except OSError as e:
-        raise BackupError(f"The backup file cannot be read: {e}") from e
-    except (KeyError, ValueError, zipfile.BadZipFile) as e:
-        raise BackupError("This is not a Sheets2Anki backup, or it is damaged.") from e
+    with _open(path) as archive:
+        info = json.loads(archive.read(INFO_FILE))
+        settings = json.loads(archive.read(SETTINGS_FILE))
+        has_deck = DECK_FILE in archive.namelist()
     if not isinstance(info, dict) or not isinstance(settings, dict):
         raise BackupError("This is not a Sheets2Anki backup, or it is damaged.")
     if info.get("version") != FORMAT_VERSION:
@@ -276,7 +307,7 @@ def read_backup(path: str | Path) -> Contents:
         raise BackupError(
             "The backup should contain decks, but they are missing. It is damaged."
         )
-    return Contents(complete_meta(settings), has_deck)
+    return Contents(complete_meta(settings), has_deck, _created(info))
 
 
 @dataclass(frozen=True)
@@ -315,10 +346,10 @@ def _describe(path: Path) -> BackupFile | None:
     if path.suffix != ".zip" or not path.name.startswith("sheets2anki_"):
         return None
     try:
-        with zipfile.ZipFile(path) as archive:
+        with _open(path) as archive:
             names = archive.namelist()
-        status = path.stat()
-    except (OSError, zipfile.BadZipFile):
+            status = path.stat()
+    except BackupError:
         return None
     if INFO_FILE not in names:
         return None
@@ -358,13 +389,29 @@ def format_size(size: float) -> str:
 # =============================================================================
 
 
+@dataclass(frozen=True)
+class Restored:
+    """The result of a restore."""
+
+    safety_backup: str  # path of a backup of the state before
+    kept_cards: int = 0  # cards that stayed although the backup does not have them
+
+
 def _with_current_secrets(settings: dict[str, Any]) -> dict[str, Any]:
-    """Completes the settings of a backup with the API keys, which are not in it."""
+    """
+    Completes the settings of a backup with the present API keys.
+
+    Backups of older versions contain keys. They are only used where there is none now.
+    """
     settings = copy.deepcopy(settings)
     current = get_meta_or_defaults()["config"]
     for name in SECRET_SETTINGS:
-        # Backups of older versions do contain them.
-        settings["config"][name] = settings["config"][name] or current[name]
+        stored = settings["config"][name]
+        settings["config"][name] = (
+            {**stored, **current[name]}  # one key for each service
+            if isinstance(stored, dict)
+            else current[name] or stored
+        )
     return settings
 
 
@@ -393,12 +440,9 @@ def _settings_undone_on_failure() -> Iterator[None]:
         raise
 
 
-def restore_settings(path: str | Path) -> str:
+def restore_settings(path: str | Path) -> Restored:
     """
     Restores the settings and the list of connected decks. Notes are not touched.
-
-    Returns:
-        Path of a backup of the settings as they were before.
 
     Raises:
         Exception: Nothing was changed.
@@ -410,7 +454,7 @@ def restore_settings(path: str | Path) -> str:
         restore_meta(_with_current_secrets(contents.settings))
         relink_local_decks(col)
     _log(f"Settings restored from {path}")
-    return safety_backup
+    return Restored(safety_backup)
 
 
 def _import_decks(col: Any, path: str) -> None:
@@ -426,30 +470,128 @@ def _import_decks(col: Any, path: str) -> None:
         with_scheduling=True,
         with_deck_configs=True,
     )
-    col.import_anki_package(
-        ImportAnkiPackageRequest(package_path=path, options=options)
+    request = ImportAnkiPackageRequest(package_path=path, options=options)
+    try:
+        col.import_anki_package(request)
+    except Exception as e:
+        raise BackupError(
+            f"The decks in the backup cannot be imported. It may be damaged.\n\n{e}"
+        ) from e
+    anki_ops.reread_note_types(col)
+
+
+class _CardsNotInBackup(BackupError):
+    """Cards would be lost that are not in the backup."""
+
+    def __init__(self, card_ids: set[int]) -> None:
+        super().__init__(
+            f"Nothing was restored, because {len(card_ids)} card(s) that are not in the "
+            "backup would be lost."
+        )
+        self.card_ids = card_ids
+
+
+def _origins(col: Any) -> dict[int, tuple[str | int, str, int]]:
+    """
+    Returns what the add-on made its cards from: the spreadsheet, or the deck if it is not
+    connected, the key of the note, and the number of the card in the note.
+
+    Notes without a key are not from a spreadsheet, whatever their note type is.
+    """
+    deck_keys = {
+        deck_id: deck_key
+        for deck_key in get_meta_or_defaults()["decks"]
+        for deck_id in own_area(col, deck_key)
+    }
+    query = (
+        "select c.id, case c.odid when 0 then c.did else c.odid end, c.ord, n.flds"
+        " from cards c join notes n on n.id = c.nid where n.mid = ?"
     )
+    origins: dict[int, tuple[str | int, str, int]] = {}
+    for note_type_id in note_type_kinds(col):
+        fields = [field["name"] for field in col.models.get(note_type_id)["flds"]]
+        if identifier not in fields:
+            continue
+        position = fields.index(identifier)
+        for card_id, deck_id, number, values in col.db.execute(query, note_type_id):
+            key = values.split("\x1f")[position].strip()
+            if key:
+                deck = deck_keys.get(deck_id, deck_id)
+                origins[card_id] = (deck, key, number)
+    return origins
 
 
-def _replace_everything(col: Any, contents: Contents, package: str) -> None:
-    """Replaces decks and settings. Only complete if nothing is raised."""
-    undo_step = col.add_custom_undo_entry("Restore Sheets2Anki backup")
+def _replace_everything(
+    col: Any, contents: Contents, package: str, keep: set[int]
+) -> None:
+    """
+    Replaces decks and settings. Only complete if nothing is raised.
+
+    Args:
+        keep: Cards that are left alone, because they are not in the backup.
+
+    Raises:
+        _CardsNotInBackup: There are more of them.
+    """
     in_backup = contents.settings["decks"]
     connected = [key for key in get_meta_or_defaults()["decks"] if key in in_backup]
-    anki_ops.remove_decks(col, _covered_decks(col, connected))
+    cards = _covered_cards(col, connected)
+    origins = _origins(col)
+    # Anki only restores the review history of a card that does not exist.
+    col.remove_cards_and_orphaned_notes(list(cards - keep))
+    anki_ops.remove_decks(col, _root_tree(col), keep)
     _import_decks(col, package)
-    # One step: undoing only the import would leave the user without any decks.
-    col.merge_undo_entries(undo_step)
     restore_meta(_with_current_secrets(contents.settings))
     relink_local_decks(col, were_imported=True)
 
+    lost = cards - set(col.db.list("select id from cards"))
+    if contents.created is not None:
+        # What the add-on has created since then goes: a restore is often meant to get rid
+        # of it. The id of a card is the time when it was created, in milliseconds.
+        lost -= {card for card in origins if card > contents.created * 1000}
+    if lost:
+        # Decks that were created again, or on another computer, have other ids.
+        restored = set(_origins(col).values())
+        lost = {card for card in lost if origins.get(card) not in restored}
+    if lost:
+        raise _CardsNotInBackup(lost)
 
-def restore_backup(path: str | Path) -> str:
+
+def _replace_what_is_in_backup(col: Any, contents: Contents, package: str) -> int:
     """
-    Restores a complete backup: replaces the decks and the settings.
+    Replaces decks and settings, or changes nothing if something is raised.
+
+    A backup does not always have every card that existed when it was made: older versions
+    left out those that were in a filtered deck, or in a deck outside of the root deck.
+    And the user may have added cards of their own since. All of these stay.
 
     Returns:
-        Path of a complete backup of the state before.
+        Number of cards that stayed.
+    """
+    keep: set[int] = set()
+    try:
+        while True:
+            try:
+                with _settings_undone_on_failure():
+                    col.db.transact(
+                        lambda: _replace_everything(col, contents, package, keep)
+                    )
+                return len(keep)
+            except _CardsNotInBackup as e:
+                # Only the import could tell what is in the package.
+                if e.card_ids <= keep:
+                    raise
+                keep.update(e.card_ids)
+            finally:
+                anki_ops.reread_note_types(col)
+    finally:
+        # "Undo" would only bring back the decks, without the settings they belong to.
+        anki_ops.forget_undo_history(col)
+
+
+def restore_backup(path: str | Path) -> Restored:
+    """
+    Restores a complete backup: replaces the decks and the settings.
 
     Raises:
         Exception: Nothing was changed.
@@ -462,11 +604,9 @@ def restore_backup(path: str | Path) -> str:
             "'Restore Settings' to restore it."
         )
     with tempfile.TemporaryDirectory() as folder:
-        with zipfile.ZipFile(path) as archive:
+        with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
         safety_backup = _create_safety_backup(col, with_deck=True)
-        with _settings_undone_on_failure():
-            # A failure half way through must not leave the user without decks.
-            col.db.transact(lambda: _replace_everything(col, contents, package))
+        kept_cards = _replace_what_is_in_backup(col, contents, package)
     _log(f"Backup restored from {path}")
-    return safety_backup
+    return Restored(safety_backup, kept_cards)

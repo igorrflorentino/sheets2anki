@@ -5,6 +5,8 @@ from aqt.qt import QApplication
 from aqt.qt import QDialog
 from aqt.qt import QLabel
 from aqt.qt import QPushButton
+from aqt.qt import Qt
+from aqt.qt import QTextDocument
 
 from src import config_manager as cm
 from src.compat import DialogAccepted
@@ -20,6 +22,16 @@ def click(dialog, text):
     button = next(b for b in dialog.findChildren(QPushButton) if text in b.text())
     assert button.isEnabled()
     button.click()
+
+
+def tooltip(widget):
+    """Returns the lines of a tooltip, as the user reads them."""
+    text = widget.toolTip()
+    if not Qt.mightBeRichText(text):
+        return text.splitlines()
+    document = QTextDocument()
+    document.setHtml(text)
+    return document.toPlainText().splitlines()
 
 
 def labels(dialog):
@@ -44,12 +56,27 @@ class TestDeckList:
 
         boxes = dialog.deck_list.checkboxes
         assert [box.text() for box in boxes.values()] == ["Biology", "R&&D", "Physics"]
-        assert "Local deck: Sheets2Anki::R&D" in boxes["S2"].toolTip()
-        assert decks[1].url in boxes["S2"].toolTip()
+        assert tooltip(boxes["S2"]) == [
+            "Remote deck: R&D",
+            "Local deck: Sheets2Anki::R&D",
+            f"URL: {decks[1].url}",
+        ]
         assert [text for text in labels(dialog) if "card(s)" in text] == [
             "1 card(s)",
             "0 card(s)",
             "0 card(s)",
+        ]
+
+    def test_a_name_with_a_tag_in_it(self, connect):
+        # Regression: Qt took all of the tooltip for HTML.
+        name = "HTML: <table> &  <b>basics"
+        connect("S1", name)
+
+        dialog = SyncDialog()
+
+        assert tooltip(dialog.deck_list.checkboxes["S1"])[:2] == [
+            f"Remote deck: {name}",
+            f"Local deck: Sheets2Anki::{name}",
         ]
 
     def test_a_deck_deleted_in_anki(self, col, decks, add_basic):
@@ -62,19 +89,33 @@ class TestDeckList:
 
         assert "⚠️ Will be recreated" in labels(sync)
         assert "🗑️ Local deck deleted" in labels(disconnect)
-        assert "(deleted in Anki)" in sync.deck_list.checkboxes["S1"].toolTip()
+        [_, local, _] = tooltip(sync.deck_list.checkboxes["S1"])
+        assert local == "Local deck: Sheets2Anki::Biology (deleted in Anki)"
         assert "1 card(s)" not in labels(sync)
 
-    def test_a_long_name(self, connect):
-        name = "A very long title " * 5
-        connect("S1", name)
+    @pytest.mark.parametrize("dialog_class", [SyncDialog, DisconnectDialog])
+    def test_long_names_can_be_told_apart(self, connect, dialog_class):
+        # Regression: they were cut after 40 characters, and looked the same.
+        title = "Mathematics & Physics for the entrance exam of the university, "
+        for key in ("S1", "S2"):
+            connect(key, f"{title * 2}part {key}")
+        dialog = dialog_class()
+        dialog.show()
 
-        dialog = SyncDialog()
+        boxes = dialog.deck_list.checkboxes
+        for key, box in boxes.items():
+            assert box.text().startswith("Mathematics && Physics")
+            assert "…" in box.text() and box.text().endswith(f"part {key}")
+            assert tooltip(box)[0] == f"Remote deck: {title * 2}part {key}"
+        short = boxes["S1"].text()
+        copy_button = next(
+            b for b in dialog.findChildren(QPushButton) if b.text() == "Copy URL"
+        )
+        assert copy_button.visibleRegion().boundingRect() == copy_button.rect()
 
-        box = dialog.deck_list.checkboxes["S1"]
-
-        assert len(box.text()) == 43 and box.text().endswith("...")
-        assert name.strip() in box.toolTip()
+        dialog.resize(dialog.width() + 300, dialog.height())
+        assert len(boxes["S1"].text()) > len(short) + 20
+        dialog.close()
 
     def test_the_selection_buttons(self, decks):
         dialog = DisconnectDialog()
@@ -178,6 +219,8 @@ class TestDisconnectDialog:
 
         assert show_disconnect_dialog() == (True, [d.url for d in decks], True)
         assert "Disconnect 3 decks and DELETE all local data?" in dialogs.text
+        for deck in decks:
+            assert f"• {deck.info['local_deck_name']}" in dialogs.text
         assert "CANNOT be undone" in dialogs.text
         assert "AnkiWeb" not in dialogs.text
 

@@ -1,5 +1,6 @@
 """What the dialogs with settings do after saving them."""
 
+from collections.abc import Callable
 from typing import Any
 
 from ..compat import mw
@@ -17,20 +18,24 @@ def show_settings_not_saved(parent: Any) -> None:
     )
 
 
-def apply_to_cards(parent: Any, title: str, text: str, hint: str = "") -> None:
+def apply_to_cards(
+    parent: Any, title: str, text: str, get_hint: Callable[[], str] | None = None
+) -> None:
     """
     Brings the cards up to date with the settings, and shows a message.
 
     Args:
         title: Title of the message.
         text: What was saved.
-        hint: What else the user should know.
+        get_hint: Is called when the cards are up to date. Returns what else the user
+            should know, or nothing.
     """
     updated, problems = update_existing_note_type_templates(
         mw.col, may_add_fields=False
     )
     if updated:
         mw.reset()  # the card on the screen may be one of them
+    hint = get_hint() if get_hint else ""
     details = [hint] if hint else []
     if problems:
         details.append(

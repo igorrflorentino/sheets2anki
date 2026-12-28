@@ -137,14 +137,25 @@ class TestMetrics:
             "invalid_note_lines": 1,
             "ignored_ghost_rows": 2,
             "sync_marked_lines": 2,
-            "total_potential_anki_notes": 6,
-            "potential_student_notes": 5,
+            # Regression: the row that is not marked for sync was counted, too.
+            "total_potential_anki_notes": 5,
+            "potential_student_notes": 4,
             "potential_missing_students_notes": 1,
             "unique_students_count": 2,
-            "notes_per_student": {"Ana": 3, "Bia": 2, cols.DEFAULT_STUDENT: 1},
+            "notes_per_student": {"Ana": 2, "Bia": 2, cols.DEFAULT_STUDENT: 1},
         }
         assert deck.duplicate_ids == ["1"]
         assert len(deck.notes) == 4
+
+    def test_students_only_in_rows_that_are_not_synchronized(self):
+        deck = self.build(("1", "q", "a", "false", "Ana"), ("2", "q", "a", "", "Bia"))
+
+        metrics = deck.get_statistics()
+
+        assert metrics["valid_note_lines"] == 2
+        assert metrics["total_potential_anki_notes"] == 0
+        assert metrics["unique_students_count"] == 0
+        assert metrics["notes_per_student"] == {}
 
     def test_only_rows_to_synchronize_get_tags(self):
         deck = self.build(("1", "q", "a", "true"), ("2", "q", "a", "false"))
@@ -157,6 +168,51 @@ class TestMetrics:
         deck.add_note({})
 
         assert deck.get_statistics()["total_table_lines"] == 0
+
+
+class TestSource:
+    """Whether notes in Anki come from a spreadsheet, or from one of the same title."""
+
+    @pytest.fixture
+    def sheet(self, remote_deck):
+        return remote_deck(
+            ["1", "What is  a cell?"],
+            ["2", "The {{c1::nucleus::center}} has <b>DNA</b>"],
+            ["a_b", "x"],
+            ["", "no id"],
+        )
+
+    @pytest.mark.parametrize(
+        "notes",
+        [
+            [],
+            [("Ana_1", "What is a cell?")],
+            # Very old versions used the row id alone.
+            [("1", "What is a cell?"), ("a_b", "x")],
+            # The reverse note of a row with a cloze has it without the markup.
+            [("Ana_2_REV", "The nucleus has <b>DNA</b>")],
+            [("Ana_a_b", "x"), ("[MISSING_STUDENT]_a_b", "x")],
+            # Rows change, and some are deleted.
+            [("Ana_1", "What is a cell?"), ("Ana_2", "changed")],
+            [("Ana_1", "What is a cell?"), ("Ana_9", "deleted")],
+        ],
+    )
+    def test_notes_from_it(self, sheet, notes):
+        assert sheet.is_source_of(notes)
+        assert sheet.is_source_of(iter(notes))
+
+    @pytest.mark.parametrize(
+        "notes",
+        [
+            [("Ana_1", "What is an atom?")],
+            [("Ana_2", "What is a cell?")],
+            [("Ana_9", "What is a cell?")],
+            [("", "no id")],
+            [("Ana_1", "What is a cell?"), ("Ana_2", "x"), ("Ana_3", "y")],
+        ],
+    )
+    def test_notes_from_elsewhere(self, sheet, notes):
+        assert not sheet.is_source_of(notes)
 
 
 class TestTags:
@@ -236,7 +292,8 @@ def test_the_sample_spreadsheet():
     assert set(data["headers"]) <= set(cols.ALL_AVAILABLE_COLUMNS)
     assert deck.valid_note_lines == len(data["rows"]) == 10
     assert deck.sync_marked_lines == 6
-    assert deck.unique_students == {"John", "Mary", "Peter", "Belle"}
+    # The only row of "Mary" is not marked for sync.
+    assert deck.unique_students == {"John", "Peter", "Belle"}
     # Regression: the last columns of a row were in the wrong place.
     assert {len(row) for row in data["rows"]} == {len(data["headers"])}
     assert all(row[cols.tags_2].isdigit() for row in deck.notes)

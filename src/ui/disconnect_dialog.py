@@ -9,7 +9,11 @@ from ..compat import QHBoxLayout
 from ..compat import QLabel
 from ..compat import QPushButton
 from ..compat import QVBoxLayout
+from ..compat import mw
 from ..compat import safe_exec
+from ..decks import current_name
+from ..screen_fit import fill_dialog
+from ..screen_fit import resize_within_screen
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
@@ -27,15 +31,14 @@ class DisconnectDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Disconnect Remote Decks")
         self.setModal(True)
-        self.setMinimumSize(750, 700)
+        resize_within_screen(self, 750, 700)
         self.colors = get_colors()
         self.setStyleSheet(list_dialog_qss(self.colors) + base_dialog_qss(self.colors))
         self._setup_ui()
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout()
         layout.setSpacing(15)
-        layout.setContentsMargins(20, 20, 20, 20)
         layout.addWidget(
             make_header(
                 self.colors,
@@ -54,23 +57,23 @@ class DisconnectDialog(QDialog):
         self.deck_list.selection_changed.connect(self._update_disconnect_button)
         layout.addWidget(self.deck_list, 1)
 
-        self.delete_local_data_checkbox = self._create_delete_checkbox()
-        layout.addWidget(self.delete_local_data_checkbox)
-
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setStyleSheet(secondary_button_qss(self.colors))
         self.cancel_button.setDefault(True)
         self.cancel_button.clicked.connect(self.reject)
         self.disconnect_button = QPushButton("Disconnect Selected")
         self.disconnect_button.setStyleSheet(primary_button_qss(self.colors, "danger"))
-        self.disconnect_button.setAutoDefault(False)
         self.disconnect_button.clicked.connect(self.accept)
         buttons = QHBoxLayout()
-        buttons.setContentsMargins(0, 10, 0, 0)
         buttons.addStretch()
         buttons.addWidget(self.cancel_button)
         buttons.addWidget(self.disconnect_button)
-        layout.addLayout(buttons)
+
+        self.delete_local_data_checkbox = self._create_delete_checkbox()
+        bottom = QVBoxLayout()
+        bottom.addWidget(self.delete_local_data_checkbox)
+        bottom.addLayout(buttons)
+        fill_dialog(self, layout, bottom)
         self._update_disconnect_button()
 
     def _create_warning(self) -> QFrame:
@@ -139,11 +142,10 @@ class DisconnectDialog(QDialog):
 
     def _confirm(self) -> bool:
         decks = self.deck_list.decks
-        keys = self.deck_list.selected_keys
-        if len(keys) == 1:
-            what = f"deck '{decks[keys[0]].get('local_deck_name')}'"
-        else:
-            what = f"{len(keys)} decks"
+        names = [
+            current_name(mw.col, decks[key]) for key in self.deck_list.selected_keys
+        ]
+        what = f"deck '{names[0]}'" if len(names) == 1 else f"{len(names)} decks"
         delete = self.should_delete_local_data()
         if delete:
             text = f"Disconnect {what} and DELETE all local data?"
@@ -162,6 +164,8 @@ class DisconnectDialog(QDialog):
                 "The local data remains in Anki. If you add the spreadsheet again, it "
                 "continues with the same deck and its review history."
             )
+        if len(names) > 1:
+            details += "\n\nSelected decks:\n" + "\n".join(f"• {n}" for n in names)
         return StyledMessageBox.question(
             self,
             "Confirm Disconnection",

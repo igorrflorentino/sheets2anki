@@ -19,11 +19,19 @@ from .compat import TextFormat_PlainText
 from .compat import not_none
 
 try:
+    from .screen_fit import ShrinkableArea
+    from .screen_fit import breakable
+    from .screen_fit import resize_to_contents
     from .theme import get_colors
 except ImportError:  # pragma: no cover - direct import
+    from screen_fit import ShrinkableArea
+    from screen_fit import breakable
+    from screen_fit import resize_to_contents
     from theme import get_colors
 
 # In pixels
+_MIN_WIDTH = 420
+_MAX_WIDTH = 550
 _MARGIN = 24
 _PADDING = 8
 _MAX_DETAILS_HEIGHT = 260
@@ -66,8 +74,8 @@ class StyledMessageBox(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setMinimumWidth(420)
-        self.setMaximumWidth(550)
+        self.setMinimumWidth(_MIN_WIDTH)
+        self.setMaximumWidth(_MAX_WIDTH)
         self.colors = get_colors()
         self.setStyleSheet(f"""
             QDialog {{ background-color: {self.colors['background']}; }}
@@ -78,12 +86,15 @@ class StyledMessageBox(QDialog):
         layout.setSpacing(0)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._make_header(title, message_type))
-        layout.addWidget(self._make_content(text, detailed_text))
+        layout.addWidget(self._make_content(text, detailed_text), 1)
         layout.addWidget(self._make_buttons(yes_text, no_text, destructive))
+        # Not earlier: Qt only keeps to a default button that is in the window already.
+        self._default.setDefault(True)
         self._default.setFocus()
+        resize_to_contents(self, _MIN_WIDTH)
 
     def _make_label(self, text: str, style: str) -> QLabel:
-        label = QLabel(text)
+        label = QLabel(breakable(text))
         label.setTextFormat(TextFormat_PlainText)
         label.setStyleSheet(style)
         label.setWordWrap(True)
@@ -118,8 +129,7 @@ class StyledMessageBox(QDialog):
         return header
 
     def _make_content(self, text: str, detailed_text: str) -> QWidget:
-        content = QWidget()
-        layout = QVBoxLayout(content)
+        layout = QVBoxLayout()
         layout.setContentsMargins(_MARGIN, _MARGIN, _MARGIN, _MARGIN)
         layout.setSpacing(16)
         style = f"font-size: 14px; color: {self.colors['text_primary']};"
@@ -127,7 +137,8 @@ class StyledMessageBox(QDialog):
 
         if detailed_text:
             layout.addWidget(self._make_details(detailed_text))
-        return content
+        layout.addStretch()
+        return ShrinkableArea(layout)
 
     def _make_details(self, text: str) -> QTextEdit:
         # Not a label: the text can be long, and users copy it for bug reports.
@@ -148,7 +159,7 @@ class StyledMessageBox(QDialog):
         # As high as the text at the smallest width, up to a limit
         details.ensurePolished()
         document = not_none(not_none(details.document()).clone())
-        document.setTextWidth(self.minimumWidth() - 2 * _MARGIN - 2 * _PADDING)
+        document.setTextWidth(_MIN_WIDTH - 2 * _MARGIN - 2 * _PADDING)
         height = int(document.size().height()) + 2 * _PADDING
         details.setFixedHeight(min(height, _MAX_DETAILS_HEIGHT))
         return details
@@ -179,7 +190,6 @@ class StyledMessageBox(QDialog):
             if destructive:
                 default = no  # Enter must not delete anything
         layout.addWidget(yes)
-        default.setDefault(True)
         self._default = default
         return bar
 

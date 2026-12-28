@@ -116,6 +116,61 @@ def test_changes_of_the_user_are_kept(col, connect):
     assert groups(col)[SHARED]["new"]["perDay"] == 99
 
 
+def test_a_group_the_user_renamed_stays_in_use(col, connect, option_of):
+    # Regression: the next sync created another group, with the default limits.
+    connect()
+    apply_automatic_deck_options_system()
+    for name, new_name in ((SHARED, "My settings"), (ROOT, "All my decks")):
+        group = groups(col)[name]
+        group["name"] = new_name
+        col.decks.update_config(group)
+
+    assert apply_automatic_deck_options_system()["success"]
+
+    assert set(groups(col)) == {"Default", "My settings", "All my decks"}
+    assert option_of("Sheets2Anki::Biology") == "My settings"
+    assert option_of("Sheets2Anki") == "All my decks"
+
+
+def test_a_group_the_user_deleted_is_created_again(col, connect, option_of):
+    connect()
+    apply_automatic_deck_options_system()
+    col.decks.remove_config(groups(col)[SHARED]["id"])
+
+    apply_automatic_deck_options_system()
+
+    assert option_of("Sheets2Anki::Biology") == SHARED
+
+
+def test_groups_are_found_by_name_after_an_update(col, connect):
+    """Older versions did not store their ids."""
+    connect()
+    apply_automatic_deck_options_system()
+    before = {name: group["id"] for name, group in groups(col).items()}
+    cm.save_options_groups({})
+
+    apply_automatic_deck_options_system()
+
+    assert {name: group["id"] for name, group in groups(col).items()} == before
+    assert cm.get_options_groups() == {name: before[name] for name in (SHARED, ROOT)}
+
+
+def test_the_root_deck_was_renamed(col, connect, option_of):
+    # Regression: every sync created an empty deck "Sheets2Anki" again.
+    connect()
+    col.decks.rename(col.decks.id_for_name("Sheets2Anki"), "Study")
+
+    result = apply_automatic_deck_options_system()
+
+    assert (result["success"], result["root_deck_updated"]) == (True, False)
+    assert option_of("Study::Biology") == SHARED
+    assert {deck.name for deck in col.decks.all_names_and_ids()} == {
+        "Default",
+        "Study",
+        "Study::Biology",
+    }
+
+
 def test_filtered_decks_have_no_options(col, connect):
     connect()
     filtered = col.decks.new_filtered("Sheets2Anki::Biology::Cram")

@@ -196,7 +196,11 @@ class TestDecks:
         connect()
 
         assert not syncDecks().is_complete
-        assert "❌ Synchronization Failed" in dialogs.texts[0]
+
+        # Regression: the summary said "Completed with Issues".
+        progress, summary = dialogs.texts
+        assert "❌ Synchronization Failed" in progress
+        assert "❌ Synchronization Failed" in summary
 
     def test_an_unexpected_error(self, connect, publish, log, monkeypatch):
         connect()
@@ -252,7 +256,96 @@ class TestDecks:
         assert own_deck(col, deck.deck_id)["name"] == "Sheets2Anki::Biology"
         assert len(deck.notes()) == 1
         assert col.decks.card_count(1, include_subdecks=False) == 1
-        assert "♻️ Recreating deck: 'Sheets2Anki::Biology'" in log
+        assert "♻️ Deck created again: 'Sheets2Anki::Biology'" in log
+
+    def test_a_deleted_deck_whose_download_fails(self, col, connect, web):
+        deck = connect()
+        col.decks.remove([deck.deck_id])
+        web.respond(web.response("<html>Sign in</html>", "text/html"))
+
+        [result] = syncDecks().deck_results
+
+        # Nobody knows yet what belongs in it.
+        assert col.decks.id_for_name("Sheets2Anki::Biology") is None
+        assert (result.deck_name, result.success) == ("Sheets2Anki::Biology", False)
+
+    def test_a_deleted_deck_does_not_continue_with_the_notes_of_another(
+        self, col, connect, publish
+    ):
+        other, deck = connect("SHEET1", "Biology"), connect("SHEET2", "Physics")
+        other.sync(("1", "other", "a"))
+        cm.disconnect_deck(other.url, remember=False)
+        col.decks.remove([deck.deck_id])
+        publish("SHEET2", ("1", "q", "a"), title="Biology")
+
+        assert syncDecks().total_stats.created == 1
+
+        assert deck.info["local_deck_name"] == "Sheets2Anki::Biology_2"
+        assert deck.notes().keys() == {"[MISSING_STUDENT]_1"}
+        assert col.note_count() == 2
+
+    def test_the_name_a_deck_has_now(self, col, connect, web, dialogs, log):
+        # Regression: a deck renamed in Anki had its old name until it was synchronized.
+        deck = connect()
+        col.decks.rename(deck.deck_id, "Renamed")
+        web.respond(web.response("<html>Sign in</html>", "text/html"))
+
+        [result] = syncDecks().deck_results
+
+        assert result.deck_name == "Renamed"
+        assert "📥 Renamed: Downloading data..." in log
+        assert "Biology" not in dialogs.text
+
+    @pytest.mark.parametrize("download_fails", [False, True])
+    def test_the_default_deck_below_a_deck(
+        self, col, connect, publish, web, add_basic, download_fails
+    ):
+        # Regression: Anki shows an error for the deck "Default" itself, but removes its
+        # cards and everything below it. The sync took it for an empty subdeck.
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+        mine = [add_basic("Default"), add_basic("Default::Mine")]
+        col.decks.reparent([1], deck.deck_id)
+        col.decks.id("Sheets2Anki::Biology::Default::Empty")
+        if download_fails:
+            web.respond(web.response("<html>Sign in</html>", "text/html"))
+
+        syncDecks()
+
+        assert {note.id for note in mine} <= set(col.find_notes(""))
+        names = [entry.name for entry in col.decks.all_names_and_ids()]
+        assert "Sheets2Anki::Biology::Default::Empty" in names
+
+    def test_empty_subdecks_of_a_deck_below_the_default_deck(
+        self, col, connect, publish
+    ):
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+        col.decks.reparent([deck.deck_id], 1)
+        col.decks.id("Default::Biology::Old")
+
+        syncDecks()
+
+        assert col.decks.id_for_name("Default::Biology::Old") is None
+        assert len(deck.notes()) == 1
+
+    def test_two_spreadsheets_with_one_title(self, col, connect, publish, study):
+        # Regression: even if both use one deck, only their own notes count.
+        first = connect("SHEET1", "Biology")
+        publish("SHEET1", *[(str(n), f"q{n}", "a") for n in range(5)])
+        syncDecks()
+        cards = [study(note).id for note in first.notes().values()]
+        cm.disconnect_deck(first.url, remember=False)
+
+        second = connect("SHEET2", "Biology")
+        assert second.info["local_deck_name"] == "Sheets2Anki::Biology"
+        publish("SHEET2", *[(str(n), "other", "b") for n in range(3)], title="Biology")
+        report = syncDecks()
+
+        assert report.is_complete and report.total_stats.created == 3
+        assert [col.get_card(card_id).ivl for card_id in cards] == [30] * 5
+        assert col.note_count() == 8
+        assert syncDecks().total_stats.unchanged == 3
 
     def test_syncing_again_changes_nothing(self, connect, publish, study):
         deck = connect()
@@ -434,7 +527,7 @@ class TestFailingSteps:
             raise RuntimeError("boom")
 
         monkeypatch.setattr(sync, "update_existing_note_type_templates", fail)
-        monkeypatch.setattr(sync.anki_ops, "remove_empty_subdecks", fail)
+        monkeypatch.setattr(sync.anki_ops, "remove_empty_decks", fail)
 
         report = syncDecks()
 

@@ -37,7 +37,9 @@ from .debug import clear_debug_messages
 from .debug import initialize_debug_log
 from .deck_options import apply_automatic_deck_options_system
 from .decks import apply_remote_title
+from .decks import current_name
 from .decks import ensure_local_deck
+from .decks import own_area
 from .image_processor import ImageProcessorError
 from .image_processor import process_images
 from .note_sync import NoteSync
@@ -169,7 +171,7 @@ class _Deck:
         info = get_remote_decks()[key]
         self.key = key
         self.url = info["remote_deck_url"]
-        self.name = info["local_deck_name"]
+        self.name = current_name(mw.col, info)
         self.stats = SyncStats()
         self.was_new = False
 
@@ -353,11 +355,11 @@ class _SyncRun:
             self.dialog.set_value(bar_start + _BAR_PER_DECK)
 
     def _sync_notes(self, deck: _Deck, bar_start: int) -> None:
-        _, deck.name, was_recreated = ensure_local_deck(self.col, deck.key)
-        if was_recreated:
-            self._log(f"♻️ Recreating deck: '{deck.name}'")
         self._process_images(deck)
         remote_deck = self._download_deck(deck)
+        _, deck.name, was_recreated = ensure_local_deck(self.col, deck.key, remote_deck)
+        if was_recreated:
+            self._log(f"♻️ Deck created again: '{deck.name}'")
 
         self._log(f"⚙️ {deck.name}: Processing data...")
 
@@ -401,14 +403,13 @@ class _SyncRun:
         )
         self._check_cancelled()
         if renamed := apply_remote_title(self.col, deck.url, title):
-            deck.name = deck.info["local_deck_name"]
             self._log(f"🏷️ {renamed[0]} → {renamed[1]}: Name updated automatically")
         return remote_deck
 
     def _confirm_deletion(self, deck_name: str, count: int, total: int) -> bool:
         return StyledMessageBox.question(
             self.dialog,
-            "Many Notes Would Be Deleted",
+            "Delete Notes?",
             f"{count} of the {total} notes in '{deck_name}' are no longer in the "
             f"spreadsheet.\n\nDelete them, with their review history?",
             detailed_text=(
@@ -432,8 +433,12 @@ class _SyncRun:
 
     def _remove_empty_subdecks(self) -> None:
         self._log("🧹 Cleaning up empty subdecks...")
-        deck_ids = [info.get("local_deck_id") for info in get_remote_decks().values()]
-        anki_ops.remove_empty_subdecks(self.col, deck_ids, keep=deck_ids)
+        remote_decks = get_remote_decks()
+        anki_ops.remove_empty_decks(
+            self.col,
+            [did for deck_key in remote_decks for did in own_area(self.col, deck_key)],
+            keep=[info.get("local_deck_id") for info in remote_decks.values()],
+        )
 
     def _apply_deck_options(self) -> None:
         self._log("⚙️ Configuring deck options...")
@@ -444,15 +449,14 @@ class _SyncRun:
 
     def _result_title(self) -> str:
         report = self.report
-        stats = report.total_stats
         if report.was_cancelled:
             title = "🛑 Synchronization Cancelled"
         elif report.is_complete:
             title = "✅ Synchronization Complete!"
-        elif report.successful_decks or stats.has_changes() or stats.unchanged:
-            title = "⚠️ Synchronization Completed with Issues"
-        else:
+        elif report.has_failed:
             title = "❌ Synchronization Failed"
+        else:
+            title = "⚠️ Synchronization Completed with Issues"
         return (
             f"{title}\nResults: {report.successful_decks}/{report.total_decks} decks "
             f"synchronized without errors."

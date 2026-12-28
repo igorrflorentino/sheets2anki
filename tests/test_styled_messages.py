@@ -1,10 +1,12 @@
 """Message boxes."""
 
 import pytest
+from aqt.qt import QApplication
 from aqt.qt import QLabel
 from aqt.qt import QPushButton
 from aqt.qt import Qt
 from aqt.qt import QTextEdit
+from PyQt6.QtTest import QTest
 
 from src.compat import DialogAccepted
 from src.compat import DialogRejected
@@ -74,8 +76,27 @@ def test_enter_never_destroys_anything(dialogs, destructive, default):
     [dialog] = dialogs.shown
     assert button(dialog, default).isDefault()
     dialog.show()
+    assert dialog.focusWidget() is button(dialog, default)
     button(dialog, "Stay").click()
     assert dialog.result() == DialogRejected
     dialog.show()
     button(dialog, "Go").click()
     assert dialog.result() == DialogAccepted
+
+
+@pytest.mark.parametrize("destructive", [False, True])
+def test_enter_in_the_details_presses_the_default_button(destructive):
+    # Regression: it pressed the other one, "Delete", after a click into the details.
+    dialog = StyledMessageBox(
+        None, "T", "Sure?", "question", "Details", "Go", "Stay", destructive
+    )
+    dialog.show()
+    QApplication.setActiveWindow(dialog)
+    QApplication.processEvents()
+    details = dialog.findChild(QTextEdit)
+
+    details.setFocus(Qt.FocusReason.MouseFocusReason)
+    QTest.keyClick(details, Qt.Key.Key_Return)
+
+    assert not dialog.isVisible()
+    assert dialog.result() == (DialogRejected if destructive else DialogAccepted)

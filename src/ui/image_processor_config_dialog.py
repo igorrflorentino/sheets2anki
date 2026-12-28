@@ -29,6 +29,7 @@ from ..image_processor import ImageProcessorError
 from ..image_processor import check_imgbb_key
 from ..image_processor import check_web_app
 from ..image_processor_script import script_for
+from ..screen_fit import resize_within_screen
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
@@ -38,7 +39,7 @@ from ..theme import secondary_button_qss
 from .after_saving import show_settings_not_saved
 from .secret_input import make_secret_row
 
-_WEB_APP_URL = re.compile(r"https://script\.google\.com/.+/exec")
+_WEB_APP_URL = re.compile(r"https://script\.google\.com/[\w./-]+/exec", re.ASCII)
 _KEY_HELP = (
     "Get your free API key at <a href='https://api.imgbb.com'>api.imgbb.com</a>. Everybody "
     "who knows the link of an image on ImgBB can open it."
@@ -63,8 +64,8 @@ class ImageProcessorConfigDialog(QDialog):
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Configure Image Processor")
-        self.setMinimumSize(700, 550)
-        self.resize(750, 700)
+        self.setMinimumSize(700, 400)
+        resize_within_screen(self, 750, 700)
         self.colors = get_colors()
         self.setStyleSheet(self._stylesheet() + base_dialog_qss(self.colors))
         config = get_image_processor_config()
@@ -151,7 +152,6 @@ class ImageProcessorConfigDialog(QDialog):
     def _make_action(self, text: str, function: Callable[[], None]) -> QPushButton:
         button = QPushButton(text)
         button.setStyleSheet(primary_button_qss(self.colors))
-        button.setAutoDefault(False)
         button.clicked.connect(lambda _: function())
         return button
 

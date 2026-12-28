@@ -7,6 +7,7 @@ their own with the same structure.
 
 from collections.abc import Callable
 from collections.abc import Iterator
+from functools import partial
 from typing import Any
 from typing import NamedTuple
 
@@ -92,11 +93,15 @@ def get_students_to_remove() -> set[str]:
 
 
 class StudentNoteType(NamedTuple):
-    """A note type of one student, with the notes the add-on created for it."""
+    """
+    A note type of one student in one local deck, with the notes the add-on created for
+    it there.
+    """
 
     student: str
     note_type_id: int
     note_ids: list[int]
+    deck_ids: list[int]
 
 
 def _belongs_to(note: Any, student: str) -> bool:
@@ -106,10 +111,11 @@ def _belongs_to(note: Any, student: str) -> bool:
 def _data_of(col: Any, students: set[str]) -> Iterator[StudentNoteType]:
     """Finds the data of students in the local decks of all connected spreadsheets."""
     for deck_key, deck_info in get_remote_decks().items():
-        note_types = DeckNoteTypes(col, deck_info["remote_deck_url"])
-        note_types.adopt_by_name()
         # Notes the user moved out of the deck stay, as they do in every sync.
-        in_area = set(anki_ops.note_ids_in_decks(col, own_area(col, deck_key)))
+        area = own_area(col, deck_key)
+        in_area = set(anki_ops.note_ids_in_decks(col, area))
+        note_types = DeckNoteTypes(col, deck_info["remote_deck_url"])
+        note_types.adopt_by_name(partial(anki_ops.hold_all_notes_of, col, area))
         for note_type_id, (student, _) in note_types.owners.items():
             if student not in students:
                 continue
@@ -119,7 +125,7 @@ def _data_of(col: Any, students: set[str]) -> Iterator[StudentNoteType]:
                 for note_id in sorted(candidates)
                 if _belongs_to(col.get_note(note_id), student)
             ]
-            yield StudentNoteType(student, note_type_id, note_ids)
+            yield StudentNoteType(student, note_type_id, note_ids, area)
 
 
 def count_student_notes(col: Any, students: set[str]) -> dict[str, int]:
@@ -139,15 +145,15 @@ def remove_student_data(col: Any, students: set[str]) -> int:
         Number of notes removed.
     """
     found = list(_data_of(col, students))
-    note_ids = [note_id for data in found for note_id in data.note_ids]
-    if note_ids:
-        col.remove_notes(note_ids)
+    for data in found:
+        anki_ops.remove_notes_from_decks(col, data.note_ids, data.deck_ids)
+    removed = sum(len(data.note_ids) for data in found)
     gone = anki_ops.remove_unused_note_types(col, [data.note_type_id for data in found])
     unregister_note_types(gone)
     remove_students_from_sync_history(students)
     add_debug_message(
-        f"Removed {len(note_ids)} notes and {len(gone)} note types of "
+        f"Removed {removed} notes and {len(gone)} note types of "
         f"{len(students)} student(s)",
         "STUDENT_MANAGER",
     )
-    return len(note_ids)
+    return removed

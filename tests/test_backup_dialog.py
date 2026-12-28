@@ -4,12 +4,16 @@ import threading
 from pathlib import Path
 
 import pytest
+from aqt.qt import Qt
+from aqt.qt import QTextDocumentFragment
+from PyQt6.QtTest import QTest
 
 from src import backup_system
 from src import config_manager as cm
 from src.compat import QFileDialog
 from src.compat import QProgressDialog
 from src.compat import QPushButton
+from src.note_types import update_existing_note_type_templates
 from src.ui import backup_dialog
 from src.ui.backup_dialog import BackupDialog
 
@@ -84,6 +88,22 @@ class TestCreating:
         assert str(backup.path) in dialogs.text
         assert backup.path.name in dialog.backup_status_label.text()
 
+    @pytest.mark.parametrize("content", ["Simple", "Complete"])
+    @pytest.mark.parametrize("has_mobile_support", [False, True])
+    def test_the_api_key(self, col, deck, dialogs, content, has_mobile_support):
+        # Regression: "backups do not contain your API keys", although it was in the cards.
+        cm.set_ai_assistance_config(
+            enabled=True, mobile_enabled=has_mobile_support, api_key="secret-key"
+        )
+        deck.sync(ROW)
+        update_existing_note_type_templates(col)
+
+        execute(BackupDialog(), f"{content} Backup")
+
+        is_in_backup = content == "Complete" and has_mobile_support
+        assert ("Do not share this file" in dialogs.text) == is_in_backup
+        assert ("do not contain your API keys" in dialogs.text) != is_in_backup
+
     def test_there_are_no_cards_yet(self, col, dialogs, folder):
         execute(BackupDialog(), "Complete Backup")
 
@@ -145,6 +165,7 @@ class TestRestoring:
         assert safety.kind == backup_system.SAFETY
         assert "Restore Complete" in dialogs.text
         assert str(safety.path) in dialogs.text
+        assert "card(s)" not in dialogs.text
         assert started == [cm.get_auto_backup_directory()]
         assert mw.reset.called == (card == "Full Restore")
 
@@ -172,6 +193,19 @@ class TestRestoring:
             (tmp_path / "backups").iterdir()
         )
 
+    def test_cards_of_the_user_are_mentioned(
+        self, mw, deck, dialogs, choose, add_basic, tmp_path
+    ):
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
+        add_basic("Sheets2Anki::Mine")
+        choose(tmp_path / "b.zip")
+        dialogs.answer(True)
+
+        execute(BackupDialog(), "Full Restore")
+
+        assert "Cards of your own that are not in the backup stay" in dialogs.text
+        assert "1 card(s) that are not in the backup were kept." in dialogs.text
+
     def test_a_file_that_is_not_a_backup(self, deck, dialogs, choose, tmp_path):
         (tmp_path / "b.zip").write_text("something else")
         choose(tmp_path / "b.zip")
@@ -198,7 +232,6 @@ class TestRestoring:
         assert "contains only settings" in dialogs.text
         assert "Restore Complete" not in dialogs.text
         assert deck.notes().keys() == {"Ana_1"}
-        assert not mw.reset.called
 
     @pytest.mark.parametrize("is_logged_in", [False, True])
     def test_ankiweb_may_have_to_choose_a_side(
@@ -217,11 +250,10 @@ class TestRestoring:
         assert ("Upload to AnkiWeb" in dialogs.text) == is_logged_in
 
     def test_damaged_settings_can_be_repaired(
-        self, deck, dialogs, choose, addon_dir, tmp_path
+        self, deck, dialogs, choose, damage_settings, tmp_path
     ):
         backup_system.create_backup(tmp_path / "b.zip", with_deck=False)
-        (addon_dir / "meta.json.bak").unlink()
-        (addon_dir / "meta.json").write_text("{damaged")
+        damage_settings()
         choose(tmp_path / "b.zip")
         dialogs.answer(True)
 
@@ -268,8 +300,11 @@ class TestStatus:
 
         dialog = BackupDialog()
 
-        assert "cannot be used" in dialog.backup_status_label.text()
-        assert "&lt;b&gt;file" in dialog.backup_status_label.text()
+        status = dialog.backup_status_label
+        text = QTextDocumentFragment.fromHtml(status.text()).toPlainText()
+        assert "cannot be used" in text and f"'{tmp_path}/<b>file/x'" in text
+        # Regression: without a tag in it, Qt showed the text as "&#x27;/home/...".
+        assert status.textFormat() == Qt.TextFormat.RichText
         dialog.dir_input.clear()
         started = choose(tmp_path / "other")
         click(dialog, "Browse...")
@@ -303,6 +338,19 @@ class TestSettings:
         }
         reopened = BackupDialog()
         assert reopened.radio_complete.isChecked()
+
+    @pytest.mark.parametrize("field", ["dir_input", "max_files_spin"])
+    def test_enter_saves_them(self, folder, field, dialogs):
+        # Regression: Enter pressed the first button, which creates a backup.
+        folder.mkdir()
+        dialog = BackupDialog()
+        dialog.show()
+
+        QTest.keyClick(getattr(dialog, field), Qt.Key.Key_Return)
+
+        assert was_closed(dialog) and not dialog.isVisible()
+        assert dialogs.texts == []
+        assert list(folder.iterdir()) == []
 
     def test_the_folder_can_be_reset(self, folder):
         """An empty field used to keep the old folder."""

@@ -23,6 +23,7 @@ from aqt.qt import QComboBox
 from aqt.qt import QCursor
 from aqt.qt import QDialog
 from aqt.qt import QDialogButtonBox
+from aqt.qt import QEvent
 from aqt.qt import QEventLoop
 from aqt.qt import QFileDialog
 from aqt.qt import QFont
@@ -34,6 +35,7 @@ from aqt.qt import QHBoxLayout
 from aqt.qt import QInputDialog
 from aqt.qt import QKeySequence
 from aqt.qt import QLabel
+from aqt.qt import QLayout
 from aqt.qt import QLineEdit
 from aqt.qt import QListWidget
 from aqt.qt import QListWidgetItem
@@ -50,6 +52,8 @@ from aqt.qt import QSize
 from aqt.qt import QSizePolicy
 from aqt.qt import QSpinBox
 from aqt.qt import QSplitter
+from aqt.qt import QStyle
+from aqt.qt import QStyleOptionButton
 from aqt.qt import Qt
 from aqt.qt import QTabWidget
 from aqt.qt import QTextBrowser
@@ -91,6 +95,12 @@ Key_Escape = Qt.Key.Key_Escape
 # Text format constants
 TextFormat_RichText = Qt.TextFormat.RichText
 TextFormat_PlainText = Qt.TextFormat.PlainText
+
+# Focus policy constants
+NoFocus = Qt.FocusPolicy.NoFocus
+
+# Text elide constants
+ElideMiddle = Qt.TextElideMode.ElideMiddle
 
 # Orientation constants
 Horizontal = Qt.Orientation.Horizontal
@@ -158,6 +168,12 @@ Frame_NoFrame = QFrame.Shape.NoFrame
 Frame_Sunken = QFrame.Shadow.Sunken
 Frame_Raised = QFrame.Shadow.Raised
 Frame_Plain = QFrame.Shadow.Plain
+
+# QStyle constants
+CheckBoxContents = QStyle.SubElement.SE_CheckBoxContents
+
+# QEvent constants
+LayoutRequest = QEvent.Type.LayoutRequest
 
 # QFont constants
 Font_Bold = QFont.Weight.Bold

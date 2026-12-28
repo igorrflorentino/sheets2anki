@@ -17,6 +17,7 @@ from aqt.qt import QTextEdit
 from aqt.reviewer import Reviewer
 from aqt.utils import aqt_data_path
 
+from src import config_manager
 from src import menu
 from src.background import OperationCancelled
 from src.meta_store import MetaStoreError
@@ -197,6 +198,24 @@ def test_config_button(mw, js_hook, monkeypatch):
     assert shown == ["Sheets2Anki"]
     # Anything else would make Anki show the settings as text, too.
     assert result is not False
+
+
+def test_the_settings_are_repaired_first(mw, js_hook, addon_dir, damage_settings):
+    """The version before this one had no copy of them."""
+    copy = addon_dir / "user_files" / "meta.json.bak"
+    config_manager.update_settings(timer_position="hidden")
+    copy.unlink()
+
+    menu.set_up("sheets2anki")
+    assert copy.read_text() == (addon_dir / "meta.json").read_text()
+
+    # This is what Anki leaves when it cannot read the file and turns the add-on on.
+    (addon_dir / "meta.json").write_text('{"disabled": false}')
+    menu.set_up("sheets2anki")
+    assert config_manager.get_meta()["config"]["timer_position"] == "hidden"
+
+    damage_settings()
+    menu.set_up("sheets2anki")  # The menu must be there, to restore a backup.
 
 
 def test_anki_loads_the_add_on(mw, js_hook, monkeypatch):
