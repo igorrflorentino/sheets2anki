@@ -165,6 +165,7 @@ class TestRestoring:
         assert mw.reset.called  # The card on the screen may have another design now.
         assert "still have the old settings" not in dialogs.text
         assert "other devices" not in dialogs.text
+        assert "another tab" not in dialogs.text
 
         # The window shows what was restored, so saving it does not undo the restore.
         assert dialog.max_files_spin.value() == 50
@@ -233,6 +234,20 @@ class TestRestoring:
         execute(BackupDialog(), card)
 
         assert "the AI buttons also worked on your other devices" in dialogs.text
+
+    @pytest.mark.parametrize("card", ["Restore Settings", "Full Restore"])
+    def test_another_tab_was_connected(
+        self, deck, connect, dialogs, choose, tmp_path, card
+    ):
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
+        cm.disconnect_deck(deck.url)
+        connect(gid="8")
+        choose(tmp_path / "b.zip")
+        dialogs.answer(True)
+
+        execute(BackupDialog(), card)
+
+        assert "may lead to another tab:\n• Biology" in dialogs.text
 
     @pytest.mark.parametrize("card", ["Restore Settings", "Full Restore"])
     def test_cards_that_do_not_have_the_settings_yet(

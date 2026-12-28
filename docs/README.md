@@ -429,6 +429,10 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   gave those of a disconnected spreadsheet to the next one with the same title. If all notes
   they have were created since the backup, the restore leaves it to the next sync to find out
   whose they are, by their questions (`later_notes.py`).
+- A spreadsheet is connected with the link it had then. If that names another tab than the
+  one before, the user is told.
+- Options groups that still exist keep their values, as whenever Anki imports a package: other
+  decks of the user may have the same ones.
 - The settings take effect in the cards at once. There is one exception: mobile support stays
   off if it would write a key into the cards that is not in them now.
 - Anki's "Undo" would only bring back the decks, but not the settings that belong to them. So

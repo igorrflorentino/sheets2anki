@@ -870,6 +870,12 @@ class BackupDialog(QDialog):
             "Your current API keys were kept. Those in a backup of an older version are "
             "only used where you had none.",
         ]
+        if restored.other_links:
+            titles = "\n".join(f"• {title}" for title in restored.other_links)
+            details.append(
+                "📑 As in the backup, these spreadsheets are connected with another link "
+                f"than before, which may lead to another tab:\n{titles}"
+            )
         if restored.lacks_mobile_support:
             details.append(
                 "⚠️ In the backup, the AI buttons also worked on your other devices. This "

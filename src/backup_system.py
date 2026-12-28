@@ -415,6 +415,8 @@ class Restored:
     problems: tuple[str, ...] = ()
     # The backup had mobile support turned on, and it was not restored.
     lacks_mobile_support: bool = False
+    # Titles of the connected spreadsheets whose link may lead to another tab than before.
+    other_links: tuple[str, ...] = ()
 
 
 def _prepare(
@@ -457,24 +459,34 @@ def _tabs(settings: dict[str, Any]) -> dict[str, str | None]:
     return {key: info["sheet_gid"] for key, info in settings["decks"].items()}
 
 
-def _apply_to_cards(col: Any, stored: dict[str, Any], restored: Restored) -> Restored:
+def _finish(
+    col: Any, stored: dict[str, Any], tabs: dict[str, str | None], restored: Restored
+) -> Restored:
     """
-    Brings the cards up to date with the settings that were restored.
+    Brings the cards up to date with the settings that were restored, and compares these with
+    those in the backup and with those before.
 
     Args:
         stored: The settings in the backup.
+        tabs: Those that were connected before, see ``_tabs``.
         restored: The result so far. The restore itself is complete, whatever happens here.
     """
     try:
+        meta = get_meta()
+        restored = replace(
+            restored,
+            lacks_mobile_support=is_key_in_cards(stored["config"])
+            and not is_key_in_cards(meta["config"]),
+            other_links=tuple(
+                info["remote_deck_name"]
+                for key, info in meta["decks"].items()
+                if info["sheet_gid"] != tabs.get(key, info["sheet_gid"])
+            ),
+        )
         _, problems = update_existing_note_type_templates(col, may_add_fields=False)
     except Exception as e:
         problems = [str(e) or repr(e)]
-    is_on = is_key_in_cards(get_meta()["config"])
-    return replace(
-        restored,
-        problems=tuple(problems),
-        lacks_mobile_support=is_key_in_cards(stored["config"]) and not is_on,
-    )
+    return replace(restored, problems=tuple(problems))
 
 
 def restore_settings(path: str | Path) -> Restored:
@@ -488,6 +500,7 @@ def restore_settings(path: str | Path) -> Restored:
     col = _collection()
     contents = read_backup(path)
     settings = contents.settings
+    tabs_before = _tabs(get_meta_or_defaults())
     with undone_on_failure():
         stored, safety_backup = _prepare(col, contents, with_deck=False)
         meta = settings_to_restore(get_meta(), stored, with_decks=False)
@@ -496,7 +509,7 @@ def restore_settings(path: str | Path) -> Restored:
         relink_local_decks(col, is_replaced=later_notes.have_replaced)
         set_tabs(_tabs(settings))
     _log(f"Settings restored from {path}")
-    return _apply_to_cards(col, settings, Restored(safety_backup))
+    return _finish(col, settings, tabs_before, Restored(safety_backup))
 
 
 def restore_backup(path: str | Path) -> Restored:
@@ -515,6 +528,7 @@ def restore_backup(path: str | Path) -> Restored:
             "This backup contains only settings, no decks. Nothing was changed. Use "
             "'Restore Settings' to restore it."
         )
+    tabs_before = _tabs(get_meta_or_defaults())
     with tempfile.TemporaryDirectory() as folder, undone_on_failure():
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
@@ -523,6 +537,6 @@ def restore_backup(path: str | Path) -> Restored:
             col, stored, _tabs(settings), contents.marks, contents.created, package
         )
     _log(f"Backup restored from {path}: {replaced}")
-    restored = _apply_to_cards(col, settings, Restored(safety_backup, *replaced))
+    restored = _finish(col, settings, tabs_before, Restored(safety_backup, *replaced))
     anki_ops.forget_undo_history(col)
     return restored

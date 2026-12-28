@@ -357,7 +357,7 @@ class TestAppliedToTheCards:
         restored = restore(tmp_path / "b.zip")
 
         assert has_timer()
-        assert (restored.problems, restored.lacks_mobile_support) == ((), False)
+        assert restored == bs.Restored(restored.safety_backup)
 
     @pytest.mark.parametrize("has_key", [False, True])
     def test_a_backup_does_not_put_the_key_into_the_cards_again(
@@ -454,6 +454,36 @@ class TestAppliedToTheCards:
         monkeypatch.setattr(bs, "update_existing_note_type_templates", fail)
 
         assert restore(tmp_path / "b.zip").problems == (str(error) or "KeyError()",)
+
+    def test_the_settings_are_damaged_at_once(
+        self, deck, tmp_path, monkeypatch, damage_settings, restore
+    ):
+        # Regression: a restore that was complete was reported as failed.
+        @contextlib.contextmanager
+        def damaged_afterwards():
+            with cm.undone_on_failure():
+                yield
+            damage_settings()
+
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        monkeypatch.setattr(bs, "undone_on_failure", damaged_afterwards)
+
+        [problem] = restore(tmp_path / "b.zip").problems
+
+        assert "meta.json is damaged" in problem
+
+    @pytest.mark.parametrize("gid", [None, "8"])
+    def test_another_tab_was_connected(self, deck, connect, tmp_path, restore, gid):
+        # Regression: nobody told that the next sync uses the tab of the backup again.
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        cm.disconnect_deck(deck.url)
+        connect(gid=gid)
+        connect("SHEET2", "Physics", gid="1")
+
+        restored = restore(tmp_path / "b.zip")
+
+        assert deck.info["sheet_gid"] is None
+        assert restored.other_links == (("Biology",) if gid else ())
 
 
 class TestRestoringSettings:
