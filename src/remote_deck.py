@@ -11,6 +11,7 @@ from typing import Any
 
 from . import templates_and_definitions as cols
 from .cloze import clean_cloze_formatting
+from .naming import REVERSE_SUFFIX
 from .naming import nfc
 from .naming import split_key
 from .sheet_url import RemoteDeckError
@@ -91,7 +92,7 @@ class RemoteDeck:
         self.unique_students: set[str] = set()
         self.notes_per_student: dict[str, int] = {}
         self.duplicate_ids: list[str] = []
-        self._ids: set[str] = set()
+        self._questions: dict[str, set[str]] = {}  # by row id
 
     @property
     def total_potential_anki_notes(self) -> int:
@@ -116,15 +117,15 @@ class RemoteDeck:
 
         self.notes.append(row)
         self.valid_note_lines += 1
-        self._count_id(row_id(row))
+        self._register(row_id(row), row.get(cols.question, ""))
         if is_marked_for_sync(row):
             self.sync_marked_lines += 1
             self._count_students(row)
 
-    def _count_id(self, note_id: str) -> None:
-        if note_id in self._ids and note_id not in self.duplicate_ids:
+    def _register(self, note_id: str, question: str) -> None:
+        if note_id in self._questions and note_id not in self.duplicate_ids:
             self.duplicate_ids = sorted([*self.duplicate_ids, note_id])
-        self._ids.add(note_id)
+        self._questions.setdefault(note_id, set()).add(_comparable(question))
 
     def _count_students(self, row: Row) -> None:
         per_student = 2 if has_reverse(row) else 1
@@ -144,22 +145,25 @@ class RemoteDeck:
 
         Another spreadsheet with the same title may have the same row ids, so the
         questions have to match too. Half of them are enough, because rows may have been
-        edited or deleted since.
+        edited or deleted since. A note and its reverse note have the same question, which
+        counts once.
         """
-        questions: dict[str, set[str]] = {}
-        for row in self.notes:
-            if row_id(row):
-                question = _comparable(row.get(cols.question, ""))
-                questions.setdefault(row_id(row), set()).add(question)
+        distinct = {
+            (key.removesuffix(REVERSE_SUFFIX), question): key for key, question in notes
+        }
         matches = [
-            any(
-                _comparable(question) in questions.get(candidate, ())
-                # Very old versions used the row id alone.
-                for candidate in (key, *(p.row_id for p in split_key(key, questions)))
-            )
-            for key, question in notes
+            self._has_question(key, question) for (_, question), key in distinct.items()
         ]
         return 2 * sum(matches) >= len(matches)
+
+    def _has_question(self, key: str, question: str) -> bool:
+        """Checks whether a row has the question of the note with this key."""
+        # Very old versions used the row id alone.
+        row_ids = (key, *(parts.row_id for parts in split_key(key, self._questions)))
+        wanted = _comparable(question)
+        return any(
+            wanted in self._questions.get(candidate, ()) for candidate in row_ids
+        )
 
     def get_statistics(self) -> dict[str, Any]:
         """Returns the metrics as a dictionary."""

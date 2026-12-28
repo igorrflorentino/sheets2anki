@@ -71,6 +71,7 @@ class TestOldFiles:
                 "remote_deck_name": "Bio",
                 "local_deck_id": None,
                 "local_deck_name": "Sheets2Anki::Bio",
+                "other_deck_ids": [],
                 "note_types": {},
                 "is_sync": True,
             }
@@ -93,8 +94,12 @@ class TestOldFiles:
             {"remote_deck_url": URL, "remote_deck_name": name}
             for name in ("old", "new")
         )
-        for decks in ({"a1b2": old, "SHEET1": new}, {"SHEET1": new, "a1b2": old}):
-            meta_file({"decks": decks})
+        for sections in (
+            {"decks": {"a1b2": old, "SHEET1": new}},
+            {"decks": {"SHEET1": new, "a1b2": old}},
+            {"decks": {"SHEET1": new}, "remote_decks": {"a1b2": old}},
+        ):
+            meta_file(sections)
 
             assert cm.get_remote_decks().keys() == {"SHEET1"}
             assert cm.get_deck_remote_name(URL) == "new"
@@ -107,6 +112,20 @@ class TestOldFiles:
         assert cm.get_deck_id(info["remote_deck_url"]) == "SHEET1"
         assert info["remote_deck_name"] == "SHEET1"
         assert info["local_deck_name"] == "Sheets2Anki::SHEET1"
+
+    def test_names_that_are_no_text(self, meta_file):
+        info = {
+            "remote_deck_url": URL,
+            "remote_deck_name": 2024,
+            "local_deck_name": 2025,
+            "note_types": {"7": 8},
+        }
+        meta_file({"decks": {"SHEET1": info}, "disconnected_decks": {"SHEET2": info}})
+
+        for stored in cm.get_known_decks().values():
+            assert stored["remote_deck_name"] == "2024"
+            assert stored["local_deck_name"] == "2025"
+            assert stored["note_types"] == {"7": "8"}
 
     @pytest.mark.parametrize("damaged", [None, "x", ["x"], 5])
     def test_damaged_entries_do_not_matter(self, meta_file, damaged):
@@ -125,7 +144,7 @@ class TestOldFiles:
                     "sync_history": {"Ana": damaged},
                 },
                 "config": {"auto_backup_max_files": damaged, "ankiweb_sync_mode": "x"},
-                "options_groups": {"a": 9, "b": damaged, "c": 1, "d": True, "e": 1.5},
+                "options_groups": {"a": [9, damaged, 1, True], "b": damaged, "c": [1]},
             }
         )
 
@@ -134,16 +153,60 @@ class TestOldFiles:
         assert cm.get_deck_local_id(URL) == 5
         assert list(cm.get_deck_note_type_ids(URL)) == ["7"]
         assert meta["disconnected_decks"] == {
-            "SHEET4": {"note_types": {}, "local_deck_id": None}
+            "SHEET4": {
+                "note_types": {},
+                "local_deck_id": None,
+                "other_deck_ids": [],
+                "remote_deck_name": "",
+                "local_deck_name": "",
+            }
         }
-        assert cm.get_options_groups()["a"] == 9
-        assert cm.get_options_groups().get("b") in (None, 5)
-        assert cm.get_options_groups().keys() <= {"a", "b"}
+        assert cm.get_options_groups() == {"a": [9, 5] if damaged == 5 else [9]}
         assert "Ana" in cm.get_enabled_students()
         assert cm.get_auto_backup_config()["max_files"] in (50, damaged)
         assert cm.get_ankiweb_sync_mode() == "none"
         cm.update_student_sync_history({"Ana"})
         assert cm.get_students_with_sync_history() == {"Ana"}
+
+    @pytest.mark.parametrize("damaged", [None, "x", 2**63, -1, 1.5, True])
+    def test_numbers_that_are_not_ids(self, meta_file, damaged):
+        # Regression: Anki refuses such a number, so no deck was synchronized any more.
+        info = {
+            "remote_deck_url": URL,
+            "local_deck_id": damaged,
+            "other_deck_ids": [damaged, 5],
+            "note_types": {"7": "a", str(2**63): "b", "0": "c"},
+            "sync_count": damaged,
+        }
+        meta_file({"decks": {"SHEET1": info}})
+
+        stored = cm.get_remote_decks()["SHEET1"]
+        assert stored["local_deck_id"] is None
+        assert stored["other_deck_ids"] == [5]
+        assert stored["note_types"] == {"7": "a"}
+        assert cm.update_deck_sync_status(URL) is True
+        assert type(cm.get_remote_decks()["SHEET1"]["sync_count"]) is int
+
+    @pytest.mark.parametrize("damaged", [None, 5, ["x"], "x"])
+    def test_a_damaged_history(self, meta_file, damaged):
+        history = {"Ana": {"total_syncs": damaged, "first_sync": damaged}}
+        meta_file({"students": {"sync_history": history}})
+
+        cm.update_student_sync_history({"Ana"})
+
+        [entry] = cm.get_global_student_config()["sync_history"].values()
+        assert entry["total_syncs"] == (6 if damaged == 5 else 1)
+
+    @pytest.mark.parametrize("damaged", [None, 5, ["x"]])
+    def test_a_key_that_is_no_text(self, meta_file, damaged):
+        keys = {"gemini": "SECRET", "claude": damaged}
+        meta_file({"config": {"ai_assistance_api_keys": keys}})
+
+        assert cm.get_ai_assistance_config()["api_keys"] == {"gemini": "SECRET"}
+
+        meta_file({"config": {"ai_assistance_api_key": damaged}})
+
+        assert type(cm.get_ai_assistance_config()["api_key"]) is str
 
     def test_keys_of_anki_are_kept(self, meta_file, addon_dir):
         meta_file({"mod": 5, "disabled": False, "config": {"unknown": 1}})
@@ -203,17 +266,34 @@ class TestConnectedDecks:
 
         assert cm.get_remote_decks() == {}
 
-    def test_sync_status(self, deck):
+    def test_sync_status(self, deck, monkeypatch):
+        def times():
+            info = cm.get_deck_info(URL)
+            return info["first_sync"], info["last_sync"], info["sync_count"]
+
+        monkeypatch.setattr(cm.time, "time", lambda: 1000.5)
         assert cm.update_deck_sync_status(URL, success=False) is True
-        assert cm.get_deck_info(URL)["last_sync"] is None
+        assert times() == (None, None, 0)
 
         assert cm.update_deck_sync_status(URL) is True
-        first = cm.get_deck_info(URL)
-        assert first["first_sync"] == first["last_sync"] > 0
+        assert times() == (1000, 1000, 1)
 
+        monkeypatch.setattr(cm.time, "time", lambda: 2000)
         assert cm.update_deck_sync_status(URL) is False
-        assert cm.get_deck_info(URL)["sync_count"] == 2
-        assert cm.get_deck_info(URL)["first_sync"] == first["first_sync"]
+        assert times() == (1000, 2000, 2)
+
+    def test_every_profile_has_a_deck_of_its_own(self, deck):
+        for deck_id in (11, 12, 10):
+            cm.link_local_deck(deck, deck_id, f"Deck {deck_id}")
+
+        info = cm.get_deck_info(URL)
+        assert (info["local_deck_id"], info["local_deck_name"]) == (10, "Deck 10")
+        assert info["other_deck_ids"] == [11, 12]
+
+        # In a backup, there may be none yet.
+        cm.set_local_deck(info, None, "Bio")
+        cm.set_local_deck(info, 12, "Bio")
+        assert info["other_deck_ids"] == [10, 11]
 
     def test_disconnecting_remembers_what_reconnecting_needs(self, deck):
         cm.register_note_types(URL, {5: "Sheets2Anki - Bio - Ana - Basic"})
@@ -224,6 +304,9 @@ class TestConnectedDecks:
         assert cm.get_disconnected_decks() == {
             deck: {
                 "local_deck_id": 10,
+                "local_deck_name": "Sheets2Anki::Bio",
+                "other_deck_ids": [],
+                "sheet_gid": None,
                 "remote_deck_name": "Bio",
                 "note_types": {"5": "Sheets2Anki - Bio - Ana - Basic"},
                 "deletion_declined": False,
@@ -232,10 +315,17 @@ class TestConnectedDecks:
         cm.add_remote_deck(URL, cm.create_deck_info(URL, 10, "x", "Bio"))
         assert cm.get_disconnected_decks() == {}
 
+    def test_a_connected_deck_comes_before_a_disconnected_one(self):
+        meta = {"decks": {"a": 1}, "disconnected_decks": {"a": 2, "b": 3}}
+
+        assert cm.known_decks(meta) == {"a": 1, "b": 3}
+
     def test_disconnecting_can_forget_everything(self, deck):
+        cm.save_options_groups({deck: [5], "shared": [6]})
         cm.disconnect_deck(URL, remember=False)
 
         assert cm.get_disconnected_decks() == {}
+        assert cm.get_options_groups() == {"shared": [6]}
 
     def test_a_disconnected_deck_can_be_forgotten(self, deck):
         cm.disconnect_deck(URL)
@@ -245,6 +335,25 @@ class TestConnectedDecks:
         cm.disconnect_deck(URL, remember=False)
 
         assert cm.get_disconnected_decks() == {}
+
+    def test_decks_the_settings_do_not_know(self, deck):
+        """Those of a backup are added to other settings, but not connected."""
+        known = cm.known_decks(cm.get_meta())
+        other = cm.create_deck_info(URL.replace("SHEET1", "SHEET2"), 11, "x", "Chem")
+        meta = cm.complete_meta({"decks": {}})
+
+        cm.remember_unknown_decks(meta, {**known, "SHEET2": other})
+
+        assert meta["decks"] == {}
+        assert meta["disconnected_decks"][deck]["local_deck_id"] == 10
+        assert meta["disconnected_decks"]["SHEET2"]["local_deck_name"] == "x"
+        # What is known already does not change, whether it is connected or not.
+        before = json.loads(json.dumps(meta))
+        cm.remember_unknown_decks(meta, {deck: other})
+        assert meta == before
+        meta = cm.get_meta()
+        cm.remember_unknown_decks(meta, {deck: other})
+        assert meta == cm.get_meta()
 
     def test_note_types_are_forgotten_everywhere(self, deck):
         other = URL.replace("SHEET1", "SHEET2")
@@ -286,6 +395,11 @@ class TestStudents:
         cm.update_student_sync_history({"Ana"})
         cm.remove_students_from_sync_history({"Bia", "Unknown"})
 
+        assert cm.get_students_with_sync_history() == {"Ana"}
+        # There are two ways to write an accented letter.
+        cm.update_student_sync_history({unicodedata.normalize("NFD", "José")})
+        assert cm.get_students_with_sync_history() == {"Ana", "José"}
+        cm.remove_students_from_sync_history({"José"})
         assert cm.get_students_with_sync_history() == {"Ana"}
         entry = cm.get_global_student_config()["sync_history"]["Ana"]
         assert entry["total_syncs"] == 2
@@ -427,12 +541,27 @@ class TestAiAssistance:
             "claude": "c-key",
         }
 
+    def test_a_key_entered_in_an_older_version(self, meta_file):
+        """The user went back to it for a while. Its key is the newer one."""
+        config = {
+            "ai_assistance_service": "gemini",
+            "ai_assistance_api_key": "new",
+            "ai_assistance_api_keys": {"gemini": "old", "claude": "c-key"},
+        }
+        meta_file({"config": config})
+
+        assert cm.get_ai_assistance_config()["api_keys"] == {
+            "gemini": "new",
+            "claude": "c-key",
+        }
+
     def test_a_key_can_be_deleted(self):
         cm.set_ai_assistance_config(api_key="g-key")
         cm.set_ai_assistance_config(api_key="")
 
         config = cm.get_ai_assistance_config()
         assert (config["api_key"], config["api_keys"]) == ("", {})
+        assert cm.get_meta()["config"]["ai_assistance_api_keys"] == {}
 
     def test_prompts_follow_the_language_until_customized(self):
         cm.set_ai_assistance_config(language="pt_br")

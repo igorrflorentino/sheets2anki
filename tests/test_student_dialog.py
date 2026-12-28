@@ -4,6 +4,8 @@ import threading
 import unicodedata
 
 import pytest
+from aqt.qt import QApplication
+from aqt.qt import QContextMenuEvent
 from aqt.qt import QInputDialog
 from aqt.qt import Qt
 from aqt.qt import QTimer
@@ -29,6 +31,14 @@ def pick(student_list, *wanted):
     for name in wanted:
         [item] = student_list.findItems(name, Qt.MatchFlag.MatchExactly)
         item.setSelected(True)
+
+
+def ask_for_menu(student_list, where):
+    """What Qt sends when the user presses the right button there."""
+    viewport = student_list.viewport()
+    reason = QContextMenuEvent.Reason.Mouse
+    event = QContextMenuEvent(reason, where, viewport.mapToGlobal(where))
+    QApplication.sendEvent(viewport, event)
 
 
 @pytest.fixture
@@ -183,7 +193,7 @@ class TestMenu:
             QTest.mouseClick(
                 student_list.viewport(), Qt.MouseButton.RightButton, pos=where
             )
-            student_list.customContextMenuRequested.emit(where)
+            ask_for_menu(student_list, where)
 
         return choose_entry
 
@@ -191,6 +201,11 @@ class TestMenu:
         choose(dialog.selected_list, 1, "Remove Selected")
 
         assert names(dialog.selected_list) == ["Ana"]
+
+        choose(dialog.available_list, 0, "Add Selected")
+
+        assert names(dialog.available_list) == ["Caio"]
+        assert names(dialog.selected_list) == ["Ana", "Bia"]
 
     def test_deleting(self, dialog, choose, dialogs):
         dialogs.answer(False, True)
@@ -215,7 +230,7 @@ class TestMenu:
         monkeypatch.setattr(module, "safe_exec_menu", lambda *_: pytest.fail("shown"))
         below = dialog.available_list.viewport().rect().bottomLeft()
 
-        dialog.available_list.customContextMenuRequested.emit(below)
+        ask_for_menu(dialog.available_list, below)
 
 
 # =============================================================================
@@ -274,6 +289,19 @@ class TestDiscovery:
         assert "Some spreadsheets could not be read." in dialogs.text
         assert "Two: " in dialogs.text
         assert names(dialog.available_list) == ["Caio", "Eva"]
+
+    def test_settings_that_cannot_be_read(
+        self, dialog, click, dialogs, damage_settings, connect
+    ):
+        # Regression: Anki showed the error as one of the program.
+        connect("S1", "One")
+        damage_settings()
+
+        click(dialog, "Auto-Discover")
+
+        assert "meta.json" in dialogs.text
+        assert dialog.discover_button.isEnabled()
+        assert dialog.discover_button.text() == "Auto-Discover Students"
 
     def test_closing_the_dialog_meanwhile(self, dialog, click, monkeypatch, dialogs):
         released = threading.Event()

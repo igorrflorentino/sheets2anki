@@ -16,7 +16,6 @@ from .config_manager import disconnect_deck
 from .config_manager import get_deck_id
 from .config_manager import get_deck_info
 from .config_manager import get_remote_decks
-from .config_manager import unregister_note_types
 from .debug import add_debug_message
 from .deck_options import cleanup_orphaned_deck_option_groups
 from .decks import connect_deck
@@ -158,7 +157,7 @@ def _disconnect(url: str, delete_local_data: bool) -> None:
         return
     # Only a connected deck has an area and note types.
     area = own_area(mw.col, get_deck_id(url))
-    note_types = DeckNoteTypes(mw.col, url)
+    note_types = DeckNoteTypes(mw.col, url, area)
     note_types.adopt_by_name(partial(anki_ops.hold_all_notes_of, mw.col, area))
     # Comes first: if the settings cannot be written, nothing must be deleted either.
     disconnect_deck(url)
@@ -173,7 +172,6 @@ def _delete_local_data(url: str, area: list[int], note_type_ids: set[int]) -> No
     """Deletes the local data of a deck that was just disconnected, and forgets it."""
     notes = anki_ops.remove_decks(mw.col, area)
     gone = anki_ops.remove_unused_note_types(mw.col, note_type_ids)
-    unregister_note_types(gone)
     # What is remembered of the deck still tells which options group was its own.
     cleanup_orphaned_deck_option_groups()
     disconnect_deck(url, remember=False)

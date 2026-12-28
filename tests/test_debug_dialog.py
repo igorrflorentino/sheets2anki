@@ -78,6 +78,19 @@ def test_a_failure_to_save(dialog, dialogs, read_only, name):
     assert "Settings Not Saved" in dialogs.text
 
 
+def test_a_failure_to_turn_it_off(log, dialogs, request):
+    cm.set_debug_enabled(True)
+    dialog = DebugModeDialog()
+    request.getfixturevalue("read_only")
+
+    dialog.debug_checkbox.click()
+
+    assert "Settings Not Saved" in dialogs.text
+    assert "is ACTIVE" in dialog.status_label.text()
+    # Nothing in the log says that somebody has just turned it on.
+    assert not log.exists()
+
+
 class TestLog:
     def test_refresh_keeps_the_position(self, dialog, log, click):
         log.write_text("\n".join(f"line {i}" for i in range(500)), encoding="utf-8")

@@ -58,6 +58,8 @@ In these cases, notes were deleted and created again, and all their cards were n
 - Renaming a deck whose name is part of the name of a student.
 - Adding a cloze to a question, or removing the last one.
 - Moving the deck to another place in Anki.
+- Disconnecting a deck and adding it again: from then on, in every sync. The add-on finds the
+  note types of these decks again, so your notes go on with the history they have now.
 
 ### 🐛 Other corrections
 **Cards and AI buttons**
@@ -71,6 +73,7 @@ In these cases, notes were deleted and created again, and all their cards were n
   waits up to 5 minutes now, and only answers of Claude have a limit, of 16,000 tokens.
 - The window of "AI Ask" closed if you selected text in it and released the mouse button
   outside.
+- Lists, code and wide tables in the answers of the AI were hard to read, above all on phones.
 - The time on the back of a card grew if Anki showed the answer again, such as after an edit.
 - Cards were not updated any more if you had added a card type of your own to their note type.
 - The add-on discarded the replies of other add-ons to the buttons on their cards.
@@ -106,12 +109,14 @@ In these cases, notes were deleted and created again, and all their cards were n
   now, and reports what it could not process.
 - If somebody edited the spreadsheet during an upload, the links could end up in other rows or
   columns.
+- Its window still showed that the test had succeeded after you had changed the key or the URL.
 
 **Windows**
 - Enter closed the window "Add Remote Deck", instead of adding the deck whose link you had just
   typed. In the window for backups, it created a backup instead of saving the settings.
 - Long messages were cut off. On small screens, the buttons of some windows were out of reach.
   The windows fit on the screen now, and can be made smaller.
+- Scrolling with the mouse wheel changed settings in the windows for the AI and for backups.
 
 ### 🔒 Security and privacy
 - Answers of the AI could run scripts in the card (`<svg onload=…>`). Only harmless formatting
@@ -130,13 +135,19 @@ In these cases, notes were deleted and created again, and all their cards were n
   and there is an automatic backup before each sync.
 - "Delete local data" is not selected any more when you disconnect a deck. If you connect the
   spreadsheet again, it continues with the same deck and its history.
+- Two spreadsheets with the same title, such as those of two years, no longer share anything:
+  each has its own deck and note types, and in the mode "individual" its own options.
 - If the automatic backup fails, the add-on asks whether to go on. If you decline to delete the
   data of a disabled student, the sync ends without changes.
 - If you say no to a large deletion, all notes stay, and the add-on asks before every deletion
   in this deck, until the deck and the spreadsheet agree again.
-- A "Full Restore" leaves cards of your own alone if they are not in the backup. It deletes the
-  cards the add-on created since the backup, and the next sync creates them again. "Undo" cannot
-  take a restore back, but the safety backup that is created before it can.
+- A complete backup also has the decks that you moved out of "Sheets2Anki" or disconnected.
+- A "Full Restore" leaves cards of your own alone if they are not in the backup, and so are all
+  your other decks. It deletes the cards the add-on created since the backup, and the next sync
+  creates them again. "Undo" cannot take a restore back, but the safety backup that is created
+  before it can.
+- Spreadsheets that you connected after a backup stay connected when you restore it. The
+  restored settings take effect in your cards at once.
 - A new deck is synchronized right after it was added. Its name is the title of the spreadsheet,
   and links that end with `/view` are accepted, too.
 - "Synchronize Decks" remembers your selection when you start the sync, not with every click.

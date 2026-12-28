@@ -16,7 +16,6 @@ from ..compat import DialogAccepted
 from ..compat import Frame_NoFrame
 from ..compat import QButtonGroup
 from ..compat import QCheckBox
-from ..compat import QComboBox
 from ..compat import QDialog
 from ..compat import QFrame
 from ..compat import QHBoxLayout
@@ -44,6 +43,7 @@ from ..theme import primary_button_qss
 from ..theme import secondary_button_qss
 from .after_saving import apply_to_cards
 from .after_saving import show_settings_not_saved
+from .scroll_safe import ScrollSafeComboBox
 from .secret_input import make_secret_row
 
 _SERVICE_NAMES = {"gemini": "🔮 Gemini", "claude": "🧠 Claude", "openai": "💬 OpenAI"}
@@ -73,10 +73,12 @@ _MOBILE_WARNING = (
     "accept that, and prefer a key with a low limit that you can replace."
 )
 _KEY_REMOVED = (
-    "Your API key was removed from your cards on this computer. Synchronize with AnkiWeb "
-    "to remove it from there and from your other devices, too.\n\n"
-    "Backups, and decks you exported or shared in the meantime, still contain the key: "
-    "if anyone else has them, replace it on the website of the service."
+    "Your API key was removed from your cards in this profile of Anki. Synchronize with "
+    "AnkiWeb to remove it from there and from your other devices, too. If you use the "
+    "add-on in other profiles, synchronize your decks there: until then, their cards "
+    "still contain the key.\n\n"
+    "Backups, and decks you exported or shared in the meantime, contain it as well: if "
+    "anyone else has them, replace it on the website of the service."
 )
 _KEY_LEFT = (
     "⚠️ Your API key could not be removed from these card types:\n{names}\n\n"
@@ -84,6 +86,11 @@ _KEY_LEFT = (
     "website of the service."
 )
 _OTHER_DEVICES = "Synchronize with AnkiWeb to use the buttons on your other devices."
+_OTHER_KEY = (
+    "⚠️ These card types contain another API key:\n{names}\n\n"
+    "The add-on does not change copies you made. Replace the key in them by hand (Tools → "
+    "Manage Note Types → Cards)."
+)
 
 
 class AIAssistanceConfigDialog(QDialog):
@@ -264,7 +271,7 @@ class AIAssistanceConfigDialog(QDialog):
 
     def _make_language_section(self) -> QFrame:
         frame, layout = self._make_section("Language")
-        self.language_combo = QComboBox()
+        self.language_combo = ScrollSafeComboBox()
         for language, name in _LANGUAGES.items():
             self.language_combo.addItem(name, language)
         index = self.language_combo.findData(self.config["language"])
@@ -282,7 +289,7 @@ class AIAssistanceConfigDialog(QDialog):
 
     def _make_model_section(self) -> QFrame:
         frame, layout = self._make_section("Model")
-        self.model_combo = QComboBox()
+        self.model_combo = ScrollSafeComboBox()
         self.fetch_button = QPushButton("Fetch Models")
         self.fetch_button.setStyleSheet(primary_button_qss(self.colors))
         self.fetch_button.clicked.connect(self._fetch_models)
@@ -459,7 +466,9 @@ class AIAssistanceConfigDialog(QDialog):
 
         def get_hint() -> str:
             if enabled and mobile_enabled:
-                return _OTHER_DEVICES
+                others = card_types_with_api_key(mw.col, other_than=api_key)
+                hint = _OTHER_KEY.format(names="\n".join(others)) if others else ""
+                return f"{_OTHER_DEVICES}\n\n{hint}".strip()
             left = card_types_with_api_key(mw.col)
             if left:
                 return _KEY_LEFT.format(names="\n".join(left))

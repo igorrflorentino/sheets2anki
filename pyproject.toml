@@ -210,7 +210,7 @@ module = [
     "src.styled_messages",
     "src.sync_report",
 ]
-disable_error_code = ["import-not-found", "no-redef"]
+disable_error_code = ["import", "no-redef"]
 
 # =============================================================================
 # COVERAGE CONFIGURATION

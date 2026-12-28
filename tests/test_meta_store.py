@@ -1,10 +1,12 @@
 """``meta.json`` must survive crashes, damage and failed writes."""
 
+import codecs
 import json
 import os
 import shutil
 import types
 import zipfile
+from pathlib import Path
 
 import pytest
 from aqt.addons import AddonInfo
@@ -177,6 +179,128 @@ def test_data_that_is_not_json_leaves_the_old_file(meta):
     with pytest.raises(MetaStoreError):
         meta_store.save({"decks": {1, 2}})
     assert meta_store.load() == GOOD
+
+
+def test_a_byte_order_mark_does_no_harm(meta):
+    # Regression: some editors write one. Anki takes such a file for an empty one, and the
+    # add-on took it for damaged: the last changes of the user were lost.
+    meta_store.save(NEWER)
+    meta.write_text(json.dumps(GOOD), encoding="utf-8-sig")
+
+    assert meta_store.load() == GOOD
+    assert meta.read_bytes().startswith(codecs.BOM_UTF8)
+
+    meta_store.check()
+
+    assert json.loads(meta.read_text("utf-8")) == GOOD
+
+
+def test_half_a_character_does_no_harm(meta):
+    # Regression: JSON allows it, UTF-8 does not. No setting could be saved any more.
+    meta.write_text('{"decks": {"id": {"remote_deck_name": "ção \\ud83d"}}}', "utf-8")
+    data = meta_store.load()
+
+    meta_store.save({**data, "config": {}})
+
+    assert meta_store.load() == {
+        "decks": {"id": {"remote_deck_name": "ção \ud83d"}},
+        "config": {},
+    }
+
+
+class TestUndoneOnFailure:
+    """A restore that fails must leave the settings exactly as they were."""
+
+    class Failure(Exception):
+        pass
+
+    @staticmethod
+    def contents(folder):
+        paths = (path for path in folder.rglob("*") if path.is_file())
+        return {path.name: path.read_bytes() for path in paths}
+
+    @staticmethod
+    def nothing(_meta, _meta_copy):
+        pass
+
+    @staticmethod
+    def without_copy(meta, _):
+        meta.write_text(json.dumps(GOOD), encoding="utf-8")
+
+    @staticmethod
+    def with_copy(_meta, _meta_copy):
+        meta_store.save(GOOD)
+
+    @staticmethod
+    def damaged(meta, _):
+        meta.write_text("{damaged", encoding="utf-8")
+
+    @pytest.mark.parametrize("prepare", [nothing, without_copy, with_copy, damaged])
+    def test_everything_is_as_before(self, meta, meta_copy, addon_dir, prepare):
+        # Regression: a damaged file became one with the defaults, which looks like an
+        # installation without any decks.
+        prepare(meta, meta_copy)
+        before = self.contents(addon_dir)
+
+        with pytest.raises(self.Failure), meta_store.undone_on_failure():
+            meta_store.save(NEWER, replace_damaged=True)
+            assert json.loads(meta.read_text("utf-8")) == NEWER
+            raise self.Failure
+
+        after = self.contents(addon_dir)
+        # What was set aside stays: it is only a copy of the damaged file.
+        assert {n: c for n, c in after.items() if ".corrupt-" not in n} == before
+
+    def test_nothing_is_undone_after_a_success(self, addon_dir):
+        meta_store.save(GOOD)
+
+        with meta_store.undone_on_failure():
+            meta_store.save(NEWER)
+
+        assert meta_store.load() == NEWER
+        assert files(addon_dir) == ["meta.json", "meta.json.bak"]
+
+    def test_the_disk_becomes_full_meanwhile(self, addon_dir, monkeypatch):
+        # Regression: putting the settings back wrote them again, which needs space.
+        meta_store.save(GOOD)
+        before = self.contents(addon_dir)
+
+        with pytest.raises(self.Failure), meta_store.undone_on_failure():
+            meta_store.save(NEWER)
+            monkeypatch.setattr(meta_store, "_write_atomic", self.full_disk)
+            monkeypatch.setattr(meta_store.shutil, "copy2", self.full_disk)
+            raise self.Failure
+
+        assert self.contents(addon_dir) == before
+
+    @staticmethod
+    def full_disk(*_):
+        raise OSError("No space left on device")
+
+    def test_the_disk_is_full_already(self, addon_dir, monkeypatch):
+        def copy_a_part(_, target):
+            Path(target).write_text('{"decks', encoding="utf-8")
+            self.full_disk()
+
+        meta_store.save(GOOD)
+        before = self.contents(addon_dir)
+        monkeypatch.setattr(meta_store.shutil, "copy2", copy_a_part)
+
+        with (
+            pytest.raises(MetaStoreError, match="present settings: No space left"),
+            meta_store.undone_on_failure(),
+        ):
+            pytest.fail("Nothing may change if it could not be undone.")
+
+        assert self.contents(addon_dir) == before
+
+    def test_anki_ended_in_the_middle(self, meta, addon_dir):
+        meta_store.save(GOOD)
+        shutil.copy(meta, f"{meta}.before")
+
+        meta_store.check()
+
+        assert files(addon_dir) == ["meta.json", "meta.json.bak"]
 
 
 class TestLockedFile:

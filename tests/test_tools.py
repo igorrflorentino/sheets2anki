@@ -36,6 +36,7 @@ def project(tmp_path):
         "libs/bs4/builder.py": "1\n2\n3\n4\n",
         ".venv/lib/site.py": "1\n2\n3\n4\n",
         "htmlcov/index.html": "1\n2\n3\n4\n",
+        "tools/node_modules/x/index.js": "1\n2\n3\n4\n",
     }
     for name, text in files.items():
         path = root / name
@@ -49,7 +50,9 @@ def test_files_within_the_limit(check_loc, project, capsys):
     assert capsys.readouterr().out == "2 files checked, the longest has 3 lines\n"
 
 
-@pytest.mark.parametrize("name", ["src/ui/dialog.py", "main.py", "tools/new/x.js"])
+@pytest.mark.parametrize(
+    "name", ["src/ui/dialog.py", "main.py", "tools/new/x.js", "src/build/steps.py"]
+)
 def test_a_file_that_is_too_long(check_loc, project, capsys, name):
     path = project / name
     path.parent.mkdir(parents=True, exist_ok=True)

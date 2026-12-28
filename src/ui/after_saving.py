@@ -1,6 +1,7 @@
 """What the dialogs with settings do after saving them."""
 
 from collections.abc import Callable
+from collections.abc import Iterable
 from typing import Any
 
 from ..compat import mw
@@ -15,6 +16,19 @@ def show_settings_not_saved(parent: Any) -> None:
         "Settings Not Saved",
         "The settings could not be written to the add-on's folder. Check that the disk "
         "is not full and that the folder is writable.",
+    )
+
+
+def describe_old_design(problems: Iterable[str]) -> str:
+    """
+    Tells the user which cards do not have the present settings.
+
+    Args:
+        problems: See ``update_existing_note_type_templates``.
+    """
+    return (
+        "The cards of these note types still have the old settings. The next "
+        "synchronization of your decks updates them:\n" + "\n".join(problems)
     )
 
 
@@ -38,8 +52,5 @@ def apply_to_cards(
     hint = get_hint() if get_hint else ""
     details = [hint] if hint else []
     if problems:
-        details.append(
-            "The cards of these note types still have the old settings. The next "
-            "synchronization of your decks updates them:\n" + "\n".join(problems)
-        )
+        details.append(describe_old_design(problems))
     StyledMessageBox.success(parent, title, text, "\n\n".join(details))

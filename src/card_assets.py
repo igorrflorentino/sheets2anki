@@ -249,8 +249,9 @@ AI_HELP_CSS = """
   }
 }
 
-/* Also support Anki's night mode class */
-.night_mode {
+/* Anki's own night mode */
+.night_mode,
+.nightMode {
   --ai-bg: #1e1e1e;
   --ai-bg-secondary: #2d2d2d;
   --ai-text: #e0e0e0;
@@ -595,7 +596,6 @@ AI_HELP_CSS = """
 .ai-help-modal-body h4 { font-size: 15px; }
 
 .ai-help-modal-body p { margin: 8px 0; }
-.ai-help-modal-body ul, .ai-help-modal-body ol { margin: 8px auto; padding-left: 0; display: inline-block; text-align: left; }
 .ai-help-modal-body li { margin: 4px 0; }
 
 .ai-help-modal-body code {
@@ -640,8 +640,10 @@ AI_HELP_CSS = """
 /* Inline response area (for mobile) */
 .ai-help-inline {
   display: none;
+  box-sizing: border-box;
   width: 100%;
   max-width: 600px;
+  overflow-x: auto;
   margin-top: 15px;
   padding: 16px;
   background: var(--ai-bg);
@@ -670,7 +672,6 @@ AI_HELP_CSS = """
 .ai-help-inline h4 { font-size: 15px; }
 
 .ai-help-inline p { margin: 8px 0; }
-.ai-help-inline ul, .ai-help-inline ol { margin: 8px auto; padding-left: 0; display: inline-block; text-align: left; }
 .ai-help-inline li { margin: 4px 0; }
 
 .ai-help-inline code {
@@ -690,6 +691,40 @@ AI_HELP_CSS = """
   background: var(--ai-error-bg);
   border-radius: 8px;
   text-align: center;
+}
+
+/* A list and a block of code start at the left, although other text is centered. */
+.ai-help-modal-body ul,
+.ai-help-modal-body ol,
+.ai-help-inline ul,
+.ai-help-inline ol {
+  width: fit-content;
+  margin: 8px auto;
+  padding-left: 1.5em;
+  text-align: left;
+}
+
+.ai-help-modal-body li > ul,
+.ai-help-modal-body li > ol,
+.ai-help-inline li > ul,
+.ai-help-inline li > ol {
+  margin: 0;
+}
+
+.ai-help-modal-body pre,
+.ai-help-inline pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  text-align: left;
+  background: var(--ai-code-bg);
+  border-radius: 6px;
+}
+
+.ai-help-modal-body pre code,
+.ai-help-inline pre code {
+  padding: 0;
+  background: none;
 }
 
 /* Base Table Styles */

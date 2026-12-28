@@ -458,7 +458,7 @@ class TestAnotherCollection:
             name for name, _ in other.decks.children(root) if name.count("::") == 1
         ]
         other.close()
-        assert decks == ["Sheets2Anki::Biology", "Sheets2Anki::Zoology"]
+        assert decks == ["Sheets2Anki::Biology"]
 
     def test_a_backup_of_anki_was_opened(self, col, mw, connect, publish, tmp_path):
         """The settings know note types and names that the collection does not have."""
@@ -524,6 +524,74 @@ class TestDisabledStudents:
         assert not any("Bia" in name for name in names)
         # Nothing is left to ask about.
         assert syncDecks().notices == []
+
+    @pytest.mark.parametrize("reply", [False, True])
+    def test_notes_that_are_only_found_during_the_sync(self, deck, asked, reply):
+        # Regression: they were deleted without a question that names the student.
+        cm.update_deck_info(deck.key, note_types={})
+        asked.reply(reply)
+
+        report = syncDecks()
+
+        [question] = asked
+        assert "contains 1 of the 2 notes in 'Sheets2Anki::Biology', or" in question
+        assert "or their students are disabled (Bia)." in question
+        assert set(deck.notes()) == ({"Ana_1"} if reply else {"Ana_1", "Bia_1"})
+        assert report.is_complete
+        if not reply:
+            # Now the sync knows them, and asks before it begins.
+            asked.reply(False)
+            assert syncDecks() is None
+            assert "• Bia (1 note)" in asked[1]
+
+    def test_a_deck_that_is_connected_again(
+        self, col, connect, publish, students, asked
+    ):
+        # Regression: the user had agreed to delete Bia's notes in the other deck, so the
+        # add-on did not know her any more. It deleted those in this one without a question.
+        students("Ana", "Bia", auto_remove_disabled_students=True)
+        first, second = connect("SHEET1", "Biology"), connect("SHEET2", "Physics")
+        for name, sheet_id in (("Biology", "SHEET1"), ("Physics", "SHEET2")):
+            publish(sheet_id, ("1", "q", "a", "true", "Ana, Bia"), title=name)
+        syncDecks()
+        cm.disconnect_deck(first.url)
+        students("Ana")
+        asked.reply(True)
+        syncDecks()
+        assert set(second.notes()) == {"Ana_1"}
+
+        connect("SHEET1", "Biology")
+        asked.reply(False)
+
+        assert syncDecks() is None
+        assert "• Bia (1 note)" in asked[1]
+        assert set(first.notes()) == {"Ana_1", "Bia_1"}
+
+    @pytest.mark.parametrize("reply", [False, True])
+    def test_another_spreadsheet_with_the_same_title(
+        self, col, connect, publish, students, asked, reply
+    ):
+        """Regression: looking for Bia's notes took over all note types of that name."""
+        students("Ana", "Bia", auto_remove_disabled_students=True)
+        first = connect("SHEET1", "Biology")
+        rows = [(str(n), f"q{n}", "a", "true", "Ana") for n in range(5)]
+        publish("SHEET1", *rows, title="Biology")
+        syncDecks()
+        notes = {note.id: note["QUESTION"] for note in first.notes().values()}
+        cm.disconnect_deck(first.url, remember=False)  # as version 3.0.3 did
+
+        connect("SHEET2", "Biology")
+        rows = [(str(n), f"other {n}", "a", "true", "Ana, Bia") for n in range(3)]
+        publish("SHEET2", *rows, title="Biology")
+        syncDecks()
+        students("Ana")
+        asked.reply(reply)
+        syncDecks()
+        students("Ana", "Bia", auto_remove_disabled_students=False)
+        syncDecks()
+
+        assert len(asked) == 1 and "• Bia (3 notes)" in asked[0]
+        assert {i: col.get_note(i)["QUESTION"] for i in notes} == notes
 
     def test_a_student_without_notes_is_forgotten(self, col, deck, asked):
         col.remove_notes([deck.notes()["Bia_1"].id])

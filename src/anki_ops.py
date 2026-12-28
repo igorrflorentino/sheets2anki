@@ -6,6 +6,7 @@ deck for an id that no longer exists. Both have deleted cards the user never mea
 touch, so code that reads or removes anything goes through these helpers instead.
 """
 
+from collections import Counter
 from collections.abc import Iterable
 from collections.abc import Iterator
 from typing import Any
@@ -227,6 +228,14 @@ def note_ids_of_types(col: Any, note_type_ids: Iterable[int]) -> list[int]:
     """Returns the notes of these note types, in any deck."""
     ids = _placeholders(list(note_type_ids))
     return col.db.list(f"select id from notes where mid in ({ids})") if ids else []
+
+
+def note_counts(col: Any, deck_ids: Iterable[int] | None = None) -> Counter[int]:
+    """Returns the number of notes of each note type, optionally only in these decks."""
+    if deck_ids is None:
+        return Counter(dict(col.db.all("select mid, count() from notes group by mid")))
+    query = "select mid from notes where id in (select nid from cards where {})"
+    return Counter(_ids_from_cards(col, query, deck_ids))
 
 
 def hold_all_notes_of(

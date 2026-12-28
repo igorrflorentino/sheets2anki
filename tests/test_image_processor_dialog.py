@@ -125,6 +125,29 @@ class TestTheTest:
         assert "first" in self.run(dialog, click)[-1]
         assert web.requests == []
 
+    @pytest.mark.parametrize("field", ["key_input", "url_input"])
+    def test_a_change_after_it(self, dialog, click, reply, field):
+        # Regression: "Everything works" stayed there, next to another key.
+        before = dialog.test_result.text()
+        reply({"success": True}, READY)
+        self.run(dialog, click)
+
+        getattr(dialog, field).insert("x")
+
+        assert (
+            dialog.test_result.text() == before == "Checks the API key and the Web App."
+        )
+
+    def test_a_change_meanwhile(self, dialog, click, monkeypatch, web):
+        released = threading.Event()
+        monkeypatch.setattr(module, "check_imgbb_key", lambda _: released.wait(10))
+        QTimer.singleShot(50, lambda: dialog.key_input.setText("OTHER"))
+
+        assert self.run(dialog, click) == ["Checks the API key and the Web App."]
+
+        released.set()
+        assert web.requests == []
+
     def test_closing_the_dialog_meanwhile(self, dialog, click, monkeypatch):
         released = threading.Event()
         monkeypatch.setattr(module, "check_imgbb_key", lambda _: released.wait(10))

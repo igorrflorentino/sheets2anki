@@ -56,6 +56,7 @@ _INSTALLATION = (
     "To update the script, paste it over the old one, then: Deploy → Manage deployments → "
     "Edit → Version: New version → Deploy."
 )
+_TEST_HELP = "Checks the API key and the Web App."
 
 
 class ImageProcessorConfigDialog(QDialog):
@@ -181,9 +182,12 @@ class ImageProcessorConfigDialog(QDialog):
 
     def _make_test_section(self) -> QGroupBox:
         self.test_button = self._make_action("Test Configuration", self._test)
-        self.test_result = QLabel("Checks the API key and the Web App.")
+        self.test_result = QLabel(_TEST_HELP)
         self.test_result.setTextFormat(TextFormat_PlainText)
         self.test_result.setWordWrap(True)
+        for field in (self.key_input, self.url_input):
+            # The result is only valid for what was tested.
+            field.textChanged.connect(lambda _: self.test_result.setText(_TEST_HELP))
         section = QGroupBox("Test")
         layout = QVBoxLayout(section)
         layout.setSpacing(10)
@@ -243,7 +247,7 @@ class ImageProcessorConfigDialog(QDialog):
         try:
             self._run_test(*self._entered())
         except OperationCancelled:
-            pass  # The user closed the dialog.
+            pass  # The user closed the dialog, or changed what is being tested.
         except ImageProcessorError as e:
             self._report(f"❌ {e}")
         finally:
@@ -268,8 +272,11 @@ class ImageProcessorConfigDialog(QDialog):
 
     def _check(self, what: str, function: Callable[..., Any], *args: str) -> Any:
         self._report(f"Checking the {what}...")
+        tested = self._entered()
         return run_off_thread(
-            function, *args, is_cancelled=lambda: not self.isVisible()
+            function,
+            *args,
+            is_cancelled=lambda: not self.isVisible() or self._entered() != tested,
         )
 
     def _report(self, line: str) -> None:

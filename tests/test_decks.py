@@ -148,6 +148,18 @@ class TestReconnecting:
         assert deck_name(col, other) == "Sheets2Anki::Biology_2"
         assert connect("S1").deck_id != other.deck_id
 
+    def test_another_spreadsheet_has_the_deck_now(self, col, connect):
+        """Version 3.0.3 put two spreadsheets with the same title into one deck."""
+        first, second = connect("S1"), connect("S2", "Physics")
+        shared = first.deck_id
+        cm.disconnect_deck(first.url)
+        cm.link_local_deck(second.key, shared, "Sheets2Anki::Biology")
+
+        again = connect("S1")
+
+        assert second.deck_id == shared
+        assert deck_name(col, again) == "Sheets2Anki::Biology_2"
+
     def test_notes_of_a_forgotten_deck_are_adopted(self, col, connect, study):
         """For example after ``meta.json`` was deleted."""
         deck = connect()
@@ -198,6 +210,59 @@ class TestReconnecting:
         [name] = again.info["note_types"].values()
         assert name == note.note_type()["name"]
         assert name == "Sheets2Anki - Biology 2 - Ana - Basic"
+
+    TAB_7, TAB_8 = (
+        [("1", "What is DNA?", "a molecule", "true", "Ana")],
+        [("1", "What is an acid?", "it donates protons", "true", "Ana")],
+    )
+
+    @pytest.fixture
+    def biology(self, connect, remote_deck):
+        """A spreadsheet of which one tab was connected."""
+        deck = connect("S1", gid="7", content=remote_deck(*self.TAB_7))
+        deck.sync(*self.TAB_7)
+        return deck
+
+    def test_another_tab_gets_a_deck_of_its_own(
+        self, col, connect, biology, remote_deck, study
+    ):
+        # Regression: "disconnect the deck and add the link of the right tab" wrote the
+        # questions of that tab into the notes of the first one, if their ids were equal.
+        note = biology.notes()["Ana_1"]
+        study(note)
+        first_id = biology.deck_id
+        cm.disconnect_deck(biology.url)
+        content = remote_deck(*self.TAB_8)
+        other_link = biology.url.replace("gid=7", "gid=8")
+
+        preview = decks.preview_local_deck(col, other_link, "Biology", content)
+        other = connect("S1", gid="8", content=content)
+
+        assert preview == ("Sheets2Anki::Biology_2", False)
+        assert (deck_name(col, other), other.info["sheet_gid"]) == (preview[0], "8")
+        assert other.sync(*self.TAB_8).created == 1
+        assert col.get_note(note.id)["QUESTION"] == "What is DNA?"
+
+        # The first tab finds its deck again, too.
+        cm.disconnect_deck(other.url)
+        again = connect("S1", gid="7", content=remote_deck(*self.TAB_7))
+        assert again.deck_id == first_id
+        assert again.sync(*self.TAB_7).unchanged == 1
+        assert note.id in {n.id for n in again.notes().values()}
+
+    @pytest.mark.parametrize("gid, content", [("7", TAB_8), ("8", TAB_7), (None, None)])
+    def test_the_same_tab_goes_on(
+        self, col, connect, biology, remote_deck, gid, content
+    ):
+        """Its rows may have changed, or its link: the first tab has several."""
+        deck_id = biology.deck_id
+        col.decks.rename(deck_id, "My biology")
+        cm.disconnect_deck(biology.url)
+
+        content = remote_deck(*content) if content else None
+        again = connect("S1", gid=gid, content=content)
+
+        assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, gid)
 
 
 def deck_id_of(info):
@@ -258,6 +323,83 @@ class TestLocalDeck:
         assert decks.current_name(col, deck.info) == "Sheets2Anki::Biology"
 
 
+def test_connected_spreadsheets_find_their_decks_first(col, connect):
+    """A restored backup may have two that lead to the same one."""
+    first = connect("S1")
+    deck_id = first.deck_id
+    cm.disconnect_deck(first.url)
+    second = connect("S2", "Physics")
+    meta = cm.get_meta()
+    for info in cm.known_decks(meta).values():
+        info.update(local_deck_id=77, local_deck_name="Sheets2Anki::Biology")
+    cm.save_meta(meta)
+
+    decks.relink_local_decks(col)
+
+    assert second.deck_id == deck_id
+    assert deck_id_of(cm.get_disconnected_decks()["S1"]) == 77
+
+
+class TestProfiles:
+    """All profiles of Anki share the settings, but not the decks."""
+
+    @pytest.fixture
+    def moved(self, col, connect):
+        """A deck the user moved, after another profile was synchronized."""
+        deck = connect()
+        col.decks.rename(deck.deck_id, "My biology")
+        deck_id = deck.deck_id
+        cm.link_local_deck(deck.key, 77, "Sheets2Anki::Biology")
+        return deck, deck_id
+
+    def test_each_of_them_has_its_own_deck(self, col, moved):
+        # Regression: only the deck of the last synchronization was known. In the other
+        # profile, the next one created a second deck.
+        deck, deck_id = moved
+        assert (deck.info["local_deck_id"], deck.info["other_deck_ids"]) == (
+            77,
+            [deck_id],
+        )
+
+        assert decks.current_name(col, deck.info) == "My biology"
+        assert decks.own_area(col, deck.key) == [deck_id]
+        assert ensure_local_deck(col, deck.key) == (deck_id, "My biology", False)
+        assert (deck.info["local_deck_id"], deck.info["other_deck_ids"]) == (
+            deck_id,
+            [77],
+        )
+
+    def test_the_last_one_that_exists_counts(self, col, connect):
+        deck = connect()
+        ids = [col.decks.id(name) for name in ("Old", "New", "Gone")]
+        col.decks.remove([ids.pop()])
+        cm.update_deck_info(deck.key, local_deck_id=77, other_deck_ids=[*ids, 88, 1])
+
+        assert decks.current_name(col, deck.info) == "New"
+
+    def test_connecting_again(self, col, connect, moved):
+        deck, deck_id = moved
+        cm.disconnect_deck(deck.url)
+
+        again = connect()
+
+        assert (again.deck_id, again.info["other_deck_ids"]) == (deck_id, [77])
+
+    def test_another_spreadsheet_does_not_get_the_deck(self, col, connect, moved):
+        deck, deck_id = moved
+        col.decks.rename(deck_id, "Sheets2Anki::Physics")
+
+        assert deck_name(col, connect("S2", "Physics")) == "Sheets2Anki::Physics_2"
+
+    def test_a_renamed_spreadsheet(self, col, connect, moved):
+        deck, deck_id = moved
+        col.decks.rename(deck_id, "Sheets2Anki::Biology")
+
+        decks.apply_remote_title(col, deck.url, "Bio 2")
+
+        assert col.decks.name(deck_id) == "Sheets2Anki::Bio 2"
+
+
 class TestArea:
     def test_decks_of_other_spreadsheets_are_left_out(self, col, connect):
         outer = connect("S1", "Outer")
@@ -268,6 +410,15 @@ class TestArea:
 
         assert decks.own_area(col, "S1") == [outer.deck_id, sub]
         assert decks.own_area(col, "S2") == [inner.deck_id, deep]
+
+    def test_decks_of_disconnected_spreadsheets_are_left_out(self, col, connect):
+        # Regression: they were deleted together with the deck above them, although the
+        # user had been told that they stay.
+        outer, inner = connect("S1", "Outer"), connect("S2", "Inner")
+        col.decks.rename(inner.deck_id, "Sheets2Anki::Outer::Inner")
+        cm.disconnect_deck(inner.url)
+
+        assert decks.own_area(col, "S1") == [outer.deck_id]
 
     def test_the_default_deck_is_left_out(self, col, connect):
         # Regression: a sync removed "empty" decks below the local deck. Below this one,
@@ -295,7 +446,8 @@ class TestRenamedSpreadsheet:
         deck = connect()
         deck.sync(ROW, ("2", "{{c1::x}}", "", "true", "Ana"))
         study(deck.notes()["Ana_1"])
-        group = col.decks.add_config("Sheets2Anki - Biology")
+        apply_automatic_deck_options_system()
+        group = options_of(col, deck)
         group["new"]["perDay"] = 7
         col.decks.update_config(group)
 
@@ -409,17 +561,27 @@ class TestRenamedSpreadsheet:
         names = {group["name"] for group in col.decks.all_config()}
         assert {"Sheets2Anki - Bio 2", "Sheets2Anki - Biology"} <= names
 
-    @pytest.mark.parametrize("disconnected", [False, True])
-    def test_an_options_group_two_decks_use(self, col, connect, disconnected):
-        # Regression: the first deck lost its options, and the second one kept the name.
+    @pytest.fixture
+    def two_decks_with_one_group(self, col, connect):
+        """Version 3.0.3 neither made titles unique nor stored the options groups."""
         cm.set_deck_options_mode("individual")
         first, second = connect("S1", "Biology"), connect("S2", "Physics")
-        # Older versions did not make names unique.
         cm.update_deck_info(second.key, remote_deck_name="Biology")
-        apply_automatic_deck_options_system()
-        group = options_of(col, first)
+        group = col.decks.add_config("Sheets2Anki - Biology")
         group["new"]["perDay"] = 77
         col.decks.update_config(group)
+        for deck in (first, second):
+            col.decks.set_config_id_for_deck_dict(
+                col.decks.get(deck.deck_id), group["id"]
+            )
+        return first, second, group
+
+    @pytest.mark.parametrize("disconnected", [False, True])
+    def test_an_options_group_two_decks_use(
+        self, col, two_decks_with_one_group, disconnected
+    ):
+        # Regression: the first deck lost its options, and the second one kept the name.
+        first, second, group = two_decks_with_one_group
         if disconnected:
             first_id = first.deck_id
             cm.disconnect_deck(first.url)
@@ -447,8 +609,93 @@ class TestRenamedSpreadsheet:
 
         now = options_of(col, deck)
         assert (now["name"], now["id"]) == ("My settings", group["id"])
-        assert cm.get_options_groups()["Sheets2Anki - Bio 2"] == group["id"]
-        assert "Sheets2Anki - Biology" not in cm.get_options_groups()
+        assert cm.get_options_groups()[deck.key] == [group["id"]]
+
+    def test_two_decks_with_one_title_get_a_group_each(
+        self, col, two_decks_with_one_group
+    ):
+        first, second, group = two_decks_with_one_group
+
+        for _ in range(2):
+            apply_automatic_deck_options_system()
+
+            assert options_of(col, first)["id"] == group["id"]
+            own = options_of(col, second)
+            assert (own["name"], own["new"]["perDay"]) == (
+                "Sheets2Anki - Biology_2",
+                77,
+            )
+
+    def test_a_group_with_a_number(self, col, two_decks_with_one_group):
+        _, second, _ = two_decks_with_one_group
+        apply_automatic_deck_options_system()
+        assert options_of(col, second)["name"] == "Sheets2Anki - Biology_2"
+
+        self.rename(col, second, "Chemistry")
+
+        assert options_of(col, second)["name"] == "Sheets2Anki - Chemistry"
+
+    def test_the_name_of_another_group(self, col, connect):
+        """After an update from a version that did not store the ids."""
+        cm.set_deck_options_mode("individual")
+        deck = connect()
+        apply_automatic_deck_options_system()
+        group = options_of(col, deck)
+        cm.save_options_groups({})
+        col.decks.add_config("Sheets2Anki - Bio 2")
+
+        self.rename(col, deck, "Bio 2")
+        apply_automatic_deck_options_system()
+
+        own = options_of(col, deck)
+        assert (own["name"], own["id"]) == ("Sheets2Anki - Bio 2_2", group["id"])
+
+    def test_a_deck_with_options_of_the_user(self, col, connect):
+        cm.set_deck_options_mode("individual")
+        deck = connect()
+        mine = col.decks.add_config("Mine")
+        col.decks.set_config_id_for_deck_dict(col.decks.get(deck.deck_id), mine["id"])
+
+        self.rename(col, deck, "Bio 2")
+        assert options_of(col, deck)["name"] == "Mine"
+        assert cm.get_options_groups() == {}
+
+        # What the mode says counts, as before.
+        apply_automatic_deck_options_system()
+        assert options_of(col, deck)["name"] == "Sheets2Anki - Bio 2"
+
+    @pytest.mark.parametrize("connected", [False, True])
+    def test_the_title_of_another_spreadsheet(self, col, connect, connected):
+        # Regression: the deck got the options of the other spreadsheet, and the limits the
+        # user had chosen for it were lost.
+        cm.set_deck_options_mode("individual")
+        other, deck = connect("S1", "Chemistry"), connect("S2", "Biology")
+        apply_automatic_deck_options_system()
+        group = options_of(col, deck)
+        group["new"]["perDay"] = 77
+        col.decks.update_config(group)
+        if not connected:
+            cm.disconnect_deck(other.url)
+
+        self.rename(col, deck, "Chemistry")
+        apply_automatic_deck_options_system()
+
+        own = options_of(col, deck)
+        assert (own["id"], own["new"]["perDay"]) == (group["id"], 77)
+        title = "Chemistry #conflict1" if connected else "Chemistry_2"
+        assert own["name"] == f"Sheets2Anki - {title}"
+
+    def test_manual_mode(self, col, connect):
+        """Then the options groups belong to the user, whatever they are called."""
+        cm.set_deck_options_mode("manual")
+        deck = connect()
+        group = col.decks.add_config("Sheets2Anki - Biology")
+        col.decks.set_config_id_for_deck_dict(col.decks.get(deck.deck_id), group["id"])
+
+        self.rename(col, deck, "Bio 2")
+
+        assert options_of(col, deck)["name"] == "Sheets2Anki - Biology"
+        assert cm.get_options_groups() == {}
 
     def test_the_local_deck_is_gone(self, col, connect):
         deck = connect()

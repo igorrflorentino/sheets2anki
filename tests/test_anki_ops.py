@@ -60,6 +60,7 @@ class TestLookup:
         assert anki_ops.note_ids_in_decks(col, []) == []
         assert anki_ops.card_ids_in_decks(col, []) == []
         assert anki_ops.note_type_ids_in_decks(col, []) == []
+        assert anki_ops.note_counts(col, []) == {}
         assert anki_ops.note_ids_of_types(col, []) == []
 
 
@@ -75,6 +76,7 @@ class TestFilteredDecks:
         assert anki_ops.note_ids_in_decks(col, tree) == [inside.id]
         assert anki_ops.card_ids_in_decks(col, tree) == [inside.cards()[0].id]
         assert anki_ops.note_type_ids_in_decks(col, tree) == [inside.mid]
+        assert anki_ops.note_counts(col, tree) == {inside.mid: 1}
         assert anki_ops.home_deck_id(inside.cards()[0]) == col.decks.id("Bio::Child")
 
     def test_removing_a_deck_sends_visitors_home(self, col, add_basic, filtered):

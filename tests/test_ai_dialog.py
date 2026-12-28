@@ -309,6 +309,8 @@ def test_the_key_leaves_the_cards(enabled, col, connect, settings, dialogs, clic
     assert "claude-key" not in templates(col)
     assert "Your API key was removed from your cards" in dialogs.text
     assert "Synchronize with AnkiWeb" in dialogs.text
+    # Regression: it only spoke of all cards, but there may be more in other profiles.
+    assert "If you use the add-on in other profiles" in dialogs.text
 
 
 def test_mobile_support(col, connect, dialog, dialogs, click):
@@ -319,6 +321,26 @@ def test_mobile_support(col, connect, dialog, dialogs, click):
 
     assert "claude-key" in templates(col)
     assert "use the buttons on your other devices" in dialogs.text
+    assert "contain another API key" not in dialogs.text
+
+
+def test_a_copy_keeps_the_old_key(col, connect, settings, dialogs, click):
+    # Regression: there was not a word about it. The user replaces a key because the old
+    # one must not be used any more.
+    set_ai_assistance_config(mobile_enabled=True)
+    connect().sync(("1", "Q", "A"))
+    note_type = next(m for m in col.models.all() if "Sheets2Anki" in m["name"])
+    copy = col.models.copy(note_type)
+    dialog = AIAssistanceConfigDialog()
+    dialog.api_key_input.setText("new-key")
+
+    click(dialog, "Save")
+
+    assert "claude-key" not in json.dumps(col.models.get(note_type["id"]))
+    assert "claude-key" in json.dumps(col.models.get(copy["id"]))
+    assert "These card types contain another API key:" in dialogs.text
+    assert f"{copy['name']}: Card 1" in dialogs.text
+    assert f"{note_type['name']}: Card 1" not in dialogs.text
 
 
 def test_note_types_that_need_a_synchronization(col, connect, dialog, dialogs, click):

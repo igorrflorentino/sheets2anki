@@ -3,8 +3,10 @@
 import json
 import re
 import urllib.parse
+from itertools import pairwise
 
 import pytest
+from aqt.qt import QWebEngineView
 
 from src.card_assets import AI_HELP_BUTTON_HTML
 from src.card_assets import AI_HELP_CSS
@@ -13,6 +15,7 @@ from src.card_assets import TIMER_HTML
 from src.card_assets import TIMER_JS_BACK
 from src.card_assets import TIMER_JS_FRONT
 from src.config_manager import set_ai_assistance_config
+from src.templates_and_definitions import generate_ai_assistance_js
 
 pytestmark = pytest.mark.integration
 
@@ -586,6 +589,135 @@ def test_answers_cannot_do_harm(text, html, page):
     assert shown_html(page, text) == html
     assert page.js("hacked") == 0
     assert page.blocked == []
+
+
+# =============================================================================
+# THE LOOKS OF AN ANSWER
+# =============================================================================
+
+
+class NarrowPage:
+    """
+    A page as wide as a phone, with the AI buttons.
+
+    Attributes:
+        box: The element that shows the answers.
+    """
+
+    WIDTH = 400
+
+    # Returns where the first letter of each line in an element is.
+    _LINES = r"""
+        (function(element) {
+          var walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          var range = document.createRange(), lines = [];
+          for (var node; (node = walker.nextNode());) {
+            for (var match, line = /^\s*\S/gm; (match = line.exec(node.nodeValue));) {
+              range.setStart(node, line.lastIndex - 1);
+              range.setEnd(node, line.lastIndex);
+              lines.push(range.getBoundingClientRect().toJSON());
+            }
+          }
+          return lines;
+        })"""
+
+    def __init__(self, page, box: str) -> None:
+        self._page = page
+        self.box = box
+        self._view = QWebEngineView()  # Without a window, a page has no size.
+        self._view.setPage(page)
+        self._view.resize(self.WIDTH, 600)
+        self._view.show()
+        page.wait_for(f"window.innerWidth === {self.WIDTH}")
+        script = generate_ai_assistance_js(True, "claude", "some-model", "key-123")
+        page.show_answer(f"{AI_HELP_CSS}Mitosis{AI_HELP_BUTTON_HTML}{script}")
+
+    def close(self) -> None:
+        self._view.setPage(None)
+        self._view.hide()
+
+    def show(self, answer: str) -> list[dict]:
+        """Shows an answer, and returns where its lines begin."""
+        respond(self._page, answer)
+        return self.js(
+            f"{self._LINES}(box.firstElementChild.tagName === 'H3' ?"
+            " box.children[1] : box.firstElementChild)"
+        )
+
+    def js(self, code: str):
+        """Runs code that uses ``box``."""
+        return self._page.js(
+            f"var box = document.querySelector({json.dumps(self.box)}); {code}"
+        )
+
+
+class TestLooks:
+    """What an answer looks like in the window on a computer and below it on a phone."""
+
+    @pytest.fixture(params=["computer", "phone"])
+    def narrow(self, request, card_page):
+        on_computer = request.param == "computer"
+        page = NarrowPage(
+            card_page(on_computer=on_computer),
+            BODY if on_computer else "#ai-help-inline",
+        )
+        yield page
+        page.close()
+
+    def test_lists(self, narrow):
+        # Regression: their entries were on top of each other.
+        lines = narrow.show(
+            "Causes:\n\n- Politics\n  - alliances\n    1. military\n- Economy\n\n"
+            "1. First\n2. Second\n\n<ul><li>HTML</li></ul>"
+        )
+
+        causes, politics, alliances, military, economy, first, second, _html = lines
+        for above, below in pairwise(lines):
+            assert below["top"] >= above["bottom"]
+        assert politics["left"] == economy["left"]
+        assert politics["left"] < alliances["left"] < military["left"]
+        assert first["left"] == second["left"]
+        # The list as a whole is in the middle, like other text.
+        assert causes["left"] - 30 < politics["left"] < narrow.WIDTH / 2
+
+    def test_bullets(self, narrow):
+        [line] = narrow.show("- " + "a long entry " * 20)
+
+        # There is room for them, although the list is as wide as the answer.
+        assert line["left"] >= narrow.js("box.getBoundingClientRect().left") + 15
+
+    def test_code(self, narrow):
+        lines = narrow.show("```\nif x:\n    y()\nz(" + "1, " * 200 + ")\n```")
+
+        condition, action, long = lines
+        # Python without its indentation is another program.
+        assert condition["left"] == long["left"] < action["left"]
+        assert narrow.js("""
+            var code = box.querySelector('pre');
+            [getComputedStyle(code).overflowX, code.scrollWidth > 1000]
+        """) == ["auto", True]
+        assert narrow.js("document.documentElement.scrollWidth") == narrow.WIDTH
+
+    def test_a_wide_table(self, narrow):
+        narrow.show("|" + "a long word|" * 20 + "\n|" + "---|" * 20 + "\n|1|2|")
+
+        # The answer can be scrolled sideways, not the whole card.
+        assert narrow.js("document.documentElement.scrollWidth") == narrow.WIDTH
+        assert narrow.js("box.offsetWidth <= box.parentElement.clientWidth")
+        right_edge = narrow.js("""
+            var cell = box.querySelector('th:last-child');
+            cell.scrollIntoView();
+            cell.getBoundingClientRect().right""")
+        assert right_edge < narrow.WIDTH
+
+    @pytest.mark.parametrize("name", ["nightMode", "night_mode"])
+    def test_night_mode(self, narrow, name):
+        """Anki tells cards about it with a class. Not every device has both."""
+        narrow.show("Answer")
+
+        narrow.js(f"document.body.classList.add('{name}'); 1")
+
+        assert narrow.js("getComputedStyle(box).color") == "rgb(224, 224, 224)"
 
 
 # =============================================================================

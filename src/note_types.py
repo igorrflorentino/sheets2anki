@@ -9,15 +9,17 @@ import copy
 import itertools
 import re
 from collections.abc import Callable
+from collections.abc import Iterable
 from typing import Any
 
 from . import naming
 from .anki_ops import add_on_note_type_ids
 from .anki_ops import forget_undo_history
+from .anki_ops import note_counts
 from .config_manager import get_ai_assistance_config
 from .config_manager import get_deck_id
-from .config_manager import get_disconnected_decks
 from .config_manager import get_global_student_config
+from .config_manager import get_known_decks
 from .config_manager import get_remote_decks
 from .config_manager import register_note_types
 from .config_manager import unique_names
@@ -70,28 +72,41 @@ def note_type_owners(deck_info: dict[str, Any]) -> dict[int, Owner]:
 
 def note_types_of_deck(deck_key: str) -> set[int]:
     """Returns the note types registered for a spreadsheet, connected or not."""
-    return {
-        int(note_type_id)
-        for decks in (get_remote_decks(), get_disconnected_decks())
-        for note_type_id in decks.get(deck_key, {}).get("note_types", {})
-    }
+    info = get_known_decks().get(deck_key, {})
+    return {int(note_type_id) for note_type_id in info.get("note_types", {})}
 
 
 def note_types_of_other_decks(deck_key: str) -> set[int]:
     """Returns the note types registered for other spreadsheets, connected or not."""
     return {
         int(note_type_id)
-        for decks in (get_remote_decks(), get_disconnected_decks())
-        for key, info in decks.items()
+        for key, info in get_known_decks().items()
         if key != deck_key
         for note_type_id in info["note_types"]
     }
 
 
-class DeckNoteTypes:
-    """Finds the note types of one deck, creating those that do not exist yet."""
+def group_by_student(col: Any, note_type_ids: Iterable[int]) -> list[list[int]]:
+    """
+    Groups note types whose names differ in nothing but the kind. The notes of such a group
+    are those of one student in one deck.
+    """
+    groups: dict[str, list[int]] = {}
+    for note_type_id in sorted(note_type_ids):
+        name = _KIND.sub("", col.models.get(note_type_id)["name"])
+        groups.setdefault(name, []).append(note_type_id)
+    return list(groups.values())
 
-    def __init__(self, col: Any, url: str) -> None:
+
+class DeckNoteTypes:
+    """
+    Finds the note types of one spreadsheet, creating those that do not exist yet.
+
+    Args:
+        deck_ids: The local decks of the spreadsheet.
+    """
+
+    def __init__(self, col: Any, url: str, deck_ids: Iterable[int]) -> None:
         self._col = col
         self._url = url
         deck_key = get_deck_id(url)
@@ -103,11 +118,12 @@ class DeckNoteTypes:
         # in the local deck.
         registered = {int(i) for i in deck_info["note_types"]}
         self.registered = registered & add_on_note_type_ids(col) | set(self.owners)
-        self._cache: dict[Owner, dict[str, Any]] = {}
+        self._in_deck = note_counts(col, deck_ids)
+        self._anywhere = note_counts(col)
+        self._ids: dict[Owner, int] = {}
         for note_type_id, owner in self.owners.items():
-            note_type = col.models.get(note_type_id)
-            if note_type and owner[0]:
-                self._cache.setdefault(owner, note_type)
+            if owner[0] and col.models.get(note_type_id):
+                self._use(note_type_id, owner)
 
     @property
     def exclusive(self) -> set[int]:
@@ -119,32 +135,56 @@ class DeckNoteTypes:
         """Note types registered only for other decks."""
         return self._foreign - self.registered
 
+    def _is_better(self, note_type_id: int, owner: Owner) -> bool:
+        """
+        Checks whether a note type should be the one of its owner from now on.
+
+        If there are several, that is the one with most notes in the deck. All others get
+        it as well, which forces a one-way synchronization with AnkiWeb.
+        """
+        current = self._ids.get(owner)
+        return current is None or self._use_count(note_type_id) > self._use_count(
+            current
+        )
+
+    def _use_count(self, note_type_id: int) -> tuple[int, int]:
+        """Returns the number of notes in the deck, and in the whole collection."""
+        return self._in_deck[note_type_id], self._anywhere[note_type_id]
+
+    def _use(self, note_type_id: int, owner: Owner) -> None:
+        if self._is_better(note_type_id, owner):
+            self._ids[owner] = note_type_id
+
     def adopt_by_name(self, is_ours: Callable[[list[int]], bool]) -> None:
         """
         Registers note types that exist in Anki but are missing from ``meta.json``.
 
         This is what saves the review history after the file was lost or restored from
-        an old backup.
+        an old backup. Version 3.0.3 also lost track of them when a deck was connected
+        again: it registered new ones, without a single note.
 
         Args:
-            is_ours: Looks at the notes of these note types. Their name is no proof:
-                another spreadsheet with the same title may have been connected before.
+            is_ours: Looks at the notes of these note types, which are those of one
+                student. The name is no proof: another spreadsheet with the same title may
+                have been connected before.
         """
-        known = itertools.product(known_students(), naming.KINDS)
         found: dict[int, tuple[str, str]] = {}
-        for owner in (owner for owner in known if owner not in self._cache):
+        registered = self.registered | self._foreign
+        for owner in itertools.product(known_students(), naming.KINDS):
             name = naming.note_type_name(self._deck, *owner)
-            note_type_id = self._col.models.id_for_name(name)
-            # Anki ignores case here, so this may be the note type of another student.
-            if note_type_id and note_type_id not in self.registered | self._foreign:
-                found.setdefault(int(note_type_id), owner)
-        if found and is_ours(list(found)):
-            for note_type_id, (student, kind) in found.items():
-                self._remember(student, kind, self._col.models.get(note_type_id))
+            note_type_id = int(self._col.models.id_for_name(name) or 0)
+            if not note_type_id or note_type_id in registered:
+                continue
+            if self._is_better(note_type_id, owner):
+                # Anki ignores case here, so two students may lead to the same one.
+                found.setdefault(note_type_id, owner)
+        for note_type_ids in group_by_student(self._col, found):
+            if is_ours(note_type_ids):
+                for note_type_id in note_type_ids:
+                    self._remember(*found[note_type_id], note_type_id)
 
-    def _remember(self, student: str, kind: str, note_type: dict[str, Any]) -> None:
-        note_type_id = int(note_type["id"])
-        self._cache[(student, kind)] = note_type
+    def _remember(self, student: str, kind: str, note_type_id: int) -> None:
+        self._use(note_type_id, (student, kind))
         self.owners[note_type_id] = (student, kind)
         self.registered.add(note_type_id)
         # Registered under the canonical name: that is what tells whose it is, even if
@@ -154,11 +194,11 @@ class DeckNoteTypes:
 
     def get(self, student: str, kind: str) -> dict[str, Any]:
         """Returns the note type for a student and kind."""
-        if found := self._cache.get((student, kind)):
-            return found
-        name = naming.note_type_name(self._deck, student, kind)
-        note_type = create_model(self._col, name, kind)
-        self._remember(student, kind, note_type)
+        if (student, kind) not in self._ids:
+            name = naming.note_type_name(self._deck, student, kind)
+            note_type_id = int(create_model(self._col, name, kind)["id"])
+            self._remember(student, kind, note_type_id)
+        note_type: dict[str, Any] = self._col.models.get(self._ids[student, kind])
         return note_type
 
 
@@ -176,6 +216,31 @@ def create_model(col: Any, name: str, kind: str) -> dict[str, Any]:
     )
     col.models.add_template(note_type, template)
     stored: dict[str, Any] = col.models.get(col.models.add_dict(note_type).id)
+    return stored
+
+
+def add_fields_of(col: Any, note: Any, note_type: dict[str, Any]) -> dict[str, Any]:
+    """
+    Adds the fields of a note to another note type, which the note is about to get. Without
+    them, the note would lose what the user keeps in fields they added.
+
+    Returns:
+        The note type as it is now. Fields the note has no text in are not added.
+    """
+    existing = {field["name"].casefold() for field in note_type["flds"]}
+    missing = [
+        field
+        for field in note.note_type()["flds"]
+        if field["name"].casefold() not in existing and note[field["name"]]
+    ]
+    if not missing:
+        return note_type
+    changed = copy.deepcopy(note_type)
+    for field in missing:
+        look = {key: value for key, value in field.items() if key not in ("id", "ord")}
+        col.models.add_field(changed, {**col.models.new_field(field["name"]), **look})
+    col.models.update_dict(changed)
+    stored: dict[str, Any] = col.models.get(note_type["id"])
     return stored
 
 
@@ -213,8 +278,7 @@ def _registered_kinds() -> dict[int, str]:
     """Returns the kind of every note type registered for any deck."""
     return {
         note_type_id: kind
-        for decks in (get_remote_decks(), get_disconnected_decks())
-        for info in decks.values()
+        for info in get_known_decks().values()
         for note_type_id, (_, kind) in note_type_owners(info).items()
     }
 
@@ -271,13 +335,23 @@ def _refresh_template(
     return True
 
 
-def card_types_with_api_key(col: Any) -> list[str]:
-    """Returns the names of all card types in Anki that contain an API key."""
+def card_types_with_api_key(col: Any, other_than: str = "") -> list[str]:
+    """
+    Returns the names of all card types in Anki that contain an API key.
+
+    Args:
+        other_than: Leaves out those that only contain this key.
+    """
+
+    def keys(card_type: dict[str, Any]) -> set[str]:
+        templates = card_type["qfmt"] + card_type["afmt"]
+        return {found[2][1:-1] for found in _API_KEY.finditer(templates)}
+
     return [
         f"{note_type['name']}: {card_type['name']}"
         for note_type in col.models.all()
         for card_type in note_type["tmpls"]
-        if any(_API_KEY.search(card_type[side]) for side in ("qfmt", "afmt"))
+        if keys(card_type) - {other_than}
     ]
 
 

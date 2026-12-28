@@ -184,9 +184,9 @@ Each module starts with a docstring that says what it does and which rules it fo
 
 ### Windows (`src/ui/`)
 One module per dialog, and the parts they share: `option_dialog.py` (dialogs with one choice
-out of a few), `deck_list.py` (lists of connected decks), `after_saving.py`,
-`secret_input.py`. Modules in `src/ui/` import siblings one level up
-(`from ..compat import …`).
+out of a few), `deck_list.py` (lists of connected decks), `scroll_safe.py` (input fields that
+the mouse wheel does not change), `after_saving.py`, `secret_input.py`. Modules in `src/ui/`
+import siblings one level up (`from ..compat import …`).
 
 For a new dialog:
 
@@ -196,6 +196,8 @@ For a new dialog:
 - Call `setDefault(True)` for the main button. If it is inside another widget, and not put
   into the window directly as `fill_dialog()` does, wait until that widget is in the window:
   otherwise Qt forgets it, and Enter presses the first button.
+- Use `ScrollSafeComboBox` and `ScrollSafeSpinBox` instead of `QComboBox` and `QSpinBox`: the
+  mouse wheel would change their value while the user scrolls the window.
 - Do not call `setAutoDefault(False)`: Enter would then press the main button even if another
   one has the focus. (The only exception is the button that cancels a running sync, which
   Enter must not press.)
@@ -237,15 +239,22 @@ history:
 - **A note is deleted if its row is gone.** If the row is just not marked for
   synchronization any more, the note stays. If the row lost the name of the student or its
   `REVERSE`, or if the user disabled the student, the note is only deleted if automatic
-  removal is turned on (`note_sync._why_outdated()`).
+  removal is turned on (`note_sync._why_outdated()`). For disabled students, there is always
+  a question first, which names them.
 - **Cards that the user moved** out of the add-on's decks are updated where they are, and
   stay even if their row is deleted. Those that were moved to another subdeck of the same
   deck go back once their row changes.
+- **A note in the deck comes before one elsewhere** with the same ID. If most notes of a
+  student are in both places, the user did not move them. They are most likely from another
+  spreadsheet with the same title, such as the one of last year: older versions used the same
+  note types for both. So they are left alone (`NoteSync._moved_notes()`).
 - **If a question gets its first cloze**, or loses its last one, the existing note changes
   its type. It is not created again.
 - **A name is no proof.** A deck or note type that has the right name, but is not registered,
   is only taken over if its notes come from the spreadsheet: at least half of them must have
-  an ID and a question that are in it (`RemoteDeck.is_source_of()`).
+  an ID and a question that are in it (`RemoteDeck.is_source_of()`). This is judged for each
+  student. Notes that seem to come from another spreadsheet stay as they are, the rows get
+  notes of their own, and the user is told.
 
 ### Protection against mass deletion
 
@@ -343,18 +352,27 @@ spreadsheet, and `max_sync_retries` how often it tries to download it.
 ## Backups
 
 `backup_system.py` writes ZIP files. A simple backup has the settings and the list of
-connected decks, a complete one also the decks with their cards and review history. No backup
-contains the `SECRET_SETTINGS`. But while mobile support is turned on, the key of the AI is a
-part of the card templates, and so of complete backups.
+connected decks. A complete one also has all cards below the deck "Sheets2Anki", and those in
+the decks of all known spreadsheets, wherever these decks are, and even if they were
+disconnected. No backup contains the `SECRET_SETTINGS`. But while mobile support is turned on,
+the key of the AI is a part of the card templates, and so of complete backups.
 
-A full restore is one transaction: it either succeeds, or changes nothing.
+A restore either succeeds, or changes nothing: a full one is a single transaction, and the
+settings are put back if it fails (`config_manager.undone_on_failure()`).
 
-- The cards in the backup replace those in Anki, and the cards that the add-on created since
-  then are deleted.
+- A full restore replaces what a complete backup covers. Cards that the add-on created since
+  then for the same spreadsheets are deleted.
 - All other cards that are not in the backup stay: those of the user, and those that a backup
-  of an older version left out.
+  of an older version left out. The user is told how many there are.
+- Notes that are only in other decks of the user keep their content, tags and history, even if
+  the backup has them. Anki would replace their content, too.
+- Spreadsheets that were connected since then stay connected, also if only the settings are
+  restored. If a deck of theirs has the name of one in the backup, it gets another name.
+- The settings take effect in the cards at once. There is one exception: mobile support stays
+  off if it would write a key into the cards that is not in them now.
 - Anki's "Undo" would only bring back the decks, but not the settings that belong to them. So
-  a restore clears it. Instead, the add-on creates a safety backup first.
+  a restore clears it. Instead, the add-on creates a safety backup first. It has everything
+  that is about to be replaced.
 
 ## Development setup
 

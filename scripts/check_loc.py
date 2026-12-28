@@ -15,16 +15,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 _SUFFIXES = (".py", ".js", ".css", ".html")
 # Folders with third-party or generated files. Hidden folders are left out, too.
-_OTHER_FOLDERS = {"libs", "build", "dist", "htmlcov", "node_modules", "venv"}
+_OTHER_FOLDERS = {"libs", "build", "dist", "htmlcov", "venv"}  # in the root folder
+_OTHER_FOLDERS_ANYWHERE = {"node_modules"}
 
 
 def _source_files(root: Path) -> Iterator[Path]:
+    left_out = _OTHER_FOLDERS | _OTHER_FOLDERS_ANYWHERE
     for folder, subfolders, files in os.walk(root):
         subfolders[:] = [
             name
             for name in subfolders
-            if name not in _OTHER_FOLDERS and not name.startswith(".")
+            if name not in left_out and not name.startswith(".")
         ]
+        left_out = _OTHER_FOLDERS_ANYWHERE
         yield from (Path(folder, name) for name in files if name.endswith(_SUFFIXES))
 
 

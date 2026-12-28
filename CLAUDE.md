@@ -72,8 +72,9 @@ Preserve this pattern.
 ### Never lose the user's notes or review history
 - Find decks, notes and note types **by id**, with the helpers in `anki_ops.py`. In Anki's search, `_` and `*` in names are wildcards (`Bio_1` also finds `Bio 1`), and `col.decks.get(id)` returns the *Default* deck for an unknown id.
 - A sync only touches notes whose note type is registered for the deck in `meta.json` (`note_types.DeckNoteTypes`) and whose `ID` starts with the name of a student. It never touches other notes, whatever their deck or note type is called.
-- Decks and note types that are not registered are only taken over if their notes come from the spreadsheet (`RemoteDeck.is_source_of`): the right name is no proof.
-- A note is deleted if its row is gone. If the row is just not marked for sync any more, it stays. If the row lost the student's name or its `REVERSE`, or the student was disabled, it is only deleted with `auto_remove_disabled_students`.
+- Decks and note types that are not registered are only taken over if their notes come from the spreadsheet (`RemoteDeck.is_source_of`): the right name is no proof. Versions up to 3.0.3 lost track of note types, and used the same ones for two spreadsheets with one title.
+- Notes that the user moved out of the deck are updated there, and never moved back or deleted. A note in the deck comes first; if most have one there, those elsewhere are another spreadsheet's (`NoteSync._moved_notes`).
+- A note is deleted if its row is gone. If the row is just not marked for sync any more, it stays. If the row lost the student's name or its `REVERSE`, or the student was disabled, it is only deleted with `auto_remove_disabled_students`, and for disabled students only after a question that names them.
 - Large deletions need the user's consent (`note_sync.is_mass_deletion`), and so does every one after a refusal (`deletion_declined`). A sheet without valid rows deletes nothing.
 - Changing the type of a note, deleting a note type or options group, and adding fields force a one-way AnkiWeb sync, which loses one side: avoid it, or tell the user (`ankiweb_sync.one_way_sync_warning`, `one_way_sync_notice`).
 

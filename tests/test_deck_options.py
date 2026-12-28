@@ -1,9 +1,11 @@
 """Options groups (presets) applied to connected decks."""
 
 import pytest
+from anki.collection import Collection
 
 from src import config_manager as cm
 from src import deck_options
+from src import decks
 from src.deck_options import apply_automatic_deck_options_system
 
 pytestmark = pytest.mark.integration
@@ -132,6 +134,60 @@ def test_a_group_the_user_renamed_stays_in_use(col, connect, option_of):
     assert option_of("Sheets2Anki") == "All my decks"
 
 
+def test_a_group_the_user_renamed_in_one_of_two_profiles(
+    col, mw, connect, option_of, tmp_path
+):
+    # Regression: only the group of the last synchronization was known. In the other
+    # profile, the next one created another group, with the default limits.
+    connect()
+    apply_automatic_deck_options_system()
+    group = groups(col)[SHARED]
+    group["name"] = "My settings"
+    col.decks.update_config(group)
+    mw.col = Collection(str(tmp_path / "other.anki2"))
+    decks.ensure_local_deck(mw.col, "SHEET1")
+    apply_automatic_deck_options_system()
+    assert set(groups(mw.col)) == {"Default", ROOT, SHARED}
+    mw.col.close()
+
+    mw.col = col
+    apply_automatic_deck_options_system()
+
+    assert option_of("Sheets2Anki::Biology") == "My settings"
+    assert SHARED not in groups(col)
+
+
+def test_a_new_spreadsheet_with_the_title_of_an_old_one(col, connect, option_of):
+    """Each spreadsheet has its own options, also after it was disconnected."""
+    cm.set_deck_options_mode("individual")
+    old = connect("S1", "Biology")
+    apply_automatic_deck_options_system()
+    group = groups(col)["Sheets2Anki - Biology"]
+    group["new"]["perDay"] = 77
+    col.decks.update_config(group)
+    cm.disconnect_deck(old.url)
+
+    connect("S2", "Biology")
+    apply_automatic_deck_options_system()
+
+    assert option_of("Sheets2Anki::Biology") == "Sheets2Anki - Biology"
+    assert option_of("Sheets2Anki::Biology_2") == "Sheets2Anki - Biology_2"
+    limits = {name: group["new"]["perDay"] for name, group in groups(col).items()}
+    assert limits["Sheets2Anki - Biology"] == 77
+    assert limits["Sheets2Anki - Biology_2"] == 20
+
+
+def test_the_last_of_several_groups_is_in_use(col, connect, option_of):
+    """A restored backup may bring one back that the user had deleted."""
+    connect()
+    ids = [col.decks.add_config(name)["id"] for name in ("First", "Last")]
+    cm.save_options_groups({SHARED: ids})
+
+    apply_automatic_deck_options_system()
+
+    assert option_of("Sheets2Anki::Biology") == "Last"
+
+
 def test_a_group_the_user_deleted_is_created_again(col, connect, option_of):
     connect()
     apply_automatic_deck_options_system()
@@ -152,7 +208,7 @@ def test_groups_are_found_by_name_after_an_update(col, connect):
     apply_automatic_deck_options_system()
 
     assert {name: group["id"] for name, group in groups(col).items()} == before
-    assert cm.get_options_groups() == {name: before[name] for name in (SHARED, ROOT)}
+    assert cm.get_options_groups() == {name: [before[name]] for name in (SHARED, ROOT)}
 
 
 def test_the_root_deck_was_renamed(col, connect, option_of):
@@ -196,6 +252,23 @@ class TestUnusedGroups:
             SHARED,
             "Sheets2Anki - my own preset",
         }
+
+    def test_the_name_tells_whose_they_are(self, col, connect):
+        """One that the user renamed is theirs, even if no deck uses it any more."""
+        cm.set_deck_options_mode("individual")
+        for key, title in (("S1", "Biology"), ("S2", "Biology"), ("S3", "Physics")):
+            deck = connect(key, title)
+            cm.update_deck_info(deck.key, remote_deck_name=title)
+        apply_automatic_deck_options_system()
+        group = groups(col)["Sheets2Anki - Physics"]
+        group["name"] = "My settings"
+        col.decks.update_config(group)
+        assert "Sheets2Anki - Biology_2" in groups(col)
+        cm.set_deck_options_mode("shared")
+
+        assert apply_automatic_deck_options_system()["cleaned_groups"] == 2
+
+        assert set(groups(col)) == {"Default", ROOT, SHARED, "My settings"}
 
     def test_never_cause_a_one_way_sync(self, col, connect, synced):
         connect()

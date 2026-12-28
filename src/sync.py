@@ -39,10 +39,12 @@ from .deck_options import apply_automatic_deck_options_system
 from .decks import apply_remote_title
 from .decks import current_name
 from .decks import ensure_local_deck
+from .decks import local_deck_ids
 from .decks import own_area
 from .image_processor import ImageProcessorError
 from .image_processor import process_images
 from .note_sync import NoteSync
+from .note_sync import disabled_students_hint
 from .note_types import update_existing_note_type_templates
 from .remote_deck import RemoteDeck
 from .remote_deck import getRemoteDeck
@@ -137,8 +139,7 @@ def _select_decks(names: list[str] | None, urls: Iterable[str] | None) -> list[s
         return list(remote_decks)
     keys_by_name = []
     for key, info in remote_decks.items():
-        deck = anki_ops.own_deck(mw.col, info.get("local_deck_id"))
-        if info.get("local_deck_name") in names or (deck and deck["name"] in names):
+        if {info["local_deck_name"], current_name(mw.col, info)}.intersection(names):
             keys_by_name.append(key)
     return keys_by_name
 
@@ -303,12 +304,11 @@ class _SyncRun:
         self._log(f"✅ Templates updated ({updated} types)")
 
     def _remove_data(self, students: set[str]) -> None:
-        if not students:
+        removed = remove_student_data(self.col, students) if students else 0
+        if not removed:
             self._log("🧹 Cleanup verification: OK")
-            return
-        removed = remove_student_data(self.col, students)
-        self._log(f"🧹 Removed data for {len(students)} disabled student(s)")
-        if removed:
+        else:
+            self._log(f"🧹 Removed data for {len(students)} disabled student(s)")
             names = ", ".join(sorted(students))
             self.report.notices.append(
                 f"Removed {removed} note(s) of disabled students: {names}"
@@ -406,12 +406,15 @@ class _SyncRun:
             self._log(f"🏷️ {renamed[0]} → {renamed[1]}: Name updated automatically")
         return remote_deck
 
-    def _confirm_deletion(self, deck_name: str, count: int, total: int) -> bool:
+    def _confirm_deletion(
+        self, deck_name: str, count: int, total: int, disabled: list[str]
+    ) -> bool:
         return StyledMessageBox.question(
             self.dialog,
             "Delete Notes?",
-            f"The spreadsheet no longer has a row for {count} of the {total} notes in "
-            f"'{deck_name}'.\n\nDelete them, with their review history?",
+            f"The spreadsheet no longer contains {count} of the {total} notes in "
+            f"'{deck_name}'{disabled_students_hint(disabled)}.\n\n"
+            f"Delete them, with their review history?",
             detailed_text=(
                 "This is right if you removed those rows, or students, on purpose.\n\n"
                 "If something went wrong in the spreadsheet, keep the notes, correct "
@@ -437,7 +440,7 @@ class _SyncRun:
         anki_ops.remove_empty_decks(
             self.col,
             [did for deck_key in remote_decks for did in own_area(self.col, deck_key)],
-            keep=[info.get("local_deck_id") for info in remote_decks.values()],
+            keep=local_deck_ids(self.col).values(),
         )
 
     def _apply_deck_options(self) -> None:

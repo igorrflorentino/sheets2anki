@@ -331,6 +331,9 @@ class GlobalStudentConfigDialog(QDialog):
             found, errors = discover_all_students(lambda: not self.isVisible())
         except OperationCancelled:
             return  # The user closed the dialog.
+        except MetaStoreError as e:
+            StyledMessageBox.critical(self, "Automatic Search", str(e))
+            return
         finally:
             self.discover_button.setEnabled(True)
             self.discover_button.setText("Auto-Discover Students")

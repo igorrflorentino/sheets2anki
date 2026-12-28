@@ -234,6 +234,8 @@ function writeLink_(sheet, row, id, url) {
   sheet.getRange(row, tagColumn).setValue(
     '<img src="' + url + '" style="max-width: 400px; height: auto;">'
   );
+  // Otherwise Google may write it later, after the upload of the next image.
+  SpreadsheetApp.flush();
 }
 
 function describe_(processed, done, left, errors) {

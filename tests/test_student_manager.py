@@ -77,6 +77,21 @@ class TestStudentsToRemove:
     def history(self):
         cm.update_student_sync_history({"Ana", "Bia", "[MISSING_STUDENT]"})
 
+    def test_a_student_the_history_does_not_know(self, connect, students):
+        # Regression: their notes were deleted by the next sync, without a question. That
+        # was the case after a deck was connected again, or a backup was restored.
+        students("Ana", "Caio")
+        connect().sync(("1", "q", "a", "true", "Ana, Caio"), ("2", "q", "a"))
+        cm.remove_students_from_sync_history(
+            {"Ana", "Bia", "Caio", "[MISSING_STUDENT]"}
+        )
+        students("Ana", auto_remove_disabled_students=True)
+
+        assert sm.get_students_to_remove() == {"Caio"}
+
+        students("Ana", sync_missing_students_notes=False)
+        assert sm.get_students_to_remove() == {"Caio", "[MISSING_STUDENT]"}
+
     def test_nobody_unless_turned_on(self, students):
         students("Ana")
 
@@ -150,6 +165,19 @@ class TestRemoval:
 
         assert set(deck.notes()) == {f"{kept}_1", "Ana_C_1", "Mariana_1"}
 
+    def test_notes_the_user_added_by_hand_stay(self, col, connect, students):
+        students("Ana", "Bia")
+        deck = connect()
+        deck.sync(ROW)
+        note = col.new_note(deck.notes()["Bia_1"].note_type())
+        note["ID"] = "mine"
+        col.add_note(note, deck.deck_id)
+
+        assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 1}
+        assert sm.remove_student_data(col, {"Bia"}) == 1
+
+        assert set(deck.notes()) == {"Ana_1", "mine"}
+
     def test_notes_moved_elsewhere_stay(self, col, connect, students):
         students("Ana", "Bia")
         deck = connect()
@@ -178,13 +206,17 @@ class TestRemoval:
         assert set(deck.notes()) == {"Ana_1"}
 
     def test_note_types_missing_from_the_settings(self, col, connect, students):
+        # Regression: those with the right name were registered, only because all of their
+        # notes are in the local deck. They may be from another spreadsheet of that name.
         students("Ana", "Bia")
         deck = connect()
         deck.sync(ROW)
         cm.update_deck_info(deck.key, note_types={})
 
-        assert sm.remove_student_data(col, {"Bia"}) == 1
-        assert set(deck.notes()) == {"Ana_1"}
+        assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 0}
+        assert sm.remove_student_data(col, {"Bia"}) == 0
+        assert set(deck.notes()) == {"Ana_1", "Bia_1"}
+        assert deck.info["note_types"] == {}
 
     def test_an_unknown_student(self, col, connect, students):
         students("Ana", "Bia")

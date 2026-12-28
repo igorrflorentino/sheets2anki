@@ -75,6 +75,7 @@ class AddDeckDialog(QDialog):
 
         self.title = ""
         self.remote_deck: RemoteDeck | None = None
+        self._edits = 0  # how often the link was changed
         self.validation_timer = QTimer(self)
         self.validation_timer.setSingleShot(True)
         self.resize_timer = QTimer(self)
@@ -410,6 +411,7 @@ class AddDeckDialog(QDialog):
 
     def _on_url_changed(self) -> None:
         """Starts over: whatever was shown belongs to the previous link."""
+        self._edits += 1
         self.validation_timer.stop()
         self.add_button.setEnabled(False)
         self.step2_group.setVisible(False)
@@ -446,6 +448,7 @@ class AddDeckDialog(QDialog):
         """Downloads the spreadsheet and shows what is in it."""
         url = self._url()
         gid = extract_gid(url)
+        edits = self._edits
         self._show_progress(True)
         try:
             timeout, attempts = get_download_settings()
@@ -455,7 +458,8 @@ class AddDeckDialog(QDialog):
                 timeout,
                 attempts,
                 gid,
-                is_cancelled=lambda: self._url() != url or not self.isVisible(),
+                # The link may be the same again. Then, another check follows.
+                is_cancelled=lambda: self._edits != edits or not self.isVisible(),
             )
             self._show_deck_preview(self.remote_deck)
             self._show_status("URL validated successfully!", "success")
@@ -543,9 +547,7 @@ class AddDeckDialog(QDialog):
         """Connects the spreadsheet and closes the dialog."""
         url = self._url()
         try:
-            connect_deck(
-                mw.col, url, self.title, self.remote_deck, sheet_gid=extract_gid(url)
-            )
+            connect_deck(mw.col, url, self.title, self.remote_deck)
         except Exception as e:
             add_debug_message(f"Error adding {url}: {e!r}", "ADD_DECK")
             StyledMessageBox.critical(

@@ -45,13 +45,15 @@ var Range = class {
   }
   getValue() { return this.getValues()[0][0]; }
   setValue(value) {
-    for (const rows of [this.sheet.rows, this.sheet.read()]) {
-      rows[this.row - 1][this.column - 1] = value;
-    }
+    const write = (rows) => { rows[this.row - 1][this.column - 1] = value; };
+    write(this.sheet.read());
+    pending.push(() => write(this.sheet.rows));
   }
 };
 
-// What others change after a script has read a tab: it only sees that after a flush().
+// What a script writes reaches the tab with a flush(), or when the script ends. And what
+// others change after it has read a tab, it only sees after a flush().
+var pending = [];
 var copies = new Map();
 
 var Sheet = class {
@@ -76,7 +78,10 @@ var SpreadsheetApp = {
     if (!spreadsheets[id]) throw new Error("You do not have permission.");
     return { getSheets: () => spreadsheets[id] };
   },
-  flush: () => copies.clear(),
+  flush: () => {
+    pending.splice(0).forEach((write) => write());
+    copies.clear();
+  },
 };
 
 var UrlFetchApp = {
@@ -165,8 +170,8 @@ class AppsScript:
         return self.post(imgbb_api_key="KEY", spreadsheet_id="SHEET1", sheet_gid=gid)
 
     def _reply(self, call: str) -> dict:
-        self.js("copies.clear()")
         reply = json.loads(self.js(f"JSON.stringify({call})"))
+        self.js("SpreadsheetApp.flush()")
         assert reply["type"] == "JSON"
         return json.loads(reply["text"])
 

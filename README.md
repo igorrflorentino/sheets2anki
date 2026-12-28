@@ -83,7 +83,7 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 
 The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay, and so do cards that you moved to a deck outside of Sheets2Anki. If you moved a card to another deck of Sheets2Anki, it goes back as soon as its row changes.
 
-To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck.
+To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck. A copy of a spreadsheet, for example for the next year, gets a deck of its own, even if both have the same title.
 
 ## Spreadsheet schema
 
@@ -197,9 +197,9 @@ All actions are available under `Tools → Sheets2Anki`. On macOS, press `⌘` i
 
 - **No cards appear.** Check that `SYNC` is marked in the rows, and that their students are selected in `Configure Students Globally` (`Ctrl+Shift+G`). The summary after a sync shows warnings, too.
 - **Verify sheet access.** A failed download usually means the sheet is not shared as "Anyone with the link – Viewer".
-- **The wrong tab is synchronized.** A deck uses the tab that was open when you copied its link. Decks added with version 3.0.3 or earlier use the first tab. To change it, disconnect the deck and add the link of the right tab.
+- **The wrong tab is synchronized.** A deck uses the tab that was open when you copied its link. Decks added with version 3.0.3 or earlier use the first tab. To change it, disconnect the deck and add the link of the right tab. If its rows are different ones, it gets a deck of its own: select "Delete local data" when you disconnect the wrong one.
 - **Anki asks whether to upload or download.** AnkiWeb cannot merge changes to note types. The summary of the sync says when that happens, and what to choose.
-- **Go back to an earlier state.** `Tools → Sheets2Anki → Remote Decks Backup` (`Ctrl+Shift+B`) creates and restores backups. Before each sync, one is created automatically in `Documents/Sheets2Anki/AutoBackups`. By default it only contains the settings: choose the type `Complete` to include your cards and their review history. A full restore replaces these cards with those of the backup. Cards of your own that are not in the backup stay.
+- **Go back to an earlier state.** `Tools → Sheets2Anki → Remote Decks Backup` (`Ctrl+Shift+B`) creates and restores backups. Before each sync, one is created automatically in `Documents/Sheets2Anki/AutoBackups`. By default it only contains the settings: choose the type `Complete` to include the cards of your spreadsheets and their review history. A full restore replaces the deck `Sheets2Anki`, and the decks of these spreadsheets, with those of the backup. Cards of your own that are not in the backup stay, and so do your other decks.
 - **Inspect the log.** Turn on debug mode in `Tools → Sheets2Anki → Debug Mode` (`Ctrl+Shift+L`) and repeat what fails. The log is shown in the same window.
 
 If a problem persists, please open an issue at [github.com/igorrflorentino/sheets2anki/issues](https://github.com/igorrflorentino/sheets2anki/issues) and attach the relevant portion of the debug log.

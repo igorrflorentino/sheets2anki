@@ -195,6 +195,8 @@ class TestSource:
             # Rows change, and some are deleted.
             [("Ana_1", "What is a cell?"), ("Ana_2", "changed")],
             [("Ana_1", "What is a cell?"), ("Ana_9", "deleted")],
+            # Only one question changed, although two notes have it.
+            [("Ana_1", "What is a cell?"), ("Ana_2", "old"), ("Ana_2_REV", "old")],
         ],
     )
     def test_notes_from_it(self, sheet, notes):

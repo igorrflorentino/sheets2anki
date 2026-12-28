@@ -5,6 +5,7 @@ import re
 
 import pytest
 
+from src import anki_ops
 from src import config_manager as cm
 from src import naming
 from src import note_types
@@ -55,7 +56,9 @@ class TestNames:
 @pytest.mark.integration
 class TestDeckNoteTypes:
     def types(self, col, deck):
-        return note_types.DeckNoteTypes(col, deck.url)
+        return note_types.DeckNoteTypes(
+            col, deck.url, anki_ops.deck_tree_ids(col, deck.deck_id)
+        )
 
     def test_types_are_created_once_and_registered(self, col, connect):
         deck = connect()
@@ -87,6 +90,63 @@ class TestDeckNoteTypes:
         assert self.types(col, deck).get("Ana", "Basic")["id"] == created["id"]
 
     @pytest.fixture
+    def add_notes(self, col):
+        """Adds notes of a note type to a deck."""
+
+        def add(note_type_id, count, deck_id=1):
+            for _ in range(count):
+                note = col.new_note(col.models.get(note_type_id))
+                note["QUESTION"] = "q"
+                col.add_note(note, deck_id)
+
+        return add
+
+    def test_of_several_types_the_one_with_most_notes_is_used(
+        self, col, connect, add_notes
+    ):
+        # All others get it, too, which forces a one-way synchronization with AnkiWeb.
+        deck = connect()
+        name = naming.note_type_name(DECK, "Ana", "Basic")
+        ids = [note_types.create_model(col, name, "Basic")["id"] for _ in range(4)]
+        cm.register_note_types(deck.url, dict.fromkeys(ids, name))
+        assert self.types(col, deck).get("Ana", "Basic")["id"] == ids[0]
+
+        add_notes(ids[0], 1)
+        add_notes(ids[1], 2)
+        assert self.types(col, deck).get("Ana", "Basic")["id"] == ids[1]
+
+        # Those in the deck come first.
+        subdeck = col.decks.id("Sheets2Anki::Biology::Ana")
+        add_notes(ids[2], 1, subdeck)
+        assert self.types(col, deck).get("Ana", "Basic")["id"] == ids[2]
+        add_notes(ids[3], 2, subdeck)
+        assert self.types(col, deck).get("Ana", "Basic")["id"] == ids[3]
+
+    def test_a_registered_type_without_notes_gives_way(
+        self, col, connect, students, add_notes
+    ):
+        """What version 3.0.3 leaves behind when a deck is connected again."""
+        deck = connect()
+        students("Ana")
+        name = naming.note_type_name(DECK, "Ana", "Basic")
+        used, empty = (note_types.create_model(col, name, "Basic")["id"] for _ in "12")
+        cm.register_note_types(deck.url, {empty: name})
+        unused = self.types(col, deck)
+        unused.adopt_by_name(lambda _: pytest.fail("they are both empty"))
+        assert unused.get("Ana", "Basic")["id"] == empty
+        add_notes(used, 1)
+
+        types = self.types(col, deck)
+        types.adopt_by_name(lambda ids: ids == [used])
+
+        assert types.get("Ana", "Basic")["id"] == used
+        assert deck.info["note_types"] == {str(empty): name, str(used): name}
+        # From now on, the registration alone tells.
+        types = self.types(col, deck)
+        types.adopt_by_name(lambda _: pytest.fail("nothing is lost"))
+        assert types.get("Ana", "Basic")["id"] == used
+
+    @pytest.fixture
     def lost(self, col, students):
         """Creates note types that ``meta.json`` does not mention."""
         students("Ana")
@@ -104,7 +164,7 @@ class TestDeckNoteTypes:
         found = self.types(col, deck)
         found.adopt_by_name(lambda ids: asked.append(sorted(ids)) or True)
 
-        # They are judged together. Nobody has heard of Bia.
+        # Those of a student are judged together. Nobody has heard of Bia.
         ids = sorted([lost["Ana", "Basic"], lost["Ana", "Cloze"]])
         assert asked == [ids]
         assert found.registered == set(ids)
@@ -115,6 +175,16 @@ class TestDeckNoteTypes:
         }
         assert found.get("Ana", "Basic")["id"] == lost["Ana", "Basic"]
         self.types(col, deck).adopt_by_name(lambda _: pytest.fail("nothing is lost"))
+
+    def test_every_student_is_judged_alone(self, col, connect, students, lost):
+        deck = connect()
+        students("Ana", "Bia")
+        ids = {lost["Bia", "Basic"], lost["Bia", "Cloze"]}
+
+        found = self.types(col, deck)
+        found.adopt_by_name(lambda note_type_ids: ids.issuperset(note_type_ids))
+
+        assert found.registered == ids
 
     def test_types_of_another_spreadsheet_are_not(self, col, connect, lost):
         deck = connect()

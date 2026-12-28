@@ -7,7 +7,6 @@ their own with the same structure.
 
 from collections.abc import Callable
 from collections.abc import Iterator
-from functools import partial
 from typing import Any
 from typing import NamedTuple
 
@@ -22,7 +21,7 @@ from .config_manager import remove_students_from_sync_history
 from .config_manager import unregister_note_types
 from .debug import add_debug_message
 from .decks import own_area
-from .note_types import DeckNoteTypes
+from .note_types import note_type_owners
 from .remote_deck import getRemoteDeck
 from .remote_deck import row_students
 from .sheet_url import RemoteDeckError
@@ -65,6 +64,7 @@ def discover_all_students(
 
     Raises:
         OperationCancelled: ``is_cancelled`` returned True.
+        MetaStoreError: The settings, which have the links, cannot be read.
     """
     found: set[str] = set()
     errors = []
@@ -80,7 +80,8 @@ def discover_all_students(
 
 def get_students_to_remove() -> set[str]:
     """
-    Returns the students whose data a sync removes: synchronized before, disabled since.
+    Returns the students whose data a sync removes: those with note types in a connected
+    deck, or synchronized before, who are not enabled now.
 
     Always empty unless the user turned the automatic removal on.
     """
@@ -89,7 +90,15 @@ def get_students_to_remove() -> set[str]:
     enabled = set(get_enabled_students())
     if is_sync_missing_students_notes():
         enabled |= MISSING_STUDENTS
-    return get_students_with_sync_history() - enabled
+    # The history alone does not know everyone, for example after a disconnected deck was
+    # connected again.
+    owners = {
+        student
+        for deck_info in get_remote_decks().values()
+        for student, _ in note_type_owners(deck_info).values()
+        if student
+    }
+    return (owners | get_students_with_sync_history()) - enabled
 
 
 class StudentNoteType(NamedTuple):
@@ -109,15 +118,18 @@ def _belongs_to(note: Any, student: str) -> bool:
 
 
 def _data_of(col: Any, students: set[str]) -> Iterator[StudentNoteType]:
-    """Finds the data of students in the local decks of all connected spreadsheets."""
+    """
+    Finds the data of students in the local decks of all connected spreadsheets.
+
+    Only registered note types count. Whether another one with the right name belongs to a
+    spreadsheet can only be told from its rows, and the sync asks again if it does.
+    """
     for deck_key, deck_info in get_remote_decks().items():
         # Notes the user moved out of the deck stay, as they do in every sync.
         area = own_area(col, deck_key)
         in_area = set(anki_ops.note_ids_in_decks(col, area))
-        note_types = DeckNoteTypes(col, deck_info["remote_deck_url"])
-        note_types.adopt_by_name(partial(anki_ops.hold_all_notes_of, col, area))
-        for note_type_id, (student, _) in note_types.owners.items():
-            if student not in students:
+        for note_type_id, (student, _) in note_type_owners(deck_info).items():
+            if student is None or student not in students:
                 continue
             candidates = in_area & set(anki_ops.note_ids_of_types(col, [note_type_id]))
             note_ids = [

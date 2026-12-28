@@ -61,6 +61,7 @@ from aqt.qt import QTextCursor
 from aqt.qt import QTextEdit
 from aqt.qt import QTimer
 from aqt.qt import QVBoxLayout
+from aqt.qt import QWheelEvent
 from aqt.qt import QWidget
 from aqt.qt import pyqtSignal
 from aqt.qt import qconnect

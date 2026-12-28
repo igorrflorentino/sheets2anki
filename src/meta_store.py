@@ -10,12 +10,15 @@ spreadsheet rows, so losing it costs the user their setup. This module guarantee
   refused while there is nothing trustworthy to build on.
 """
 
+import codecs
 import contextlib
 import json
 import os
 import shutil
 import tempfile
 import time
+from collections.abc import Iterable
+from collections.abc import Iterator
 from typing import Any
 
 from . import paths
@@ -32,7 +35,8 @@ class MetaStoreError(Exception):
 
 
 def _read_json(path: str) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as f:
+    # Some editors put a byte order mark in front.
+    with open(path, encoding="utf-8-sig") as f:
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError("the top level must be an object")
@@ -123,9 +127,66 @@ def check() -> None:
     Raises:
         MetaStoreError: The file is damaged and there is no usable copy.
     """
+    # If Anki ended in the middle of a restore, it is not known how far that got. Nothing is
+    # put back, because the decks may be those of the backup already.
+    _delete(_saved_files().values())
     data = load()
-    if data and _has_settings(data) and data != _read_copy():
+    if not data or not _has_settings(data):
+        return
+    if _has_byte_order_mark(paths.meta_path()):
+        with contextlib.suppress(OSError):
+            _write_atomic(paths.meta_path(), data)  # Anki cannot read such a file.
+    if data != _read_copy():
         _write_copy(data)
+
+
+def _has_byte_order_mark(path: str) -> bool:
+    with open(path, "rb") as f:
+        return f.read(len(codecs.BOM_UTF8)) == codecs.BOM_UTF8
+
+
+def _saved_files() -> dict[str, str]:
+    """Returns where ``undone_on_failure`` saves the files."""
+    files = (paths.meta_path(), paths.meta_copy_path())
+    return {path: f"{path}.before" for path in files}
+
+
+@contextlib.contextmanager
+def undone_on_failure() -> Iterator[None]:
+    """
+    Puts ``meta.json`` and its copy back exactly as they were if the block raises.
+
+    They are saved before anything changes, so that this works on a full disk, too. And a
+    file that is damaged stays so: it must not turn into one with the defaults, which
+    looks like an installation without any decks.
+
+    Raises:
+        MetaStoreError: They could not be saved. The block did not run.
+    """
+    saved_files = _saved_files()
+    existed = [path for path in saved_files if os.path.exists(path)]
+    try:
+        for path in existed:
+            shutil.copy2(path, saved_files[path])
+    except OSError as e:
+        _delete(saved_files.values())
+        raise MetaStoreError(f"Cannot save the present settings: {e}") from e
+    try:
+        yield
+    except BaseException:
+        for path, saved in saved_files.items():
+            if path in existed:
+                _replace(saved, path)
+            else:
+                _delete([path])
+        raise
+    _delete(saved_files.values())
+
+
+def _delete(files: Iterable[str]) -> None:
+    for path in files:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
 
 
 def _replace(source: str, target: str) -> None:
@@ -139,12 +200,22 @@ def _replace(source: str, target: str) -> None:
             time.sleep(_REPLACE_WAIT_SECONDS)
 
 
+def _to_text(data: dict[str, Any]) -> str:
+    text = json.dumps(data, indent=4, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # half a character, which JSON allows and UTF-8 does not
+        text = json.dumps(data, indent=4)
+    return text
+
+
 def _write_atomic(path: str, data: dict[str, Any]) -> None:
     folder = os.path.dirname(path)
+    text = _to_text(data)
     fd, tmp = tempfile.mkstemp(prefix=".meta-", suffix=".tmp", dir=folder)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
         _replace(tmp, path)

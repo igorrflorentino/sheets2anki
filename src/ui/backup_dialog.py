@@ -33,7 +33,6 @@ from ..compat import QProgressDialog
 from ..compat import QPushButton
 from ..compat import QRadioButton
 from ..compat import QScrollArea
-from ..compat import QSpinBox
 from ..compat import QVBoxLayout
 from ..compat import QWidget
 from ..compat import ScrollBarAlwaysOff
@@ -53,6 +52,8 @@ from ..theme import get_colors
 from ..theme import make_header
 from ..theme import primary_button_qss
 from ..theme import secondary_button_qss
+from .after_saving import describe_old_design
+from .scroll_safe import ScrollSafeSpinBox
 
 
 class BackupDialog(QDialog):
@@ -423,7 +424,7 @@ class BackupDialog(QDialog):
         max_label.setStyleSheet(f"font-size: 12pt; color: {self.colors['text']};")
         max_layout.addWidget(max_label)
 
-        self.max_files_spin = QSpinBox()
+        self.max_files_spin = ScrollSafeSpinBox()
         self.max_files_spin.setRange(1, 99)
         self.max_files_spin.setValue(50)
         self.max_files_spin.setStyleSheet(f"""
@@ -651,7 +652,9 @@ class BackupDialog(QDialog):
         """Shows the stored settings."""
         config = get_auto_backup_config()
         self.dir_input.setText(config["directory"])
-        self.max_files_spin.setValue(config["max_files"])
+        # Any number may be in the file, and Qt does not accept all of them.
+        spin = self.max_files_spin
+        spin.setValue(max(spin.minimum(), min(config["max_files"], spin.maximum())))
         if config["type"] == "complete":
             self.radio_complete.setChecked(True)
         else:
@@ -773,10 +776,12 @@ class BackupDialog(QDialog):
             detailed_text=(
                 "This operation will:\n"
                 "• Create a safety backup of your current settings\n"
-                "• Restore all addon settings\n"
-                "• Restore remote deck information\n"
-                "• Recreate links between remote and local decks\n"
-                "• NOT change any Anki data (notes, cards, etc.)"
+                "• Restore all settings of the add-on, and apply them to the design of "
+                "your cards\n"
+                "• Connect the spreadsheets again that were connected then. Those you "
+                "have connected since stay connected\n"
+                "• Recreate the links between the spreadsheets and your local decks\n"
+                "• NOT change your notes, cards or review history"
             ),
             yes_text="Restore",
             no_text="Cancel",
@@ -789,8 +794,10 @@ class BackupDialog(QDialog):
             lambda: backup_system.restore_settings(path),
         )
         if restored:
+            mw.reset()  # The card on the screen may have another design now.
             self._show_restored(
-                "Settings restored successfully!\n\nNo notes or cards were changed.",
+                "Settings restored successfully!\n\nYour notes, cards and review "
+                "history were not changed.",
                 restored,
             )
 
@@ -804,16 +811,19 @@ class BackupDialog(QDialog):
             detailed_text=(
                 "This operation will:\n"
                 "• Create a safety backup of your current state\n"
-                "• Replace the 'Sheets2Anki' deck, everything below it and the connected "
-                "decks you moved elsewhere with those from the backup, including the "
-                "review history they had then\n"
-                "• Delete the cards the add-on has created since the backup. The next "
-                "synchronization creates them again\n"
-                "• Restore settings from the backup\n"
-                "• Recreate all links between remote and local decks\n\n"
-                "Cards of your own that are not in the backup stay as they are. Anki's "
-                "'Undo' does not work here: changes and reviews made since the backup are "
-                "only in the safety backup afterwards."
+                "• Replace the 'Sheets2Anki' deck, everything below it, and the decks of "
+                "the spreadsheets in the backup, even if you have moved or disconnected "
+                "them. They get the review history they had then\n"
+                "• Delete the cards the add-on has created since then for the same "
+                "spreadsheets. The next synchronization creates them again\n"
+                "• Restore all settings of the add-on, and apply them to the design of "
+                "your cards\n"
+                "• Recreate the links between the spreadsheets and your local decks\n\n"
+                "Spreadsheets you have connected since the backup stay connected, with "
+                "their cards. Cards of your own that are not in the backup, and all your "
+                "other decks, stay as they are, too.\n\n"
+                "Anki's 'Undo' does not work here: changes and reviews made since the "
+                "backup are only in the safety backup afterwards."
             ),
             yes_text="Restore",
             no_text="Cancel",
@@ -841,16 +851,21 @@ class BackupDialog(QDialog):
         """Reports a restore, and shows the settings that are in effect now."""
         self._load_current_settings()
         self._refresh_backup_status()
+        details = [
+            f"📦 Safety backup saved at:\n{restored.safety_backup}",
+            "Your current API keys were kept. Those in a backup of an older version are "
+            "only used where you had none.",
+        ]
+        if restored.lacks_mobile_support:
+            details.append(
+                "⚠️ In the backup, the AI buttons also worked on your other devices. This "
+                "was not restored, because it writes your API key into the cards. You can "
+                "turn it on again in Configure AI Assistance."
+            )
+        if restored.problems:
+            details.append(describe_old_design(restored.problems))
         StyledMessageBox.success(
-            self,
-            "Restore Complete",
-            text,
-            detailed_text=(
-                f"📦 Safety backup saved at:\n{restored.safety_backup}\n\n"
-                "• The next synchronization applies the settings to your cards\n"
-                "• Your current API keys were kept. Those in a backup of an older version "
-                "are only used where you had none"
-            ),
+            self, "Restore Complete", text, detailed_text="\n\n".join(details)
         )
 
     # -------------------------------------------------------------------------

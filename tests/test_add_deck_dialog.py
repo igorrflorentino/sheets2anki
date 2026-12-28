@@ -13,6 +13,7 @@ from PyQt6.QtTest import QTest
 
 from src import config_manager as cm
 from src.compat import DialogAccepted
+from src.sheet_url import RemoteDeckError
 from src.ui import add_deck_dialog
 from src.ui.add_deck_dialog import AddDeckDialog
 from src.ui.add_deck_dialog import show_add_deck_dialog
@@ -296,6 +297,46 @@ class TestErrors:
         assert "Validating" in dialog.status_label.text()
         assert not dialog.add_button.isEnabled()
         assert not dialog.step2_group.isVisible()
+
+    @pytest.mark.parametrize("fails", ["first", "second", "none"])
+    def test_the_same_link_again_during_the_download(
+        self, dialog, web, monkeypatch, fails
+    ):
+        # Regression: the reply to the first request ended the second one, and nobody
+        # noticed what that one said.
+        url = web.sheet("S1", [HEADERS, *ROWS], title="Biology")
+        started, released = threading.Event(), threading.Event()
+        download = add_deck_dialog._download
+        progress = []
+
+        def wait_and_download(*args):
+            number = "second" if started.is_set() else "first"
+            started.set()
+            if number == "first":
+                released.wait(10)
+            if number == fails:
+                raise RemoteDeckError("No reply.")
+            return download(*args)
+
+        def paste():
+            dialog.url_edit.clear()
+            enter(dialog, url)
+            released.set()
+
+        monkeypatch.setattr(add_deck_dialog, "_download", wait_and_download)
+        QTimer.singleShot(20, lambda: progress.append(dialog.progress_bar.isVisible()))
+        QTimer.singleShot(50, paste)
+
+        enter(dialog, url)
+
+        assert progress == [True]
+        assert not dialog.progress_bar.isVisible()
+        if fails == "second":
+            assert dialog.status_label.text() == "Error: No reply."
+            assert not dialog.add_button.isEnabled()
+        else:
+            assert "validated successfully" in dialog.status_label.text()
+            assert dialog.add_button.isEnabled()
 
     def test_the_dialog_is_closed_during_the_download(self, dialog, web, monkeypatch):
         released = threading.Event()

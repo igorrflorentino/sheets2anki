@@ -55,6 +55,8 @@ from aqt.qt import QApplication
 from aqt.qt import QDeadlineTimer
 from aqt.qt import QDialog
 from aqt.qt import QEventLoop
+from aqt.qt import QFileDialog
+from aqt.qt import QInputDialog
 from aqt.qt import QLabel
 from aqt.qt import QMainWindow
 from aqt.qt import QMenu
@@ -200,6 +202,12 @@ def dialogs(monkeypatch):
     robot = DialogRobot()
     for dialog_class in (QDialog, QMessageBox):
         monkeypatch.setattr(dialog_class, "exec", lambda dialog: robot._exec(dialog))
+    # Qt opens these itself. The user cancels them, unless the test replaces them again.
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_, **__: "")
+    for name in ("getOpenFileName", "getSaveFileName"):
+        monkeypatch.setattr(QFileDialog, name, lambda *_, **__: ("", ""))
+    for name in ("getText", "getItem"):
+        monkeypatch.setattr(QInputDialog, name, lambda *_, **__: ("", False))
     yield robot
     assert robot.pending == 0, "The test queued a reply that no dialog asked for."
 
@@ -407,14 +415,14 @@ def remote_deck():
 class ConnectedDeck:
     """A connected spreadsheet, for tests of what a sync does to the notes."""
 
-    def __init__(self, col, web, sheet_id: str, name: str) -> None:
+    def __init__(self, col, web, sheet_id, name, gid=None, content=None) -> None:
         from src import decks
 
         self._col = col
         self._web = web
         self.key = sheet_id
-        self.url = web.url(sheet_id)
-        decks.connect_deck(col, self.url, name)
+        self.url = web.url(sheet_id) + (f"#gid={gid}" if gid else "")
+        decks.connect_deck(col, self.url, name, content)
 
     @property
     def info(self) -> dict:
@@ -452,9 +460,12 @@ class ConnectedDeck:
 
 @pytest.fixture
 def connect(col, web):
-    """Connects a spreadsheet: ``deck = connect("sheet-id", "Name")``."""
-    return lambda sheet_id="SHEET1", name="Biology": ConnectedDeck(
-        col, web, sheet_id, name
+    """
+    Connects a spreadsheet: ``deck = connect("sheet-id", "Name")``. Optional are the id of
+    the tab in the link (``gid``) and what is in it (``content``, see ``remote_deck``).
+    """
+    return lambda sheet_id="SHEET1", name="Biology", gid=None, content=None: (
+        ConnectedDeck(col, web, sheet_id, name, gid, content)
     )
 
 

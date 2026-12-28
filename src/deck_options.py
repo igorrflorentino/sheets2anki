@@ -10,7 +10,8 @@ from typing import Any
 from . import anki_ops
 from . import naming
 from .config_manager import get_deck_options_mode
-from .config_manager import get_disconnected_decks
+from .config_manager import get_known_decks
+from .config_manager import get_options_groups
 from .config_manager import get_remote_decks
 from .debug import add_debug_message
 from .decks import own_area
@@ -55,7 +56,9 @@ def apply_options_to_deck(deck_key: str) -> bool:
     area = own_area(col, deck_key)
     if not name or not area:
         return False
-    group_id = get_or_create_options_group(col, name, _DEFAULT_LIMITS)
+    purpose = deck_key if mode == "individual" else name
+    current = col.decks.config_dict_for_deck_id(area[0])
+    group_id = get_or_create_options_group(col, purpose, name, _DEFAULT_LIMITS, current)
     for deck_id in area:
         _use_options_group(col, deck_id, group_id)
     return True
@@ -71,19 +74,31 @@ def _apply_root_options(col: Any) -> bool:
     root_id = col.decks.id_for_name(naming.ROOT_DECK)
     if root_id is None:
         return False
-    group_id = get_or_create_options_group(col, naming.ROOT_OPTIONS, _ROOT_LIMITS)
+    name = naming.ROOT_OPTIONS
+    current = col.decks.config_dict_for_deck_id(root_id)
+    group_id = get_or_create_options_group(col, name, name, _ROOT_LIMITS, current)
     _use_options_group(col, root_id, group_id)
     return True
 
 
-def _created_group_names() -> set[str]:
-    """Returns the names of the options groups the add-on may have created."""
+def _created_groups(col: Any) -> list[dict[str, Any]]:
+    """
+    Returns the options groups the add-on created, without those the user gave a name of
+    their own.
+    """
+    ids = {group_id for ids in get_options_groups().values() for group_id in ids}
+    # Older versions did not store the ids.
     names = {naming.SHARED_OPTIONS, naming.ROOT_OPTIONS}
-    for decks in (get_remote_decks(), get_disconnected_decks()):
-        for deck_info in decks.values():
-            if remote_name := deck_info.get("remote_deck_name"):
-                names.add(f"{naming.PREFIX}{remote_name}")
-    return names
+    names.update(
+        f"{naming.PREFIX}{deck_info['remote_deck_name']}"
+        for deck_info in get_known_decks().values()
+    )
+    return [
+        group
+        for group in col.decks.all_config()
+        if group["name"] in names
+        or (int(group["id"]) in ids and group["name"].startswith(naming.PREFIX))
+    ]
 
 
 def cleanup_orphaned_deck_option_groups() -> int:
@@ -100,12 +115,7 @@ def cleanup_orphaned_deck_option_groups() -> int:
     if not col or not col.schema_changed():
         return 0
     in_use = {int(deck["conf"]) for deck in col.decks.all() if deck.get("conf")}
-    names = _created_group_names()
-    orphans = [
-        group
-        for group in col.decks.all_config()
-        if group["name"] in names and int(group["id"]) not in in_use
-    ]
+    orphans = [g for g in _created_groups(col) if int(g["id"]) not in in_use]
     for group in orphans:
         col.decks.remove_config(group["id"])
         add_debug_message(f"Options group removed: {group['name']}", "DECK_OPTIONS")
