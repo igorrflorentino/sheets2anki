@@ -211,6 +211,21 @@ class TestReconnecting:
         assert preview == (expected, row == ROW)
         assert info["local_deck_name"] == expected
 
+    @pytest.mark.parametrize(
+        "content, name",
+        [(None, "Biology_2"), (OTHER_ROW, "Biology_2"), (ROW, "Biology")],
+    )
+    def test_notes_with_another_title(self, col, connect, remote_deck, content, name):
+        """Only the content of the spreadsheet tells whether they are from it."""
+        deck = connect("S1", "Physics")
+        deck.sync(ROW)
+        col.decks.rename(deck.deck_id, "Sheets2Anki::Biology")
+        deck.forget()
+
+        again = connect("S2", content=content and remote_deck(content))
+
+        assert deck_name(col, again) == f"Sheets2Anki::{name}"
+
     def test_the_deck_is_gone_but_not_its_notes(self, col, connect, study):
         # Regression: the note types were forgotten as well, so the notes the user had
         # moved elsewhere were not recognized. The next sync made a copy of each.
@@ -1191,3 +1206,220 @@ class TestRenamedSpreadsheet:
 
         assert self.rename(col, deck, "Bio 2") == ("Biology", "Bio 2")
         assert ensure_local_deck(col, deck.key)[1] == "Sheets2Anki::Bio 2"
+
+
+class TestNoteTypesOfOthers:
+    """
+    Version 3.0.3 registered the note types of all cards directly in a local deck, also of
+    those the user had moved there. Then it gave them the title of this spreadsheet.
+    """
+
+    OWN_NAME = "Sheets2Anki - Biology - Ana - Basic"
+    OTHER_NAME = "Sheets2Anki - Physics - Ana - Basic"
+    BIOLOGY = "Sheets2Anki::Biology"
+    # Where the add-on puts the cards
+    IN_PLACE = get_subdeck_name(BIOLOGY, {}, "Ana")
+
+    @pytest.fixture
+    def connect_old(self, connect):
+        """Connects and synchronizes a spreadsheet, and stores what version 3.0.3 knows."""
+
+        def connect_with(sheet_id, title, *rows):
+            deck = connect(sheet_id, title)
+            deck.sync(*rows)
+            cm.update_deck_info(deck.key, unclear_notes={}, newest_note_type=None)
+            return deck
+
+        return connect_with
+
+    @pytest.fixture
+    def biology(self, connect_old):
+        """The spreadsheet, with five notes."""
+        return connect_old("S1", "Biology", *rows("biology", 5))
+
+    @pytest.fixture
+    def own(self, biology):
+        """Its note type."""
+        [note_type_id] = map(int, biology.info["note_types"])
+        return note_type_id
+
+    @pytest.fixture
+    def other(self, connect_old, biology, own):
+        """The note type of another one, with ten notes. It is registered for both."""
+        physics = connect_old("S2", "Physics", *rows("physics", 10))
+        [note_type_id] = map(int, physics.info["note_types"])
+        self.register(biology, note_type_id)
+        return note_type_id
+
+    def register(self, deck, note_type_id):
+        name = self.OWN_NAME
+        cm.register_note_types(deck.url, {note_type_id: name}, are_new=False)
+
+    def move(self, col, note_type_id, deck, count=1):
+        """Moves some of the cards that are not in a deck of Biology yet."""
+        cards = col.find_cards(f"mid:{note_type_id} -deck:{self.BIOLOGY}")
+        col.set_deck(cards[:count], col.decks.id(deck))
+
+    def rename(self, col, note_type_id, name):
+        note_type = col.models.get(note_type_id)
+        note_type["name"] = name
+        col.models.update_dict(note_type)
+
+    def registered(self, col, deck_key="S1"):
+        """The note types that stay registered. Nothing else may change."""
+        before = cm.get_known_decks()
+        decks.unregister_note_types_of_others(col)
+        after = cm.get_known_decks()
+        note_types = {*map(int, after[deck_key]["note_types"])}
+        for info in (*before.values(), *after.values()):
+            del info["note_types"]
+        assert before == after
+        return note_types
+
+    @pytest.mark.parametrize("name", [OWN_NAME, OTHER_NAME])
+    @pytest.mark.parametrize("is_forgotten", [False, True])
+    def test_a_card_was_moved(self, col, web, own, other, is_forgotten, name):
+        self.move(col, other, self.BIOLOGY)
+        # It gave the note type in Anki another name, too, if this spreadsheet came last.
+        self.rename(col, other, name)
+        if is_forgotten:
+            cm.forget_deck(cm.disconnect_deck(web.url("S2")))
+
+        assert self.registered(col) == {own}
+        if not is_forgotten:
+            assert self.registered(col, "S2") == {other}
+
+    def test_disconnected(self, col, biology, own, other):
+        """The note type still belongs to the other one only."""
+        self.move(col, other, self.BIOLOGY)
+
+        assert self.registered(col, cm.disconnect_deck(biology.url)) == {own}
+
+    @pytest.mark.parametrize(
+        "deck, count, stays",
+        [(IN_PLACE, 4, False), (IN_PLACE, 5, True), (f"{BIOLOGY}::Ana", 9, False)],
+    )
+    def test_cards_in_subdecks(self, col, own, other, deck, count, stays):
+        """The user may have moved them there. But most have the right note type."""
+        self.move(col, other, self.BIOLOGY)
+        self.move(col, other, deck, count)
+
+        assert self.registered(col) == ({own, other} if stays else {own})
+
+    @pytest.mark.parametrize("count, stays", [(0, False), (1, True)])
+    def test_no_other_notes_of_this_kind(self, col, connect_old, other, count, stays):
+        """Then nothing tells whose the notes in the subdecks are."""
+        clozes = [(str(n), "a {{c1::b}}", "", "true", "Ana") for n in range(5)]
+        zoology = connect_old("S3", "Zoology", *clozes)
+        self.register(zoology, other)
+        self.move(col, other, "Sheets2Anki::Zoology")
+        self.move(col, other, self.IN_PLACE.replace("Biology", "Zoology"), count)
+
+        assert (other in self.registered(col, "S3")) == stays
+
+    @pytest.mark.parametrize("is_registered", [True, False])
+    def test_the_cards_went_back(self, col, own, other, is_registered):
+        """All of them are in the deck of the other spreadsheet."""
+        if not is_registered:
+            cm.update_deck_info("S2", note_types={})
+
+        assert self.registered(col) == {own}
+
+    def test_the_cards_are_in_a_deck_of_the_user(self, col, own, other):
+        """That says nothing. The synchronization looks at their questions."""
+        self.move(col, other, "Mine", 10)
+
+        assert self.registered(col) == {own, other}
+
+    @pytest.mark.parametrize("name", ["Sheets2Anki - mine", OTHER_NAME])
+    def test_all_notes_have_another_note_type(self, col, connect, own, name):
+        """The user renamed it, or the spreadsheet had the title that another one has now."""
+        connect("S2", "Physics")
+        self.rename(col, own, name)
+
+        assert self.registered(col) == {own}
+
+    @pytest.mark.parametrize("name, created", [(OTHER_NAME, 0), (OWN_NAME, 1)])
+    def test_the_other_one_is_connected_again(
+        self, col, web, connect, remote_deck, biology, other, name, created
+    ):
+        """
+        Version 3.0.3 had forgotten it, and nothing was synchronized since. If the note type
+        has another title now, nothing tells whose the note is that the user moved.
+        """
+        self.move(col, other, self.BIOLOGY)
+        self.rename(col, other, name)
+        deck_id = cm.get_remote_decks()["S2"]["local_deck_id"]
+        cm.forget_deck(cm.disconnect_deck(web.url("S2")))
+        content = rows("physics", 10)
+
+        again = connect("S2", "Physics", content=remote_deck(*content))
+
+        # Regression: it got another deck with new notes, because all notes with this
+        # note type counted as those of the present one.
+        assert again.deck_id == deck_id
+        stats = again.sync(*content)
+        assert (stats.created, stats.deleted) == (created, 0)
+        assert biology.sync(*rows("biology", 5)).unchanged == 5
+
+    def test_a_name_that_says_nothing(self, col, own):
+        """Version 3.0.3 registered some note types with the name that the user gave them."""
+        cm.update_deck_info("S1", note_types={str(own): "Mine"})
+
+        assert self.registered(col) == {own}
+
+    @pytest.mark.parametrize("name", [OWN_NAME, "Sheets2Anki - mine", OTHER_NAME])
+    def test_all_cards_were_moved(self, col, biology, own, name):
+        """Whose they are is not certain any more, but their questions tell."""
+        self.rename(col, own, name)
+        cards = col.find_cards(f"mid:{own}")
+        col.set_deck(cards, biology.deck_id)
+
+        assert self.registered(col) == set()
+        stats = biology.sync(*rows("biology", 5))
+        assert (stats.created, stats.deleted) == (0, 0)
+        assert col.find_cards(f"deck:{self.BIOLOGY}") == cards
+
+    def test_all_cards_of_a_kind_were_moved(self, col, connect_old):
+        content = (*rows("zoology", 3), ("9", "a {{c1::b}}", "", "true", "Ana"))
+        zoology = connect_old("S3", "Zoology", *content)
+        cloze = zoology.notes()["Ana_9"]
+        note_types = {*map(int, zoology.info["note_types"])}
+        col.set_deck(cloze.card_ids(), zoology.deck_id)
+
+        assert self.registered(col, "S3") == note_types - {cloze.mid}
+        assert zoology.sync(*content).created == 0
+        assert zoology.notes()["Ana_9"].id == cloze.id
+
+    @pytest.mark.parametrize("is_examined", [True, False])
+    def test_what_this_version_registered(self, col, own, other, is_examined):
+        """Then it is right, wherever the user moved the cards."""
+        self.move(col, other, self.BIOLOGY)
+        if is_examined:
+            cm.update_deck_info("S1", unclear_notes={str(other): []})
+        else:
+            cm.update_deck_info("S1", newest_note_type=other)
+
+        assert self.registered(col) == {own, other}
+
+    def test_this_version_was_used_in_another_profile(self, col, biology, own, other):
+        self.move(col, other, self.BIOLOGY)
+        there = {"local_deck_id": 77, "newest_note_type": 78}
+        cm.update_deck_info("S1", other_deck_ids=[biology.deck_id], **there)
+
+        assert self.registered(col) == {own}
+
+    def test_the_notes_are_in_a_former_deck(self, col, biology, own):
+        """It has another place now, but nobody moved the cards out of their subdecks."""
+        former = col.decks.get(biology.deck_id)
+        col.decks.rename(former, "Mine::Old::Biology")
+        name = self.BIOLOGY
+        in_use = {"local_deck_id": col.decks.id(name), "local_deck_name": name}
+        cm.update_deck_info("S1", other_deck_ids=[former["id"]], **in_use)
+
+        assert self.registered(col) == {own}
+
+    def test_the_local_deck_was_deleted(self, col, biology, own, other):
+        col.decks.remove([biology.deck_id])
+
+        assert self.registered(col) == {own}

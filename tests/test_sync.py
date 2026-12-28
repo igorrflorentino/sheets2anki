@@ -397,6 +397,80 @@ class TestDecks:
         assert len(values) < 210
 
 
+class TestNotesOfAnotherSpreadsheet:
+    """
+    The user moved a card from the deck of one spreadsheet into that of another one, which
+    has a row with this ID. After that, version 3.0.3 registered its note type for both.
+    """
+
+    @pytest.fixture
+    def moved(self, col, connect, publish, study):
+        """The note, which was reviewed. It has the ID of row 3 of both spreadsheets."""
+        biology, physics = connect("SHEET1", "Biology"), connect("SHEET2", "Physics")
+        publish("SHEET1", *((str(n), f"biology {n}", "a") for n in (1, 2, 3)))
+        publish("SHEET2", *((str(n), f"physics {n}", "a") for n in (2, 3, 4)))
+        syncDecks()
+        note = physics.notes()["[MISSING_STUDENT]_3"]
+        study(note)
+        col.set_deck([card.id for card in note.cards()], biology.deck_id)
+        name = "Sheets2Anki - Biology - [MISSING_STUDENT] - Basic"
+        cm.register_note_types(biology.url, {note.mid: name})
+        for deck in (biology, physics):
+            cm.update_deck_info(deck.key, unclear_notes={}, newest_note_type=None)
+        return note
+
+    def test_the_row_of_the_other_one_was_deleted(self, col, publish, moved):
+        # Regression: the note was deleted.
+        publish("SHEET1", ("1", "biology 1", "a"), ("2", "biology 2", "a"))
+
+        stats = syncDecks().total_stats
+
+        assert (stats.deleted, stats.unchanged) == (1, 5)
+        assert col.get_note(moved.id).cards()[0].reps == 7
+
+    def test_the_note_of_the_other_one_was_deleted(self, col, moved):
+        # Regression: this one got the content of the other row.
+        col.remove_notes(col.find_notes('"QUESTION:biology 3"'))
+
+        stats = syncDecks().total_stats
+
+        assert (stats.created, stats.unchanged) == (1, 5)
+        assert col.get_note(moved.id)["QUESTION"] == "physics 3"
+        assert len(col.find_notes('"QUESTION:biology 3"')) == 1
+
+    def test_this_one_has_no_notes_of_this_kind(self, col, connect, publish, study):
+        """Then the note type got the name that one of its own would have."""
+        # Regression: the note was deleted.
+        biology, physics = connect("SHEET1", "Biology"), connect("SHEET2", "Physics")
+        publish("SHEET1", ("1", "biology {{c1::1}}", "a"))
+        publish("SHEET2", ("2", "physics 2", "a"))
+        syncDecks()
+        [note] = physics.notes().values()
+        study(note)
+        col.set_deck(note.card_ids(), biology.deck_id)
+        note_type = note.note_type()
+        note_type["name"] = "Sheets2Anki - Biology - [MISSING_STUDENT] - Basic"
+        col.models.update_dict(note_type)
+        cm.register_note_types(biology.url, {note.mid: note_type["name"]})
+        cm.update_deck_info(biology.key, unclear_notes={}, newest_note_type=None)
+        cm.update_deck_info(physics.key, note_types={}, unclear_notes={})
+
+        stats = syncDecks().total_stats
+
+        assert (stats.created, stats.deleted, stats.unchanged) == (1, 0, 1)
+        assert col.get_note(note.id).cards()[0].reps == 7
+
+    def test_a_note_in_a_deck_of_the_user(self, col, moved):
+        # Regression: it was not found, so the row got a second note.
+        cards = col.find_cards('"QUESTION:physics 4"')
+        col.set_deck(cards, col.decks.id("Mine"))
+
+        stats = syncDecks().total_stats
+
+        assert (stats.created, stats.unchanged) == (0, 6)
+        assert col.find_cards('"QUESTION:physics 4"') == cards
+
+
 class TestMassDeletion:
     @pytest.fixture
     def deck(self, connect, publish):

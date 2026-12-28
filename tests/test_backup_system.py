@@ -1450,6 +1450,84 @@ class TestConnectedSince:
         assert deck_name(col, later) == "Sheets2Anki::Biology"
 
 
+class TestMovedByTheUser:
+    """
+    The user moved a card from the deck of one spreadsheet directly into that of another one.
+    Then version 3.0.3 registered its note type for both.
+    """
+
+    ROWS = (("1", "p1", "", "true", "Ana"), ("2", "p2", "", "true", "Ana"))
+
+    @pytest.fixture
+    def physics(self, deck, connect):
+        """The other spreadsheet."""
+        physics = connect("SHEET2", "Physics")
+        physics.sync(*self.ROWS)
+        self.forget_progress(deck, physics)
+        return physics
+
+    @staticmethod
+    def forget_progress(*connected):
+        """Version 3.0.3 did not store what this one knows after a synchronization."""
+        for one in connected:
+            cm.update_deck_info(one.key, unclear_notes={}, newest_note_type=None)
+
+    @staticmethod
+    def move(col, card, deck):
+        """The next synchronization with version 3.0.3 followed."""
+        col.set_deck([card.id], deck.deck_id)
+        name = "Sheets2Anki - Biology - Ana - Basic"
+        cm.register_note_types(deck.url, {card.note().mid: name}, are_new=False)
+
+    def test_since(self, col, deck, physics, study, tmp_path):
+        before = state(col)
+        old_backup(col, tmp_path / "old.zip")
+        self.move(col, study(physics.notes()["Ana_1"], interval=88), deck)
+
+        # Regression: it stayed where it was, as if the backup had the card of the other one.
+        assert bs.restore_backup(tmp_path / "old.zip").kept_cards == 0
+        assert state(col) == before
+
+    def test_created_since(self, col, deck, physics, study, tmp_path):
+        old_backup(col, tmp_path / "old.zip")
+        rows = (*self.ROWS, ("3", "p3", "", "true", "Ana"))
+        physics.sync(*rows)
+        self.forget_progress(deck, physics)
+        card = study(physics.notes()["Ana_3"], interval=77)
+        self.move(col, card, deck)
+
+        # Regression: it was deleted, like the cards that are where the add-on put them.
+        assert bs.restore_backup(tmp_path / "old.zip").kept_cards == 1
+        assert col.get_card(card.id).ivl == 77
+        assert physics.sync(*rows).unchanged == 3
+
+    def test_moved_back_since(self, col, deck, physics, study, tmp_path):
+        card = physics.notes()["Ana_1"].cards()[0]
+        self.move(col, card, deck)
+        before = state(col)
+        old_backup(col, tmp_path / "old.zip")
+        col.set_deck([card.id], card.did)
+        study(card.note(), interval=88)
+
+        assert bs.restore_backup(tmp_path / "old.zip").kept_cards == 0
+        assert state(col) == before
+
+    @pytest.mark.parametrize("restore", [bs.restore_backup, bs.restore_settings])
+    def test_the_backup_has_it(self, col, deck, physics, tmp_path, restore):
+        """Whose it is does not depend on the version that made the backup."""
+        [own], [other] = deck.info["note_types"], physics.info["note_types"]
+        self.move(col, physics.notes()["Ana_1"].cards()[0], deck)
+        old_backup(col, tmp_path / "old.zip")
+
+        restore(tmp_path / "old.zip")
+
+        assert deck.info["note_types"].keys() == {own}
+        assert physics.info["note_types"].keys() == {other}
+        assert (
+            deck.sync(ROW, ROW_2).unchanged == physics.sync(*self.ROWS).unchanged == 2
+        )
+
+
 def deck_name(col, connected):
     return col.decks.name(connected.deck_id)
 

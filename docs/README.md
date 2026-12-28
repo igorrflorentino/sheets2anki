@@ -216,7 +216,8 @@ For a new dialog:
    that on. Declining ends the sync, and changes nothing.
 2. **Back up**, if automatic backups are on. If that fails, the user decides whether to go
    on.
-3. **Prepare:** update the card templates, and remove the data from step 1.
+3. **Prepare:** correct which note types belong to which spreadsheet, if version 3.0.3
+   stored that, update the card templates, and remove the data from step 1.
 4. **For each deck:**
    1. The Image Processor turns new images into links, if it is on.
    2. The **edit URL** becomes a TSV export URL (`.../export?format=tsv`), and is downloaded
@@ -261,6 +262,16 @@ history:
   an ID and a question that are in it (`RemoteDeck.is_source_of()`). This is judged for each
   student. Notes that seem to come from another spreadsheet stay as they are, the rows get
   notes of their own, and the user is told.
+- **What version 3.0.3 registered is no proof, either.** After every sync, it registered the
+  note types of all cards directly in the local deck. But the add-on only puts cards into
+  subdecks, five levels below, so these are cards that the user moved there, maybe from the
+  deck of another spreadsheet. Before anything relies on them (a sync, a restore, or
+  connecting a spreadsheet), `decks.unregister_note_types_of_others()` forgets these note
+  types. After that, the questions tell whose the notes are.
+- **Each computer has settings of its own**, but AnkiWeb gives them the same notes. A note
+  type that is newer than the last sync here (`newest_note_type`), and not registered, was
+  made by the add-on on another computer. So its notes go on even if most of their questions
+  were corrected since then.
 
 ### Protection against mass deletion
 

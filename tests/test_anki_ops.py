@@ -256,6 +256,19 @@ class TestNotes:
         assert anki_ops.card_counts(col, [unused]) == {}
         assert anki_ops.card_counts(col, []) == {}
 
+    def test_the_note_types_of_each_deck(self, col, add_basic, filtered):
+        assert anki_ops.note_counts_by_deck(col) == {}
+        basic = [add_basic(name) for name in "AAB"][0].mid
+        two_cards = col.new_note(col.models.by_name("Cloze"))
+        two_cards["Text"] = "{{c1::one}} {{c2::two}}"
+        col.add_note(two_cards, col.decks.id("A"))
+        filtered("Cram", "deck:A")
+
+        assert anki_ops.note_counts_by_deck(col) == {
+            col.decks.id("A"): {basic: 2, two_cards.mid: 1},
+            col.decks.id("B"): {basic: 1},
+        }
+
 
 def test_note_types_of_the_add_on(col):
     created = note_types.create_model(col, "Sheets2Anki - X - Cloze", "Cloze")

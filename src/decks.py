@@ -2,7 +2,9 @@
 
 import re
 from collections import Counter
+from collections import defaultdict
 from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
@@ -26,9 +28,12 @@ from .config_manager import link_local_deck
 from .config_manager import local_deck_candidates
 from .config_manager import spreadsheet_of
 from .config_manager import tab_key
+from .config_manager import tab_of
 from .config_manager import unclear_notes
+from .config_manager import unregister_note_types
 from .config_manager import update_deck_info
 from .debug import add_debug_message
+from .note_types import note_type_owners
 from .note_types import note_types_by_title
 from .note_types import note_types_of_deck
 from .note_types import note_types_of_other_decks
@@ -257,6 +262,10 @@ def _can_adopt(
     ):
         return False
     ours = _made_for(col, deck_key, remote_name, in_deck)
+    if remote_deck and not ours:
+        # Version 3.0.3 gave a note type the title of another spreadsheet if the user had
+        # moved a card into its deck.
+        ours = in_deck & anki_ops.add_on_note_type_ids(col)
     if remote_deck is None or not ours:
         return ours == in_deck or (may_be_mixed and bool(ours))
     if ours != in_deck and not _is_original_name(deck["name"], remote_name):
@@ -411,6 +420,7 @@ class _Connection(NamedTuple):
 def _plan_connection(
     col: Any, url: str, title: str, remote_deck: RemoteDeck | None, same_tab: str
 ) -> _Connection:
+    unregister_note_types_of_others(col)
     remote_name = resolve_remote_name_conflict(url, title)
     before_key = _connected_before(col, url, remote_deck, same_tab)
     # Other tabs count as other spreadsheets.
@@ -436,7 +446,7 @@ def preview_local_deck(
     same_tab: str = "",
 ) -> tuple[str, bool]:
     """
-    Tells which local deck ``connect_deck`` would use, without changing anything.
+    Tells which local deck ``connect_deck`` would use, without connecting the spreadsheet.
 
     Returns:
         ``(deck_name, already_exists)``
@@ -549,7 +559,8 @@ def relink_local_decks(
     may_be_mixed: bool = False,
 ) -> None:
     """
-    Finds the local decks again after the settings were restored from a backup.
+    Makes settings from a backup fit the collection: finds the local decks again, and
+    corrects what version 3.0.3 stored (see ``unregister_note_types_of_others``).
 
     A deck that is not found is recreated by the next sync.
 
@@ -575,6 +586,7 @@ def relink_local_decks(
             ):
                 continue
         link_local_deck(key, int(deck["id"]), deck["name"])
+    unregister_note_types_of_others(col)
 
 
 def apply_remote_title(col: Any, url: str, title: str | None) -> tuple[str, str] | None:
@@ -645,3 +657,101 @@ def _is_name_of_another(deck_key: str, remote_name: str) -> bool:
         for key, info in get_known_decks().items()
         if spreadsheet_of(key) != deck_key
     )
+
+
+# =============================================================================
+# NOTE TYPES
+# =============================================================================
+
+
+class _NotesOfTab(NamedTuple):
+    """
+    How many notes of each note type are in the decks of a tab: those that the user moved
+    there, and those that are where the add-on puts notes.
+    """
+
+    moved: Counter[int]
+    in_place: Counter[int]
+
+
+def unregister_note_types_of_others(col: Any) -> None:
+    """
+    Corrects what version 3.0.3 stored. It registered the note types of all cards that were
+    directly in a local deck. But the add-on only puts cards into subdecks, so the user had
+    moved these there, maybe from the deck of another spreadsheet. A synchronization would
+    take them for its own.
+
+    If a note type belongs to the spreadsheet after all, the synchronization finds that out:
+    its notes have the questions of the rows.
+    """
+    by_tab = _notes_by_tab(col)
+    in_place = sum((notes.in_place for notes in by_tab.values()), Counter())
+    ids = {naming.nfc(n.name): int(n.id) for n in col.models.all_names_and_ids()}
+    for deck_key, info in get_known_decks().items():
+        if _is_synchronized_here(col, info):
+            continue  # This version only registers note types of the spreadsheet.
+        notes = by_tab[tab_of(deck_key, info)]
+        if wrong := {*_note_types_of_others(col, info, ids, notes, in_place)}:
+            add_debug_msg(f"Note types that do not belong to {deck_key}: {wrong}")
+            unregister_note_types(wrong, deck_key)
+
+
+def _is_synchronized_here(col: Any, deck_info: dict[str, Any]) -> bool:
+    """
+    Checks that this version has synchronized a spreadsheet, and not only in another profile
+    of Anki (see ``set_local_deck``).
+    """
+    deck = local_deck(col, deck_info)
+    is_same_profile = deck is not None and deck["id"] == deck_info["local_deck_id"]
+    return is_same_profile and deck_info["newest_note_type"] is not None
+
+
+def _notes_by_tab(col: Any) -> dict[str, _NotesOfTab]:
+    """Counts the notes in the decks of all spreadsheets, by tab (see ``tab_key``)."""
+    found: dict[str, _NotesOfTab] = defaultdict(
+        lambda: _NotesOfTab(Counter(), Counter())
+    )
+    levels = {int(d.id): d.name.count("::") for d in col.decks.all_names_and_ids()}
+    main = {
+        tab_of(key, info): levels[int(deck["id"])]
+        for key, info in get_known_decks().items()
+        if (deck := local_deck(col, info))
+    }
+    owners = deck_owners(col, in_use=True)
+    for deck_id, counts in anki_ops.note_counts_by_deck(col).items():
+        if tab := owners.get(deck_id):
+            is_in_place = levels[deck_id] - main[tab] == _SUBDECK_LEVELS
+            found[tab][is_in_place].update(counts)
+    return found
+
+
+def _note_types_of_others(
+    col: Any,
+    info: dict[str, Any],
+    ids: Mapping[str, int],
+    notes: _NotesOfTab,
+    in_place: Counter[int],
+) -> Iterator[int]:
+    """
+    Finds note types that are registered for a spreadsheet, but belong to another one.
+
+    Args:
+        ids: All note types, by name.
+        notes: Those in the decks of this spreadsheet.
+        in_place: Those that are where the add-on puts notes, in the decks of any one.
+    """
+    owners = note_type_owners(info)
+    examined = {int(i) for i in info["unclear_notes"]}
+    for note_type_id in note_types_of_deck(col, info) - examined:
+        if count := notes.in_place[note_type_id]:
+            # The user may have moved some to such a deck later. But most have the note type
+            # with the right name, unless the user renamed it.
+            owner = owners.get(note_type_id)
+            title = info["remote_deck_name"]
+            name = naming.note_type_name(title, *owner) if owner else ""
+            is_wrong = count < notes.in_place[ids.get(naming.nfc(name), 0)]
+        else:
+            # The notes that the user moved are the reason why it is registered.
+            is_wrong = bool(notes.moved[note_type_id] or in_place[note_type_id])
+        if is_wrong:
+            yield note_type_id

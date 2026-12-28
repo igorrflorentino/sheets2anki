@@ -44,6 +44,8 @@ review history, and introduces automatic checks for every change to the code.
 - Removing the data of a disabled student also deleted notes outside of the add-on's decks, if
   a deck there had the same name.
 - Disconnecting "Bio" could delete the notes of "Bio - Advanced".
+- If you moved a card from the deck of one spreadsheet directly into that of another one, the
+  next sync deleted it, unless the other one had a row with the same ID.
 - Notes that you had made by hand with a note type of the add-on were deleted by the next sync,
   or overwritten if their ID was that of a row.
 - A damaged `meta.json` was treated like an empty one, and overwritten: all connected decks and

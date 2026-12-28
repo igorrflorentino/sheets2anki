@@ -41,6 +41,7 @@ from .decks import current_name
 from .decks import ensure_local_deck
 from .decks import local_deck_ids
 from .decks import own_area
+from .decks import unregister_note_types_of_others
 from .image_processor import ImageProcessorError
 from .image_processor import process_images
 from .note_sync import NoteSync
@@ -291,6 +292,9 @@ class _SyncRun:
         return True
 
     def _prepare(self, students: set[str]) -> None:
+        self._step(
+            "Checking the note types", lambda: unregister_note_types_of_others(self.col)
+        )
         self._step("Updating the card templates", self._update_templates)
         self._check_cancelled()
         self._step(

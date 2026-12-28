@@ -737,13 +737,22 @@ def register_note_types(
     save_meta(meta)
 
 
-def unregister_note_types(note_type_ids: list[int]) -> None:
-    """Forgets note types in every deck, after they were removed from Anki."""
+def unregister_note_types(
+    note_type_ids: Iterable[int], deck_key: str | None = None
+) -> None:
+    """
+    Forgets note types.
+
+    Args:
+        deck_key: The deck they do not belong to, connected or not. By default, they are
+            forgotten in every deck, because they were removed from Anki.
+    """
     gone = {str(i) for i in note_type_ids}
     meta = get_meta()
-    for deck_info in (*meta["decks"].values(), *meta["disconnected_decks"].values()):
-        for note_type_id in gone & set(deck_info["note_types"]):
-            del deck_info["note_types"][note_type_id]
+    for key, deck_info in known_decks(meta).items():
+        for note_type_id in gone & deck_info["note_types"].keys():
+            if deck_key in (None, key):
+                del deck_info["note_types"][note_type_id]
     save_meta(meta)
 
 

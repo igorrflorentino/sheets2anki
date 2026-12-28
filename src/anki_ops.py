@@ -7,6 +7,7 @@ touch, so code that reads or removes anything goes through these helpers instead
 """
 
 from collections import Counter
+from collections import defaultdict
 from collections.abc import Iterable
 from collections.abc import Iterator
 from typing import Any
@@ -234,6 +235,18 @@ def note_counts(col: Any, deck_ids: Iterable[int] | None = None) -> Counter[int]
         return Counter(dict(col.db.all("select mid, count() from notes group by mid")))
     query = "select mid from notes where id in (select nid from cards where {})"
     return Counter(_ids_from_cards(col, query, deck_ids))
+
+
+def note_counts_by_deck(col: Any) -> dict[int, Counter[int]]:
+    """Returns the number of notes of each note type in each deck that has cards."""
+    query = (
+        "select case odid when 0 then did else odid end, mid, count(distinct nid) "
+        "from cards join notes on notes.id = nid group by 1, 2"
+    )
+    found: dict[int, Counter[int]] = defaultdict(Counter)
+    for deck_id, note_type_id, count in col.db.all(query):
+        found[deck_id][note_type_id] = count
+    return found
 
 
 def card_counts(col: Any, note_type_ids: Iterable[int]) -> Counter[int]:
