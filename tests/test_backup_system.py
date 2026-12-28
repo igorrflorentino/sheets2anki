@@ -907,6 +907,16 @@ class TestFullRestore:
         assert col.decks.name(col.get_card(card.id).did) == own_deck
         assert [row for row in state(col) if row[5] != card.id] == before
 
+    def test_pictures(self, col, deck, add_basic, tmp_path):
+        picture = Path(col.media.dir(), col.media.write_data("cell.png", b"a picture"))
+        add_basic("Sheets2Anki::Biology", f'<img src="{picture.name}">')
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        picture.unlink()
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert picture.read_bytes() == b"a picture"
+
     @pytest.mark.parametrize("fails", [False, True])
     def test_note_types_are_read_again(self, col, deck, tmp_path, monkeypatch, fails):
         # Regression: Anki kept using those it had read before the import.
@@ -1247,6 +1257,23 @@ class TestFullRestore:
         assert deck.info["unclear_notes"] == {**examined, **unclear}
         assert deck.sync(ROW).deleted == 0
 
+    def test_a_later_note_that_may_be_from_another_spreadsheet(
+        self, col, deck, tmp_path
+    ):
+        """It stays, and the settings in the backup know nothing of it."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        note = col.new_note(deck.notes()["Ana_1"].note_type())
+        note["ID"], note["QUESTION"] = "Ana_3", "From another one?"
+        col.add_note(note, col.decks.id("Mine"))
+        unclear = {str(note.mid): [note.id]}
+        cm.update_deck_info(deck.key, unclear_notes=unclear)
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert deck.info["unclear_notes"] == unclear
+        assert deck.sync(ROW, ROW_2, ROW_3).created == 1
+        assert col.get_note(note.id)["QUESTION"] == "From another one?"
+
     @pytest.mark.parametrize("deleted_since", [False, True])
     def test_cards_in_a_filtered_deck(self, col, deck, tmp_path, deleted_since):
         cram = move_to_filtered_deck(col, "deck:Sheets2Anki")
@@ -1547,8 +1574,8 @@ class TestLostCards:
     """
 
     @staticmethod
-    def card(tab="SHEET1#", question="Q?", is_at_home=True):
-        return made_card(tab, question, is_at_home=is_at_home)
+    def card(tab="SHEET1#", question="Q?", **options):
+        return made_card(tab, question, **options)
 
     @pytest.fixture
     def note(self, deck):
@@ -1557,8 +1584,9 @@ class TestLostCards:
 
     @pytest.fixture
     def lost(self, col, note):
-        def find(*replaced, later=(), new=(), is_from_backup=True):
-            others = set(col.db.list("select id from cards"))
+        def find(*replaced, later=(), new=(), restored=(note,)):
+            from_backup = {card_id for each in restored for card_id in each.card_ids()}
+            others = {*col.db.list("select id from cards")} - from_backup
             known = dict(enumerate(replaced, start=1))
             plan = dataclasses.replace(
                 backup_decks._plan(col, cm.get_meta(), None, backup_decks._Kept()),
@@ -1567,11 +1595,9 @@ class TestLostCards:
                 later_cards={*later, *new},
                 new_cards={*new},
             )
-            if is_from_backup:
-                others -= {*note.card_ids()}
-            in_package = {note.id} if is_from_backup else set()
+            in_package = {each.id for each in restored}
             now = backup_decks._cards_by_id(col, plan.prefixes)
-            return backup_decks._lost_cards(col, plan, others, now, in_package)
+            return backup_decks._lost_cards(col, plan, others, now, in_package, set())
 
         return find
 
@@ -1586,14 +1612,42 @@ class TestLostCards:
 
     def test_there_was_one_before(self, lost):
         """It is not from the backup."""
-        assert lost(self.card(), is_from_backup=False) == {1}
-        assert lost(self.card(), later=[1], is_from_backup=False) == {1}
+        assert lost(self.card(), restored=()) == {1}
+        assert lost(self.card(), later=[1], restored=()) == {1}
 
     def test_those_that_are_created_again_come_first(self, lost):
         assert lost(self.card(), self.card(), new=[2]) == {1}
 
     def test_those_in_the_deck_come_first(self, lost):
         assert lost(self.card(is_at_home=False), self.card()) == {1}
+
+    def test_there_was_a_copy(self, note, lost):
+        """The backup has only one of the notes. Its guid tells which one that is."""
+        original = self.card()._replace(guid=note.guid)
+        assert lost(original, self.card()) == {2}
+        assert lost(self.card(), original) == {1}
+        # Regression: if two computers restored the same note, both have the same guid.
+        assert lost(original, original) == {2}
+
+    def test_the_question_was_corrected_since(self, lost):
+        """If it is not certain where a card is from, it may be another one."""
+        assert lost(self.card(question="other")) == set()
+        assert lost(self.card(question="other", is_certain=False)) == {1}
+        assert lost(self.card(is_certain=False)) == set()
+
+    def test_the_one_with_the_same_question_is_the_same(self, col, note, lost):
+        """The backup has two cards that were made from this row."""
+        copy = col.new_note(note.note_type())
+        copy.fields = [*note.fields]
+        copy["QUESTION"] = "another"
+        col.add_note(copy, note.cards()[0].did)
+        both = (note, copy)
+
+        for question, rest in (("Q?", "another"), ("another", "Q?")):
+            certain = self.card(question=question)
+            uncertain = self.card(question=rest, is_certain=False)
+            assert lost(certain, uncertain, restored=both) == set()
+            assert lost(certain, certain, uncertain, restored=both) == {3}
 
     def test_unknown_ones_are_compared_by_question(self, lost, nobody_knows):
         same, other = self.card(None), self.card(None, "other")
@@ -1664,6 +1718,7 @@ class TestPlanning:
             ("1234", "1", True),
             ("1256", "1234", True),
             ("1567", "1234", False),
+            ("12678", "12345", False),
             ("5", "1234", False),
             ("", "12", False),
             ("12", "", False),
@@ -1749,6 +1804,51 @@ def test_a_note_that_is_also_in_the_backup():
     """Only the notes of spreadsheets that it does not know can be others."""
     assert backup_decks._is_same(FIRST, FOREIGN, {"another"})
     assert backup_decks._is_same(FOREIGN, SECOND._replace(question="other"), set())
+
+
+def test_cards_that_have_the_id_of_another_one():
+    """What was left alone cannot be another one, but Anki may have changed its content."""
+    known = dict.fromkeys(range(1, 5), FIRST)
+    others = {1: FIRST, 2: SECOND, 3: SECOND, 4: SECOND._replace(question="other")}
+    plan = types.SimpleNamespace(known={**known, 5: FIRST}, later_notes={})
+    kept = backup_decks._Kept(cards={3, 4})
+
+    assert backup_decks._changed_cards(plan, others, kept) == {2, 4}
+
+
+@pytest.mark.parametrize(
+    ("rows", "known", "are_from_it"),
+    [
+        ("1", "", False),
+        ("1", "12", True),
+        # If there are only a few, all have to be known, ...
+        ("12", "1", False),
+        ("12", "123", True),
+        # ... and else half of them.
+        ("123", "1", False),
+        ("123", "12", True),
+        ("1234", "12", True),
+        ("12345", "12", False),
+    ],
+)
+def test_whether_restored_cards_are_from_a_spreadsheet(rows, known, are_from_it):
+    present = {made_card("S1#", question=number).row for number in known}
+    plan = types.SimpleNamespace(rows={"S1#": present, "S2#": {FIRST.row}})
+    cards = [made_card(None, question=number) for number in rows]
+
+    assert backup_decks._are_from(plan, "S1#", cards) == are_from_it
+    assert not backup_decks._are_from(plan, "S3#", cards)
+
+
+def test_what_has_to_be_kept():
+    kept = backup_decks._Kept(cards={1}, notes={2}, tabs={"S1#"})
+    assert not kept.learn(backup_decks._Kept({1}, {2}, {"S1#"}))
+
+    for more in ({"cards": {3}}, {"notes": {4}}, {"tabs": {"S2#"}}):
+        assert kept.learn(backup_decks._Kept(**more))
+        assert not kept.learn(backup_decks._Kept(**more))
+
+    assert kept == backup_decks._Kept({1, 3}, {2, 4}, {"S1#", "S2#"})
 
 
 def test_the_spreadsheet_of_a_card(col, deck, connect):
@@ -2036,10 +2136,37 @@ class TestNamesThatAreTaken:
         assert col.decks.name(now) == "Medicine"
         assert rows_in(col, deck) == ["Ana_1", "Ana_2", "mine"]
 
-    @pytest.mark.parametrize("name", ["Uni", "Uni::BIO"])
-    def test_a_filtered_deck(self, col, deck, tmp_path, name):
+    @pytest.mark.parametrize("is_outer_first", [False, True])
+    def test_the_outer_deck_gets_its_name_first(
+        self, col, deck, connect, tmp_path, is_outer_first
+    ):
+        """Else Anki would create another one with its name."""
+        others = [connect("SHEET2", "Physics"), deck]
+        outer, inner = others[::-1] if is_outer_first else others
+        names = {"Uni": outer, "Uni::Medicine": inner}
+        for name, each in names.items():
+            col.decks.rename(each.deck_id, name)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        for each in names.values():
+            col.decks.rename(each.deck_id, f"Now {each.key}")
+        ids = {name: each.deck_id for name, each in names.items()}
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert {deck_name(col, each): each.deck_id for each in names.values()} == ids
+        assert not [d["name"] for d in col.decks.all() if "Now" in d["name"]]
+
+    @pytest.mark.parametrize(
+        ("name", "in_backup"),
+        [
+            ("Uni", "Uni::Bio"),
+            ("Uni::BIO", "Uni::Bio"),
+            ("Uni", "Uni::Medicine::Bio"),
+        ],
+    )
+    def test_a_filtered_deck(self, col, deck, tmp_path, name, in_backup):
         """It cannot have subdecks, and nothing can be imported into it."""
-        col.decks.rename(deck.deck_id, "Uni::Bio")
+        col.decks.rename(deck.deck_id, in_backup)
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         before = state(col)
         col.decks.rename(deck.deck_id, "Bio")
@@ -2048,7 +2175,7 @@ class TestNamesThatAreTaken:
 
         bs.restore_backup(tmp_path / "b.zip")
 
-        assert deck_name(col, deck) == "Uni::Bio"
+        assert deck_name(col, deck) == in_backup
         assert state(col) == before
         assert col.decks.is_filtered(filtered)
         assert col.decks.name(filtered) == f"{name}_2"
@@ -2124,6 +2251,7 @@ class TestCopyOfASpreadsheet:
         bs.restore_settings(tmp_path / "b.zip")
 
         assert decks.local_deck_ids(col) == {copy.key: deck_id}
+        assert deck.info["note_types"] == {}  # Those in the backup belong to the copy.
         assert state(col) == before
         decks.ensure_local_deck(col, deck.key, remote_deck(ROW, ROW_2))
         assert deck.deck_id != deck_id

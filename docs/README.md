@@ -267,7 +267,9 @@ history:
   subdecks, five levels below, so these are cards that the user moved there, maybe from the
   deck of another spreadsheet. Before anything relies on them (a sync, a restore, or
   connecting a spreadsheet), `decks.unregister_note_types_of_others()` forgets these note
-  types. After that, the questions tell whose the notes are.
+  types. After that, the questions tell whose the notes are. A spreadsheet that it connected,
+  but never synchronized, only has its deck because of the title. So the next sync looks for
+  the right one.
 - **Each computer has settings of its own**, but AnkiWeb gives them the same notes. A note
   type that is newer than the last sync here (`newest_note_type`), and not registered, was
   made by the add-on on another computer. So its notes go on even if most of their questions

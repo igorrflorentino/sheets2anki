@@ -107,6 +107,28 @@ class TestOldFiles:
             assert cm.get_remote_decks().keys() == {"SHEET1"}
             assert cm.get_deck_remote_name(URL) == "new"
 
+    @pytest.mark.parametrize(
+        ("info", "local_deck_id"),
+        [
+            ({"last_sync": None}, None),
+            ({"last_sync": "2026-01-02T03:04:05"}, 10),
+            ({}, 10),
+            # Only this version stores the other decks.
+            ({"last_sync": None, "other_deck_ids": []}, 10),
+        ],
+    )
+    def test_a_deck_that_was_never_synchronized(self, meta_file, info, local_deck_id):
+        """
+        Version 3.0.3 had connected it to the deck with its title. That may have the notes
+        of another spreadsheet, which was disconnected and forgotten.
+        """
+        info = {"remote_deck_url": URL, "local_deck_id": 10, **info}
+        meta_file({"decks": {"SHEET1": info}})
+
+        assert cm.get_remote_decks()["SHEET1"]["local_deck_id"] == local_deck_id
+        cm.update_deck_info("SHEET1", local_deck_id=11)
+        assert cm.get_remote_decks()["SHEET1"]["local_deck_id"] == 11
+
     @pytest.mark.parametrize("link", [None, "", 5, "https://example.com"])
     def test_a_deck_without_its_link(self, meta_file, link):
         meta_file({"decks": {"SHEET1": {"remote_deck_url": link}}})

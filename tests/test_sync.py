@@ -471,6 +471,61 @@ class TestNotesOfAnotherSpreadsheet:
         assert col.find_cards('"QUESTION:physics 4"') == cards
 
 
+class TestDeckOfAForgottenSpreadsheet:
+    """
+    Version 3.0.3 remembered nothing of a disconnected spreadsheet. It connected the next one
+    with this title to the same deck, but did not synchronize it any more.
+    """
+
+    @pytest.fixture
+    def first(self, connect, publish, study):
+        """Its rows. They have the same IDs as those of the second one."""
+        first = connect("SHEET1")
+        rows = [(str(n), f"first {n}", "a") for n in (1, 2, 3)]
+        publish("SHEET1", *rows)
+        syncDecks()
+        for note in first.notes().values():
+            study(note)
+        first.forget()
+        return rows
+
+    @pytest.fixture
+    def second(self, first, connect, publish):
+        second = connect("SHEET2")
+        publish("SHEET2", *((str(n), f"second {n}", "a") for n in (1, 2, 3)))
+        meta = cm.get_meta()
+        info = meta["decks"]["SHEET2"]
+        del info["other_deck_ids"]  # Only this version stores them.
+        cm.save_meta(meta)
+        return second
+
+    def test_it_gets_a_deck_of_its_own(self, col, second):
+        # Regression: its notes came into the deck of the first one.
+        query = """select c.id, c.did, c.reps, n.flds
+            from cards c join notes n on c.nid = n.id order by c.id"""
+        before = col.db.all(query)
+
+        for created, unchanged in ((3, 0), (0, 3)):
+            stats = syncDecks().total_stats
+            assert (stats.created, stats.unchanged) == (created, unchanged)
+            assert (stats.deleted, stats.warnings) == (0, [])
+
+        assert second.info["local_deck_name"] == "Sheets2Anki::Biology_2"
+        assert col.db.all(query)[:3] == before
+
+    def test_the_first_one_is_connected_again(
+        self, col, connect, first, second, remote_deck
+    ):
+        rows = [(*row, "true", "") for row in first]
+        syncDecks()
+
+        again = connect("SHEET1", content=remote_deck(*rows))
+
+        assert again.info["local_deck_name"] == "Sheets2Anki::Biology"
+        assert syncDecks().total_stats.unchanged == 6
+        assert [note.cards()[0].reps for note in again.notes().values()] == [7] * 3
+
+
 class TestMassDeletion:
     @pytest.fixture
     def deck(self, connect, publish):

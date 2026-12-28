@@ -6,7 +6,6 @@ not in the package: then all is undone and done again, without touching those ca
 """
 
 import copy
-from collections import Counter
 from collections import defaultdict
 from collections.abc import Container
 from collections.abc import Iterable
@@ -481,6 +480,7 @@ class _Plan:
     other_decks: list[dict[str, Any]]  # that the backup is not about
     cards: set[int]  # that are replaced
     known: dict[int, _Card]  # see ``_cards_by_id``
+    rows: dict[str | None, set[tuple[str, str]]]  # that certainly are from a tab
     in_use: set[str | None]  # The tabs with notes in their local decks
     # Those the add-on has created since the backup, unless they are from other tabs
     later_cards: set[int]
@@ -498,7 +498,7 @@ class _Kept:
 
     # Those that are not in the backup, or not as what they are now
     cards: set[int] = field(default_factory=set)
-    # The notes of a spreadsheet it does not know that it has as those of another one
+    # The notes that need another guid, because it has theirs for another note
     notes: set[int] = field(default_factory=set)
     # The tabs of which it has no notes, but those of another one in their local decks
     tabs: set[str] = field(default_factory=set)
@@ -651,6 +651,9 @@ def _plan(
     replaced = decks.union(set(_root_tree(col)) - owners.keys())
     prefixes = _prefixes(present, stored)
     cards = _cards_by_id(col, prefixes)
+    rows = defaultdict(set)
+    for card in cards.values():
+        rows[card.certain_tab].add(card.row)
     later_cards = _later_cards(cards, tabs, created)
     connected = {tab_of(key, info) for key, info in stored["decks"].items()}
     new_cards = {
@@ -671,6 +674,7 @@ def _plan(
         other_decks=[d for d in col.decks.all() if int(d["id"]) not in replaced],
         cards=_covered_cards(col, decks),
         known=cards,
+        rows=rows,
         in_use={
             card.certain_tab
             for card in cards.values()
@@ -825,17 +829,19 @@ def _find_foreign_notes(
         stored: See ``_with_added_note_types``.
         others: The cards that existed before the import.
     """
-    rows = defaultdict(set)
-    for card in plan.known.values():
-        rows[card.certain_tab].add(card.row)
     meta = get_meta()
     tabs = decks_by_tab(meta)
     for (tab, *_), cards in _doubtful_cards(col, plan, stored, others).items():
-        found = {card.row for card in cards}
-        needed = len(found) / (2 if len(found) >= FEW_NOTES else 1)
-        if len(found & rows[tab]) < needed:
+        if not _are_from(plan, tab, cards):
             add_foreign_notes(tabs[tab], (card.note_id for card in cards))
     save_meta(meta)
+
+
+def _are_from(plan: _Plan, tab: str, cards: Iterable[_Card]) -> bool:
+    """Checks whether cards are from a tab, by those that certainly were before."""
+    found = {card.row for card in cards}
+    needed = len(found) / (2 if len(found) >= FEW_NOTES else 1)
+    return len(found & plan.rows.get(tab, set())) >= needed
 
 
 def _check_what_is_missing(
@@ -853,15 +859,43 @@ def _check_what_is_missing(
         _NotInBackup: There is more that has to be kept.
     """
     now = _cards_by_id(col, plan.prefixes)
+    changed = _changed_cards(plan, now, kept)
+    lost = _lost_cards(col, plan, others, now, in_package, changed)
+    notes = {plan.known[card_id].note_id for card_id in changed}
+    notes |= _with_guids_of_others(col, plan, now, in_package)
+    tabs = _tabs_to_keep(col, plan, others, now)
+    # One after the other: Anki may have taken these notes for the ones that seem to be
+    # missing, or put others in their place.
+    if notes - kept.notes:
+        raise _NotInBackup(_Kept(notes=notes))
+    if tabs - kept.tabs:
+        raise _NotInBackup(_Kept(tabs=tabs))
+    if lost:
+        raise _NotInBackup(_Kept(cards=lost))
+
+
+def _with_guids_of_others(
+    col: Any, plan: _Plan, now: dict[int, _Card], in_package: set[int]
+) -> set[int]:
+    """
+    Returns the notes that have the guid of another one in the backup. Anki would take them
+    for that one if they stay.
+
+    Args:
+        now: See ``_cards_by_id``.
+        in_package: The notes in the package.
+    """
     guids = dict(col.db.all("select id, guid from notes"))
     in_backup = {guids.get(note_id) for note_id in in_package}
-    missing = _Kept(
-        cards=_lost_cards(col, plan, others, now, in_package),
-        notes={i for guid, i in plan.later_notes.items() if guid in in_backup},
-        tabs=_tabs_to_keep(col, plan, others, now),
-    )
-    if missing.cards or missing.notes - kept.notes or missing.tabs - kept.tabs:
-        raise _NotInBackup(missing)
+    found = {i for guid, i in plan.later_notes.items() if guid in in_backup}
+    # An earlier restore gave another id to a note, because one with new content had its id
+    # and its guid. That one is in this backup.
+    by_guid = {card.guid: card for card in now.values()}
+    for before in plan.known.values():
+        after = by_guid.get(before.guid, before)
+        if before.note_id != after.note_id:
+            found.add(before.note_id)
+    return found
 
 
 def _tabs_to_keep(
@@ -871,20 +905,25 @@ def _tabs_to_keep(
     Returns the tabs whose local decks got notes of another spreadsheet, while the backup
     has none of their own: they were connected later, or not synchronized yet.
 
+    The settings in the backup may just not tell that notes are their own.
+
     Args:
         others: The cards that existed before the import.
         now: See ``_cards_by_id``.
     """
     owners = deck_owners(col)
     imported = [card for card_id, card in now.items() if card_id not in others]
-    unclear = {card.deck_id for card in imported if card.origin.tab is None}
+    unclear = defaultdict(list)
+    for card in imported:
+        if card.origin.tab is None and card.deck_id in owners:
+            unclear[owners[card.deck_id]].append(card)
     # If a tab in the backup has no notes now, nothing would be lost, and those in the
     # backup may be its own after all. The next synchronization will tell.
     certain = plan.in_use - {card.origin.tab for card in imported}
     return {
-        owners[deck_id]
-        for deck_id in unclear & owners.keys()
-        if owners[deck_id] in certain or owners[deck_id] not in plan.tabs
+        tab
+        for tab, cards in unclear.items()
+        if tab not in plan.tabs or (tab in certain and not _are_from(plan, tab, cards))
     }
 
 
@@ -900,7 +939,65 @@ def _is_same(before: _Card, after: _Card, later_notes: Container[str]) -> bool:
         # The settings in the backup may not tell that it is foreign.
         is_unchanged = before.is_foreign and before.row == after.row
         return is_unchanged or before.guid not in later_notes
+    if before.origin.tab and not before.is_certain and before.row != after.row:
+        return False
     return len({before.certain_tab, after.origin.tab} - {None}) < 2
+
+
+def _changed_cards(plan: _Plan, now: dict[int, _Card], kept: _Kept) -> set[int]:
+    """
+    Returns the cards whose ids have cards of another spreadsheet now.
+
+    Args:
+        now: See ``_cards_by_id``.
+        kept: What was left alone. The settings of the backup may take it for something
+            else, but it did not change, unless the note got the content of another one.
+    """
+    return {
+        card_id
+        for card_id in plan.known.keys() & now.keys()
+        if not _is_same(plan.known[card_id], now[card_id], plan.later_notes)
+        and (card_id not in kept.cards or plan.known[card_id].row != now[card_id].row)
+    }
+
+
+def _restored_with_other_ids(
+    plan: _Plan, card_ids: set[int], imported: list[_Card]
+) -> set[int]:
+    """
+    Returns the cards that were restored, but got other ids. So do those in decks that were
+    created again, or on another computer, and those whose ids another card had.
+
+    Each restored card stands for one card only: there may be copies, and not all of them in
+    the backup.
+    """
+    missing = {i: plan.known[i] for i in sorted(card_ids & plan.known.keys())}
+    by_note = {(card.guid, card.content): card for card in imported}
+    by_origin = defaultdict(list)
+    for card in imported:
+        by_origin[card.origin].append(card)
+    found = set()
+    for card_id, card in missing.items():
+        # Two computers may have restored the same note, each with another id.
+        restored = by_note.pop((card.guid, card.content), None)
+        if restored and _is_same(card, restored, plan.later_notes):
+            by_origin[restored.origin].remove(restored)
+            found.add(card_id)
+
+    def is_unlikely(card_id: int) -> tuple[bool, bool]:
+        """If there are copies, those the user has somewhere else are more likely older."""
+        return card_id not in plan.new_cards, not missing[card_id].is_at_home
+
+    for card_id in sorted((i for i in missing if i not in found), key=is_unlikely):
+        card = missing[card_id]
+        candidates = by_origin[card.origin] if card.origin.tab else []
+        fitting = [c for c in candidates if c.question == card.question]
+        if not fitting and card.is_certain:
+            fitting = candidates  # The question may have been corrected since.
+        if fitting:
+            candidates.remove(fitting[-1])
+            found.add(card_id)
+    return found
 
 
 def _lost_cards(
@@ -909,6 +1006,7 @@ def _lost_cards(
     others: Container[int],
     now: dict[int, _Card],
     in_package: set[int],
+    changed: set[int],
 ) -> set[int]:
     """
     Returns the cards that were replaced, although the backup does not have them.
@@ -920,37 +1018,13 @@ def _lost_cards(
         others: The cards that existed before the import.
         now: See ``_cards_by_id``.
         in_package: The notes in the package.
+        changed: See ``_changed_cards``.
     """
-    changed = {
-        card_id
-        for card_id in plan.known.keys() & now.keys()
-        if not _is_same(plan.known[card_id], now[card_id], plan.later_notes)
-    }
     present = set(col.db.list("select id from cards"))
     same = (plan.cards & present) - changed
-    # Decks that were created again, or on another computer, have cards with other ids.
-    # Each of them stands for one card only: there may be copies, and not all in the backup.
-    restored = Counter(
-        now[card_id].origin
-        for card_id in present - same
-        if card_id in now and card_id not in others
-    )
+    imported = [now[i] for i in (present - same) & now.keys() if i not in others]
     lost = plan.cards - same
-    missing = {
-        card_id: plan.known[card_id]
-        for card_id in sorted(lost & plan.known.keys())
-        if plan.known[card_id].origin.tab
-    }
-
-    def is_unlikely(card_id: int) -> tuple[bool, bool]:
-        """If there are copies, those the user has somewhere else are more likely older."""
-        return card_id not in plan.new_cards, not missing[card_id].is_at_home
-
-    for card_id in sorted(missing, key=is_unlikely):
-        origin = missing[card_id].origin
-        if restored[origin]:
-            restored[origin] -= 1
-            lost.remove(card_id)
+    lost -= _restored_with_other_ids(plan, lost, imported)
     # Version 3.0.3 lost track of some notes, and made them again. The backup has the older
     # ones, but in decks and with note types that do not tell where they are from.
     tabs = defaultdict(set)

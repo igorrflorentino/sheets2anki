@@ -70,10 +70,12 @@ class TestConnecting:
         assert info["local_deck_name"] == "Sheets2Anki::Biology_3"
         assert mine.cards()[0].did != info["local_deck_id"]
 
-    def test_an_empty_deck_is_used(self, col, web):
+    @pytest.mark.parametrize("row", [None, ROW])
+    def test_an_empty_deck_is_used(self, col, connect, remote_deck, row):
+        connect("S2", "Physics").sync(ROW)
         existing = col.decks.id("sheets2anki::BIOLOGY")
 
-        assert connect_deck(col, web.url("S1"), "Biology")["local_deck_id"] == existing
+        assert connect("S1", content=row and remote_deck(row)).deck_id == existing
 
     def test_a_filtered_deck_is_not_used(self, col, web):
         col.decks.new_filtered("Sheets2Anki::Biology")
