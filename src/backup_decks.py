@@ -7,6 +7,7 @@ not in the package: then all is undone and done again, without touching those ca
 
 import copy
 from collections import defaultdict
+from collections.abc import Callable
 from collections.abc import Container
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -41,10 +42,13 @@ from .decks import relink_local_decks
 from .note_sync import FEW_NOTES
 from .note_type_marks import Mark
 from .note_type_marks import remove_later_marks
+from .note_types import added_card_types
 from .note_types import known_students
 from .note_types import note_type_kinds
 from .note_types import note_type_owners
 from .remote_deck import comparable
+from .templates_and_definitions import DEFAULT_STUDENT
+from .templates_and_definitions import answer
 from .templates_and_definitions import identifier
 from .templates_and_definitions import question
 
@@ -73,7 +77,7 @@ def _decks_of(col: Any, tabs: Container[str]) -> set[int]:
 
 def _covered_cards(col: Any, decks: Iterable[int]) -> set[int]:
     """
-    Returns the cards a backup is about.
+    Returns the cards a restore replaces.
 
     They are all cards below the root deck and, where the user moved one of these local
     decks somewhere else, the cards the add-on created in it. The others are the user's own.
@@ -84,7 +88,8 @@ def _covered_cards(col: Any, decks: Iterable[int]) -> set[int]:
 
 def export_decks(col: Any, tabs: Container[str], path: Path) -> bool:
     """
-    Exports the decks as an Anki package.
+    Exports the decks as an Anki package, and the cards that the user moved from there to
+    other decks. A restore only adds these if they do not exist any more.
 
     Returns:
         False if there are no cards to export.
@@ -93,7 +98,9 @@ def export_decks(col: Any, tabs: Container[str], path: Path) -> bool:
     from anki.collection import CardIdsLimit
     from anki.collection import ExportAnkiPackageOptions
 
+    known = _cards_by_id(col, _prefixes(get_meta()))
     card_ids = _covered_cards(col, _decks_of(col, tabs))
+    card_ids.update(card_id for card_id, card in known.items() if card.certain_tab)
     if not card_ids:
         return False
     col.export_anki_package(
@@ -116,7 +123,7 @@ class _Origin(NamedTuple):
 
     tab: str | None  # None if it is not known
     key: str  # of the note
-    number: int  # of the card in the note
+    number: int | str  # of the cloze, or the name of a card type that the user added
 
 
 class _Card(NamedTuple):
@@ -124,6 +131,7 @@ class _Card(NamedTuple):
 
     origin: _Origin
     question: str  # as ``comparable`` returns it
+    answer: str  # the same
     note_id: int
     guid: str
     is_certain: bool  # There is no doubt that it is from this tab.
@@ -137,7 +145,7 @@ class _Card(NamedTuple):
         return self.origin.tab if self.is_certain else None
 
     @property
-    def content(self) -> tuple[str, str, int]:
+    def content(self) -> tuple[str, str, int | str]:
         """What tells whether two cards are the same if the tab is not known."""
         return self.origin.key, self.question, self.origin.number
 
@@ -202,8 +210,10 @@ def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
         " n.id, n.guid, n.flds from cards c join notes n on n.id = c.nid where n.mid = ?"
     )
     found = {}
-    for note_type_id in note_type_kinds(col):
-        fields = [field["name"] for field in col.models.get(note_type_id)["flds"]]
+    for note_type_id, kind in note_type_kinds(col).items():
+        note_type = col.models.get(note_type_id)
+        fields = [field["name"] for field in note_type["flds"]]
+        added = added_card_types(note_type, kind)
         tabs = known.of_type(note_type_id)
         rows = col.db.execute(query, note_type_id)
         for card_id, deck_id, number, note_id, guid, values in rows:
@@ -213,8 +223,11 @@ def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
                 continue
             tab, is_certain = known.of_card(note_type_id, deck_id, note_id)
             found[card_id] = _Card(
-                origin=_Origin(tab, key, number),
+                origin=_Origin(
+                    tab, key, added.get(number, number if note_type["type"] else 0)
+                ),
                 question=comparable(texts.get(question, "")),
+                answer=comparable(texts.get(answer, "")),
                 note_id=note_id,
                 guid=guid,
                 is_certain=is_certain,
@@ -246,6 +259,19 @@ class _ImportFailed(BackupError):
         )
 
 
+def _own_note_types(col: Any) -> dict[int, tuple[tuple[str, ...], ...]]:
+    """Returns the names of the fields and card types of the user's own note types."""
+    of_add_on = anki_ops.add_on_note_type_ids(col)
+    return {
+        int(note_type["id"]): tuple(
+            tuple(part["name"] for part in note_type[parts])
+            for parts in ("flds", "tmpls")
+        )
+        for note_type in col.models.all()
+        if int(note_type["id"]) not in of_add_on
+    }
+
+
 def _import_decks(col: Any, path: str, merge_note_types: bool) -> set[int]:
     """
     Imports an Anki package.
@@ -273,6 +299,7 @@ def _import_decks(col: Any, path: str, merge_note_types: bool) -> set[int]:
     )
     request = ImportAnkiPackageRequest(package_path=path, options=options)
     before = dict(col.db.all("select id, mid from notes"))
+    own_note_types = _own_note_types(col)
     try:
         log = col.import_anki_package(request).log
     except Exception as e:
@@ -282,6 +309,9 @@ def _import_decks(col: Any, path: str, merge_note_types: bool) -> set[int]:
         # Anki makes one note type of both, with the fields and cards of each of them.
         raise _ImportFailed("Some notes would get another note type.")
     anki_ops.reread_note_types(col)
+    if own_note_types.items() - _own_note_types(col).items():
+        # Those in other decks would get back what the user has removed.
+        raise _ImportFailed("Some of your own note types would change.")
     entries = (*log.new, *log.updated, *log.duplicate, *log.conflicting)
     return {entry.id.nid for entry in entries}
 
@@ -486,7 +516,7 @@ class _Plan:
     in_use: set[str | None]  # The tabs with notes in their local decks
     # Those the add-on has created since the backup, unless they are from other tabs
     later_cards: set[int]
-    new_cards: set[int]  # Those of them the next synchronization creates again
+    new_cards: set[int]  # Those of them that do not stay (see ``_new_cards``)
     prefixes: tuple[str, ...]  # of the keys of all known students
     # The notes of spreadsheets that the backup does not know, by guid
     later_notes: dict[str, int]
@@ -605,6 +635,55 @@ def _later_cards(
     }
 
 
+def _new_cards(
+    present: dict[str, Any],
+    stored: dict[str, Any],
+    names: Container[str],
+    cards: dict[int, _Card],
+    later_cards: set[int],
+    created: float | None,
+) -> set[int]:
+    """
+    Returns those of the ``later_cards`` that the next synchronization creates again, if
+    their rows are still marked for it. A restore is often meant to get rid of them.
+
+    The others stay: copies that the user has changed, cards of a card type that the user
+    has added, and those of students that the backup turns off.
+
+    Args:
+        present, stored: The settings, and those in the backup.
+        names: See ``_Plan``.
+        created: When the backup was made.
+    """
+    connected = {tab_of(key, info) for key, info in stored["decks"].items()}
+    owners = {
+        tab: note_type_owners(info)
+        for tab, info in decks_by_tab(present).items()
+        if tab in connected and tab in names
+    }
+    students = {*map(naming.folded, stored["students"]["enabled_students"])}
+    if stored["students"]["sync_missing_students_notes"]:
+        students.add(naming.folded(DEFAULT_STUDENT))
+    # The first note of each row. If there are more, they are copies.
+    first: dict[tuple[str | None, str], _Card] = {}
+    for card in sorted(cards.values(), key=lambda card: card.note_id):
+        first.setdefault((card.certain_tab, card.origin.key), card)
+
+    def is_made_again(card: _Card) -> bool:
+        if card.certain_tab not in owners or not card.is_at_home:
+            return False
+        student, _ = owners[card.certain_tab].get(card.note_type_id, (None, ""))
+        if student and naming.folded(student) not in students:
+            return False
+        is_of_new_note = created is not None and card.note_id > created * 1000
+        if isinstance(card.origin.number, str) and not is_of_new_note:
+            return False
+        original = first[card.certain_tab, card.origin.key]
+        return (card.question, card.answer) == (original.question, original.answer)
+
+    return {card_id for card_id in later_cards if is_made_again(cards[card_id])}
+
+
 def _notes_of_other_tabs(
     cards: dict[int, _Card], tabs: Container[str]
 ) -> dict[str, int]:
@@ -657,13 +736,6 @@ def _plan(
     for card in cards.values():
         rows[card.certain_tab].add(card.row)
     later_cards = _later_cards(cards, tabs, created)
-    connected = {tab_of(key, info) for key, info in stored["decks"].items()}
-    new_cards = {
-        card_id
-        for card_id in later_cards
-        if cards[card_id].is_at_home
-        and cards[card_id].certain_tab in connected.intersection(names)
-    }
     return _Plan(
         present=present,
         stored=stored,
@@ -683,7 +755,7 @@ def _plan(
             if card.certain_tab == owners.get(card.deck_id)
         },
         later_cards=later_cards,
-        new_cards=new_cards,
+        new_cards=_new_cards(present, stored, names, cards, later_cards, created),
         prefixes=prefixes,
         later_notes=_notes_of_other_tabs(cards, tabs),
         look_alikes=_look_alikes(col, local_decks, cards, stored),
@@ -698,7 +770,7 @@ def _replace_everything(
     package: str,
     kept: _Kept,
     merge_note_types: bool,
-) -> None:
+) -> int:
     """
     Replaces decks and settings. Only complete if nothing is raised.
 
@@ -706,6 +778,9 @@ def _replace_everything(
         tabs, marks: See ``replace_decks``.
         package: Path of the Anki package in the backup.
         merge_note_types: See ``_import_decks``.
+
+    Returns:
+        See ``Replaced.deleted``.
 
     Raises:
         _NotInBackup: There is more that has to be kept.
@@ -722,8 +797,10 @@ def _replace_everything(
         col, plan.names, plan.local_decks, plan.owned, plan.apart
     )
     others = set(col.db.list("select id from cards"))
+    decks_before = {int(deck["id"]) for deck in col.decks.all()}
     in_package = _import_decks(col, package, merge_note_types)
     _keep_other_content(col)
+    new_decks = {int(deck["id"]) for deck in col.decks.all()} - decks_before
     # Those that had no cards are not in the package, so they are created here.
     found = {tab: int(col.decks.id(name)) for tab, name in plan.names.items()}
     _give_names_back(col, displaced)
@@ -731,18 +808,21 @@ def _replace_everything(
     _look_for_same_tab(col, plan, found)
 
     stored = _with_added_note_types(col, plan.stored)
-    returned = _by_note_type(col, in_package)
+    untouched = _notes_of(col, others) - _notes_of(col, plan.cards)
+    returned = _by_note_type(col, in_package - untouched)
     remove_later_marks(col, map(int, returned), marks)
     restore_meta(settings_to_restore(plan.present, stored, with_decks=True))
     _settle_notes(stored, returned)
     relink_local_decks(col, found)
-    # Those that were renamed since the backup are empty now.
-    left = [deck_id for deck_id in plan.decks if anki_ops.own_deck(col, deck_id)]
+    # Those that were renamed since the backup are empty now. So are those of the package
+    # whose cards are somewhere else and stayed there.
+    left = [i for i in plan.decks | new_decks if anki_ops.own_deck(col, i)]
     anki_ops.remove_empty_decks(col, left, keep=local_deck_ids(col).values())
     _find_foreign_notes(col, plan, stored, others)
-    _check_what_is_missing(col, plan, others, in_package, kept)
+    deleted = _check_what_is_missing(col, plan, others, in_package, kept)
     anki_ops.force_one_way_sync_if_restored(col)
     set_tabs(tabs)
+    return deleted
 
 
 def _look_for_same_tab(col: Any, plan: _Plan, found: dict[str, int]) -> None:
@@ -770,6 +850,11 @@ def _with_added_note_types(col: Any, stored: dict[str, Any]) -> dict[str, Any]:
     return stored
 
 
+def _notes_of(col: Any, card_ids: Container[int]) -> set[int]:
+    rows = col.db.execute("select id, nid from cards")
+    return {note_id for card_id, note_id in rows if card_id in card_ids}
+
+
 def _by_note_type(col: Any, note_ids: Container[int]) -> dict[str, set[int]]:
     found = defaultdict(set)
     for note_id, note_type_id in col.db.execute("select id, mid from notes"):
@@ -785,7 +870,8 @@ def _settle_notes(stored: dict[str, Any], returned: dict[str, set[int]]) -> None
 
     Args:
         stored: See ``_with_added_note_types``.
-        returned: The notes in the package, by note type.
+        returned: The notes in the package, by note type, without those in other decks of
+            the user that stayed as they were.
     """
     meta, then = get_meta(), decks_by_tab(stored)
     for tab, info in decks_by_tab(meta).items():
@@ -860,7 +946,7 @@ def _are_from(plan: _Plan, tab: str, cards: Iterable[_Card]) -> bool:
 
 def _check_what_is_missing(
     col: Any, plan: _Plan, others: Container[int], in_package: set[int], kept: _Kept
-) -> None:
+) -> int:
     """
     Compares the cards with what there was before.
 
@@ -869,12 +955,16 @@ def _check_what_is_missing(
         in_package: The notes in the package.
         kept: What was left alone.
 
+    Returns:
+        See ``Replaced.deleted``.
+
     Raises:
         _NotInBackup: There is more that has to be kept.
     """
     now = _cards_by_id(col, plan.prefixes)
     changed = _changed_cards(plan, now, kept)
-    lost = _lost_cards(col, plan, others, now, in_package, changed)
+    missing = _missing_cards(col, plan, others, now, in_package, changed)
+    lost = missing - plan.new_cards
     notes = {plan.known[card_id].note_id for card_id in changed}
     notes |= _with_guids_of_others(col, plan, now, in_package)
     tabs = _tabs_to_keep(col, plan, others, now)
@@ -886,6 +976,7 @@ def _check_what_is_missing(
         raise _NotInBackup(_Kept(tabs=tabs))
     if lost:
         raise _NotInBackup(_Kept(cards=lost))
+    return len(missing)
 
 
 def _with_guids_of_others(
@@ -1014,7 +1105,7 @@ def _restored_with_other_ids(
     return found
 
 
-def _lost_cards(
+def _missing_cards(
     col: Any,
     plan: _Plan,
     others: Container[int],
@@ -1025,9 +1116,6 @@ def _lost_cards(
     """
     Returns the cards that were replaced, although the backup does not have them.
 
-    A restore is often meant to get rid of what the add-on has created since then, and the
-    next synchronization creates it again. So that does not count.
-
     Args:
         others: The cards that existed before the import.
         now: See ``_cards_by_id``.
@@ -1037,22 +1125,36 @@ def _lost_cards(
     present = set(col.db.list("select id from cards"))
     same = (plan.cards & present) - changed
     imported = [now[i] for i in (present - same) & now.keys() if i not in others]
-    lost = plan.cards - same
-    lost -= _restored_with_other_ids(plan, lost, imported)
+    missing = plan.cards - same
+    missing -= _restored_with_other_ids(plan, missing, imported)
     # Version 3.0.3 lost track of some notes, and made them again. The backup has the older
     # ones, but in decks and with note types that do not tell where they are from.
     tabs = defaultdict(set)
     for card in now.values():
         if card.note_id in in_package:
-            tabs[card.content].add(card.origin.tab)
+            tabs[card.content, card.answer].add(card.origin.tab)
 
     def is_copy(card: _Card) -> bool:
         # Two spreadsheets may have the same row.
-        tab = card.origin.tab
-        return any(tab is None or other in (tab, None) for other in tabs[card.content])
+        tab, found = card.origin.tab, tabs[card.content, card.answer]
+        return any(tab is None or other in (tab, None) for other in found)
 
-    copies = {i for i in lost & plan.later_cards if is_copy(plan.known[i])}
-    return lost - plan.new_cards - copies
+    return missing - {i for i in missing & plan.later_cards if is_copy(plan.known[i])}
+
+
+class Replaced(NamedTuple):
+    """What a restore did with the cards that are not in the backup."""
+
+    kept: int  # Number of those that stayed
+    # Number of the others, which the add-on had created since then (see ``_new_cards``)
+    deleted: int
+
+
+def _in_transaction(col: Any, change: Callable[[], int]) -> int:
+    """Undoes what a function changed in the collection if it raises something."""
+    results: list[int] = []
+    col.db.transact(lambda: results.append(change()))
+    return results[0]
 
 
 def replace_decks(
@@ -1062,7 +1164,7 @@ def replace_decks(
     marks: dict[str, Mark],
     created: float | None,
     package: str,
-) -> int:
+) -> Replaced:
     """
     Replaces decks and settings. If something is raised, the decks are as before.
 
@@ -1078,9 +1180,6 @@ def replace_decks(
         marks: What the note types were made for, by id (see ``note_type_marks``).
         created: When the backup was made.
         package: Path of the Anki package in the backup.
-
-    Returns:
-        Number of cards that stayed.
     """
     present = get_meta()
     kept = _Kept()
@@ -1090,19 +1189,17 @@ def replace_decks(
             restore_meta(present)  # The last attempt may have changed them.
             plan = _plan(col, stored, created, kept)
             try:
-                col.db.transact(
-                    partial(
-                        _replace_everything,
-                        col,
-                        plan,
-                        tabs,
-                        marks,
-                        package,
-                        kept,
-                        merge,
-                    )
+                change = partial(
+                    _replace_everything,
+                    col,
+                    plan,
+                    tabs,
+                    marks,
+                    package,
+                    kept,
+                    merge,
                 )
-                return len(kept.cards)
+                return Replaced(len(kept.cards), _in_transaction(col, change))
             except _NotInBackup as e:
                 if not kept.learn(e.found):
                     raise

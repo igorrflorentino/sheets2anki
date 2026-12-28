@@ -175,8 +175,8 @@ class BackupDialog(QDialog):
         complete_card = self._create_action_card(
             "Complete Backup",
             "Configuration + Deck Data",
-            "Backs up everything including your Sheets2Anki deck with all cards, "
-            "scheduling data, and media files.",
+            "Backs up everything including your Sheets2Anki deck with all cards, those "
+            "you moved to other decks, scheduling data, and media files.",
             self.colors["accent_success"],
             self._create_complete_backup,
         )
@@ -817,13 +817,15 @@ class BackupDialog(QDialog):
                 "the spreadsheets in the backup, even if you have moved or disconnected "
                 "them. They get the review history they had then\n"
                 "• Delete the cards the add-on has created since then for the same "
-                "spreadsheets. The next synchronization creates them again\n"
+                "spreadsheets. The next synchronization creates them again as new cards, "
+                "but only for rows that are still marked for it\n"
                 "• Restore all settings of the add-on, and apply them to the design of "
                 "your cards\n"
                 "• Recreate the links between the spreadsheets and your local decks\n\n"
                 "Spreadsheets you have connected since the backup stay connected, with "
                 "their cards. Cards of your own that are not in the backup, and all your "
-                "other decks, stay as they are, too.\n\n"
+                "other decks, stay as they are, too. Only cards of the spreadsheets that you "
+                "have deleted from there come back.\n\n"
                 "Anki's 'Undo' does not work here: changes and reviews made since the "
                 "backup are only in the safety backup afterwards."
                 + (f"\n\n{warning}" if warning else "")
@@ -846,6 +848,13 @@ class BackupDialog(QDialog):
             if restored.kept_cards:
                 parts.append(
                     f"{restored.kept_cards} card(s) that are not in the backup were kept."
+                )
+            if restored.deleted_cards:
+                parts.append(
+                    f"{restored.deleted_cards} card(s) the add-on had created since the "
+                    "backup were deleted. The next synchronization creates them again as "
+                    "new cards, if their rows are still marked for it. The safety backup "
+                    "has them with their review history."
                 )
             parts.append(
                 one_way_sync_notice(had_schema_changes, "The decks were replaced")

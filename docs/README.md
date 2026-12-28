@@ -394,18 +394,26 @@ spreadsheet, and `max_sync_retries` how often it tries to download it.
 A backup is a ZIP file (`backup_system.py`). A simple one has the settings and the list of
 connected decks. A complete one also has all cards below the deck "Sheets2Anki", and those in
 the decks of all known spreadsheets, wherever these decks are, and even if they were
-disconnected. No backup contains the `SECRET_SETTINGS`. But while mobile support is turned on,
-the key of the AI is a part of the card templates, and so of complete backups.
+disconnected. It also has the cards of these spreadsheets that the user moved to other decks.
+No backup contains the `SECRET_SETTINGS`. But while mobile support is turned on, the key of
+the AI is a part of the card templates, and so of complete backups.
 
 A restore either succeeds, or changes nothing: a full one is a single transaction, and the
 settings are put back if it fails (`config_manager.undone_on_failure()`).
 
-- A full restore replaces what a complete backup covers. Cards that the add-on created since
-  then for the same spreadsheets are deleted.
-- All other cards that are not in the backup stay: those of the user, and those that a backup
-  of an older version left out. The user is told how many there are.
+- A full restore replaces the deck "Sheets2Anki" and the decks of the spreadsheets. Cards that
+  the add-on created since then for the same spreadsheets are deleted, because the next sync
+  creates them again (`backup_decks._new_cards()`). The user is told how many there are, since
+  a restore cannot know whether their rows are still marked for sync.
+- All other cards that are not in the backup stay: those of the user, with the copies they
+  changed and the card types they added, those of students that the backup turns off, and
+  those that a backup of an older version left out. The user is told how many there are, too.
 - Notes that are only in other decks of the user keep their content, tags and history, even if
-  the backup has them. Anki would replace their content, too.
+  the backup has them. Anki would replace their content, too. If they do not exist any more,
+  they come back.
+- The note types of the user do not change. If they removed a field or a card type since the
+  backup, Anki would put it back, for their notes in all decks. In this case, the restored cards
+  get a second note type instead, whose name ends with "+".
 - Anki can only tell what is in a package by importing it. So a full restore imports it, looks
   for cards that would be lost, and starts again without touching those
   (`backup_decks.replace_decks()`).

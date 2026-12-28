@@ -74,6 +74,7 @@ def made_card(
     return backup_decks._Card(
         origin=backup_decks._Origin(tab, "Ana_1", 0),
         question=question,
+        answer="A!",
         note_id=note_id,
         guid=f"guid {note_id}",
         is_certain=is_certain,
@@ -302,10 +303,92 @@ class TestFullRestore:
         restored = bs.restore_backup(tmp_path / "b.zip")
 
         assert (state(col), restored.kept_cards) == (before, 0)
+        assert restored.deleted_cards == 1
+
+    @pytest.mark.parametrize("row", ["2", "3"])
+    @pytest.mark.parametrize("field", ["QUESTION", "ANSWER"])
+    def test_a_copy_the_user_changed(self, col, deck, study, tmp_path, row, field):
+        """
+        With "Create Copy" in Anki's browser. Regression: it was deleted, although no
+        synchronization creates it again.
+        """
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        assert deck.sync(ROW, ROW_2, ROW_3).created == 1
+        original = deck.notes()[f"Ana_{row}"]
+        copy = col.new_note(original.note_type())
+        copy.fields = [*original.fields]
+        copy[field] = "my own"
+        col.add_note(copy, original.cards()[0].did)
+        study(copy, interval=99)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (1, 1)
+        assert [card.ivl for card in col.get_note(copy.id).cards()] == [99]
+        assert col.card_count() == 3
+
+    @pytest.mark.parametrize(("is_first", "kept"), [(False, 2), (True, 4)])
+    def test_a_card_type_added_since(self, col, deck, tmp_path, is_first, kept):
+        """
+        Regression: its cards were deleted. Synchronizing only creates new notes.
+
+        If the user put it first, the other cards stay, too: Anki does not import a card
+        if one of the note has its number.
+        """
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        note_type = deck.notes()["Ana_1"].note_type()
+        added = col.models.new_template("Mine")
+        added["qfmt"], added["afmt"] = "{{ANSWER}}", "{{QUESTION}}"
+        col.models.add_template(note_type, added)
+        if is_first:
+            col.models.reposition_template(note_type, added, 0)
+        col.models.update_dict(note_type)
+        assert deck.sync(ROW, ROW_2, ROW_3).created == 1
+
+        def mine():
+            cards = [col.get_card(i) for i in sorted(col.find_cards("card:Mine"))]
+            return [(card.id, card.ivl, card.note()["ID"]) for card in cards]
+
+        for days, card_id in enumerate(col.find_cards("card:Mine"), start=80):
+            col.db.execute("update cards set ivl = ? where id = ?", days, card_id)
+        before = [card for card in mine() if card[2] != "Ana_3"]
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (kept, 2)
+        assert mine() == before
+        assert len(before) == 2
+        assert [30] == [c.ivl for c in deck.notes()["Ana_1"].cards() if c.ivl < 80]
+        assert deck.sync(ROW, ROW_2, ROW_3).created == 1
+        assert len(deck.notes()["Ana_3"].cards()) == 2
+
+    @pytest.mark.parametrize("student", ["Bia", "[MISSING_STUDENT]"])
+    def test_a_student_the_backup_turns_off(
+        self, col, deck, students, study, tmp_path, student
+    ):
+        """Regression: their cards were deleted, and not created again."""
+        students("Ana", sync_missing_students_notes=False)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        name = "" if student == "[MISSING_STUDENT]" else student
+        students("Ana", *filter(None, [name]), sync_missing_students_notes=True)
+        rows = (ROW, ROW_2, ROW_3, ("4", "Q4?", "A4!", "true", name))
+        assert deck.sync(*rows).created == 2
+        study(deck.notes()[f"{student}_4"], interval=99)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (1, 1)
+        assert deck.sync(*rows).created == 1
+        assert deck.notes()[f"{student}_4"].cards()[0].ivl == 99
 
     @pytest.mark.parametrize("is_known", [True, False])
-    @pytest.mark.parametrize(("question", "kept"), [("Q?", 0), ("another", 1)])
-    def test_a_copy_made_since(self, col, deck, tmp_path, is_known, question, kept):
+    @pytest.mark.parametrize(
+        ("question", "answer", "kept"),
+        [("Q?", "A!", 0), ("another", "A!", 1), ("Q?", "another", 1)],
+    )
+    def test_a_copy_made_since(
+        self, col, deck, tmp_path, is_known, question, answer, kept
+    ):
         """
         Version 3.0.3 made notes again if it had lost track of them, sometimes in another
         deck. The backup has the older one.
@@ -315,7 +398,7 @@ class TestFullRestore:
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         before = state(col)
         copy = col.new_note(deck.notes()["Ana_1"].note_type())
-        copy["ID"], copy["QUESTION"] = "Ana_1", question
+        copy["ID"], copy["QUESTION"], copy["ANSWER"] = "Ana_1", question, answer
         col.add_note(copy, col.decks.id("Sheets2Anki::Other"))
 
         restored = bs.restore_backup(tmp_path / "b.zip")
@@ -965,6 +1048,41 @@ class TestFullRestore:
         assert len(col.models.all_names_and_ids()) == count
         assert deck.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana")).unchanged == 2
 
+    @pytest.mark.parametrize("removed", ["field", "card type"])
+    def test_a_note_type_of_the_user_that_changed_since(
+        self, col, deck, study, tmp_path, removed
+    ):
+        """
+        Regression: Anki put back what the user had removed, for their notes in other
+        decks, too.
+        """
+        note_type = col.models.by_name("Basic (and reversed card)")
+        in_backup, elsewhere = (col.new_note(note_type) for _ in range(2))
+        for note, name in ((in_backup, "Sheets2Anki::Mine"), (elsewhere, "Languages")):
+            note["Front"], note["Back"] = name, "text"
+            col.add_note(note, col.decks.id(name))
+            study(note, interval=50)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        if removed == "field":
+            col.models.remove_field(note_type, note_type["flds"][1])
+            for number, template in enumerate(note_type["tmpls"]):
+                template["qfmt"], template["afmt"] = f"{number} {{{{Front}}}}", "text"
+        else:
+            col.models.remove_template(note_type, note_type["tmpls"][1])
+        col.models.update_dict(note_type)
+        note_types = parts_of_note_types(col)
+        cards = [(card.id, card.ivl) for card in elsewhere.cards()]
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert note_types.items() <= parts_of_note_types(col).items()
+        assert [(card.id, card.ivl) for card in elsewhere.cards()] == cards
+        # The one in the backup has a note type of its own now.
+        [note_id] = col.find_notes("deck:Sheets2Anki::Mine")
+        assert col.get_note(note_id)["Back"] == "text"
+        assert [card.ivl for card in col.get_note(note_id).cards()] == [50, 0]
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+
     def test_a_backup_of_an_older_version(self, col, deck, study, tmp_path):
         meta = cm.get_meta()
         del meta["config"]["ai_assistance_api_keys"]
@@ -1213,6 +1331,108 @@ class TestMovedByTheUser:
         )
 
 
+class TestCardsInOtherDecks:
+    """
+    The user may have moved cards of a spreadsheet to decks of their own. A complete backup
+    has them, too, but a restore leaves these decks alone.
+    """
+
+    @pytest.fixture
+    def moved(self, col, deck, study):
+        note = deck.notes()["Ana_1"]
+        col.set_deck(note.card_ids(), col.decks.id("My own::Difficult"))
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+        study(note, interval=99)
+        return note
+
+    @pytest.fixture
+    def path(self, moved, add_basic, tmp_path):
+        """That of a complete backup."""
+        add_basic("My own::Difficult")
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        return tmp_path / "b.zip"
+
+    def test_on_another_computer(self, col, deck, moved, path):
+        """Regression: they were not in the backup. The next sync created them as new."""
+        before = [card for card in state(col) if card[3].startswith("Ana_")]
+        TestNamesInOldBackups.lose_everything(col)
+
+        restored = bs.restore_backup(path)
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert state(col) == before
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+
+    @pytest.mark.parametrize("is_renamed", [False, True])
+    def test_those_that_are_still_there_stay_as_they_are(
+        self, col, deck, moved, study, path, is_renamed
+    ):
+        study(moved, interval=120)
+        options = col.decks.add_config("Hard")
+        parent, own = (
+            col.decks.by_name(name) for name in ("My own", "My own::Difficult")
+        )
+        for one in (parent, own):
+            col.decks.set_config_id_for_deck_dict(one, options["id"])
+        if is_renamed:
+            col.decks.rename(parent["id"], "Hard")
+        before, decks_before = state(col), deck_names(col)
+
+        restored = bs.restore_backup(path)
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert state(col) == before
+        assert deck_names(col) == decks_before
+        for one in (parent, own):
+            assert col.decks.config_dict_for_deck_id(one["id"])["name"] == "Hard"
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+
+    @pytest.mark.parametrize("since_then", ["moved back", "deleted", "created again"])
+    def test_the_others_come_back(self, col, deck, moved, study, path, since_then):
+        before = state(col)
+        if since_then == "moved back":
+            study(moved, interval=120)
+            col.set_deck(moved.card_ids(), deck.deck_id)
+        else:
+            col.remove_notes([moved.id])
+        if since_then == "created again":
+            assert deck.sync(ROW, ROW_2).created == 1
+
+        restored = bs.restore_backup(path)
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert state(col) == before
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+
+    @pytest.mark.parametrize("is_examined", [True, False])
+    def test_what_may_be_of_another_spreadsheet(
+        self, col, deck, study, tmp_path, is_examined
+    ):
+        """
+        It is not in the backup, and stays as it is. So does one that no synchronization
+        with this version had examined at that time.
+        """
+        note = deck.notes()["Ana_1"]
+        col.set_deck(note.card_ids(), col.decks.id("Mine"))
+        [note_type_id] = deck.info["note_types"]
+        unclear = {note_type_id: [note.id]}
+        deck.as_in_303(**({"unclear_notes": unclear} if is_examined else {}))
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        cm.update_deck_info(deck.key, unclear_notes={**unclear, "0": [note.id]})
+        study(note, interval=120)
+        before = state(col)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert state(col) == before
+        assert note.id in cm.unclear_notes(deck.info)
+
+        TestNamesInOldBackups.lose_everything(col)
+        bs.restore_backup(tmp_path / "b.zip")
+        assert [card[3][:5] for card in state(col)] == ["Ana_2"]
+
+
 class TestLostCards:
     """
     Which of the replaced cards the backup does not have. Here, all were made from row 1,
@@ -1244,7 +1464,9 @@ class TestLostCards:
             )
             in_package = {each.id for each in restored}
             now = backup_decks._cards_by_id(col, plan.prefixes)
-            return backup_decks._lost_cards(col, plan, others, now, in_package, set())
+            return backup_decks._missing_cards(
+                col, plan, others, now, in_package, set()
+            )
 
         return find
 

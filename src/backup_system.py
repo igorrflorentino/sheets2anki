@@ -409,6 +409,7 @@ class Restored:
 
     safety_backup: str  # path of a backup of the state before
     kept_cards: int = 0  # cards that stayed although the backup does not have them
+    deleted_cards: int = 0  # cards that the add-on had created since the backup
     # Why some cards do not have the restored settings yet. The next sync applies them.
     problems: tuple[str, ...] = ()
     # The backup had mobile support turned on, and it was not restored.
@@ -511,10 +512,10 @@ def restore_backup(path: str | Path) -> Restored:
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
         stored, safety_backup = _prepare(col, settings, with_deck=True)
-        kept_cards = replace_decks(
+        replaced = replace_decks(
             col, stored, _tabs(settings), contents.marks, contents.created, package
         )
-    _log(f"Backup restored from {path}")
-    restored = _apply_to_cards(col, settings, Restored(safety_backup, kept_cards))
+    _log(f"Backup restored from {path}: {replaced}")
+    restored = _apply_to_cards(col, settings, Restored(safety_backup, *replaced))
     anki_ops.forget_undo_history(col)
     return restored

@@ -485,6 +485,16 @@ def _own_card_type(note_type: dict[str, Any], kind: str) -> dict[str, Any] | Non
     )
 
 
+def added_card_types(note_type: dict[str, Any], kind: str) -> dict[int, str]:
+    """Returns the names of the card types that the user added, by their number."""
+    own = _own_card_type(note_type, kind)
+    return {
+        number: card_type["name"]
+        for number, card_type in enumerate(note_type["tmpls"])
+        if card_type is not own
+    }
+
+
 def _refresh_template(
     note_type: dict[str, Any], kind: str, wanted: dict[str, str]
 ) -> bool:

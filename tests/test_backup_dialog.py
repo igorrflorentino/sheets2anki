@@ -203,6 +203,21 @@ class TestRestoring:
         assert "Cards of your own that are not in the backup" in dialogs.text
         assert "1 card(s) that are not in the backup were kept." in dialogs.text
 
+    def test_deleted_cards_are_mentioned(self, deck, dialogs, choose, tmp_path):
+        """No synchronization creates them again if their rows are not marked any more."""
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
+        deck.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana"))
+        choose(tmp_path / "b.zip")
+        dialogs.answer(True)
+
+        execute(BackupDialog(), "Full Restore")
+
+        question, result = dialogs.texts
+        assert "only for rows that are still marked for it" in question
+        assert (
+            "1 card(s) the add-on had created since the backup were deleted." in result
+        )
+
     @pytest.mark.parametrize("card", ["Restore Settings", "Full Restore"])
     def test_mobile_support_is_not_turned_on_again(
         self, deck, dialogs, choose, tmp_path, card
