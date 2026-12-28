@@ -210,8 +210,9 @@ def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
             ).items()
             if note_type_id in deck_info["note_types"] or note_type_id == ANY_NOTE_TYPE
         }
-        if not _is_id(deck_info.get("local_deck_id")):
-            deck_info["local_deck_id"] = None
+        for name in ("local_deck_id", "newest_note_type"):
+            if not _is_id(deck_info.get(name)):
+                deck_info[name] = None
         deck_info["other_deck_ids"] = _ids(deck_info.get("other_deck_ids"))
         if not str(deck_info.get("sheet_gid")).isdecimal():
             deck_info["sheet_gid"] = None
@@ -455,10 +456,13 @@ def set_local_deck(
     All profiles of Anki share these settings, but each has decks of its own. So the one
     before is remembered: it is the local deck in the profile where it exists.
     """
-    others = {deck_info["local_deck_id"], *deck_info["other_deck_ids"]}
+    before = deck_info["local_deck_id"]
+    others = {before, *deck_info["other_deck_ids"]}
     deck_info["other_deck_ids"] = sorted(others - {deck_id, None})
     deck_info["local_deck_id"] = deck_id
     deck_info["local_deck_name"] = deck_name
+    if deck_id != before:
+        deck_info["newest_note_type"] = None  # Each profile has note types of its own.
 
 
 def link_local_deck(deck_key: str, deck_id: int, deck_name: str) -> None:
@@ -567,6 +571,10 @@ def create_deck_info(
         # Notes with these note types that may come from another spreadsheet, by note type.
         # One that is missing here was not examined yet (see ``note_sync``).
         "unclear_notes": {},
+        # The newest note type in Anki after the last synchronization of the local deck. If
+        # one that is newer is not registered, the add-on made it on another computer.
+        # None = not known
+        "newest_note_type": None,
         # The user refused to delete notes that are not in the spreadsheet any more.
         "deletion_declined": False,
         "is_test_deck": False,

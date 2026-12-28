@@ -2417,9 +2417,11 @@ class TestRestoringSettings:
 
         assert state(col) == before
         assert deck.info["local_deck_name"] == name
+        assert deck.info["newest_note_type"] is None, "Nobody knows what came since."
         # In a full restore, Anki may give the deck another id.
+        may_differ = ("local_deck_id", "local_deck_name", "other_deck_ids")
         for settings in (now := cm.get_meta(), meta):
-            for key in ("local_deck_id", "local_deck_name", "other_deck_ids"):
+            for key in (*may_differ, "newest_note_type"):
                 settings["decks"][deck.key].pop(key)
         assert now == meta
 
@@ -2516,7 +2518,7 @@ class TestRestoringSettings:
 
         bs.restore_settings(path)
 
-        assert first.info == entry
+        assert first.info == {**entry, "newest_note_type": None}
         assert first.sync(ROW).unchanged == 1
 
     def test_options_groups(self, col, deck, tmp_path):

@@ -1143,6 +1143,25 @@ class TestOldInstallations:
         assert col.get_note(note.id)["QUESTION"] == question
         assert len(deck.info["note_types"]) == 2
 
+    def test_notes_of_another_deck_do_not_tell(self, col, deck, connect):
+        """The user moved them here. Version 3.0.3 may have given them such a name."""
+        same, cloze = (
+            ["1", "q", "a", "true", "Ana"],
+            ["9", "{{c1::x}}", "", "true", "Ana"],
+        )
+        deck.sync(same, cloze)
+        other = connect("SHEET2", "Chemistry")
+        other.sync(*([str(n), f"o{n}", "a", "true", "Bia"] for n in range(3)))
+        notes = other.notes().values()
+        col.set_deck([note.cards()[0].id for note in notes], deck.deck_id)
+        note_type = [*notes][0].note_type()
+        note_type["name"] = "Sheets2Anki - Biology - Bia - Basic"
+        col.models.update_dict(note_type)
+        config_manager.update_deck_info(deck.key, note_types={})
+        cloze[1] = "{{c1::corrected}}"
+
+        assert counts(deck.sync(same, cloze)) == {"unchanged": 1, "updated": 1}
+
     def test_a_corrected_cloze_with_a_reverse_note(self, deck, study):
         # Regression: that counted as two corrected questions, because the reverse note has
         # it without the markup. So the rest of the deck was too small to tell.
@@ -2445,6 +2464,140 @@ class TestSeveralDecks:
         types = {key: note.mid for key, note in deck.notes().items()}
         assert types["Silva_1"] != types["Ana - Silva_1"]
         assert counts(deck.sync(*rows)) == {"unchanged": 2}
+
+
+class TestAnotherComputer:
+    """
+    The add-on may have made notes there, with settings of its own, and AnkiWeb brought them
+    here. A new note type is not registered here.
+    """
+
+    ROWS = tuple([str(n), f"q{n}", "a", "true", "Ana"] for n in (1, 2))
+
+    @pytest.fixture
+    def sync_there(self, deck):
+        """The settings of this computer stay as they are."""
+
+        def sync(*rows):
+            here = config_manager.get_meta()
+            deck.sync(*rows, headers=FULL)
+            config_manager.save_meta(here)
+            return {key: note.id for key, note in deck.notes().items()}
+
+        return sync
+
+    @pytest.mark.parametrize(
+        ("questions", "corrected", "student", "reverse"),
+        [
+            (["{{c1::x}}"], "{{c1::corrected}}", "Ana", ""),
+            (["{{c1::x}}"], "without a cloze", "Ana", ""),
+            (["{{c1::x}}", "{{c1::y}}", "{{c1::z}}"], "{{c1::corrected}}", "Ana", ""),
+            (["q"], "corrected", "Bia", ""),
+            (["q", "{{c1::x}}"], "corrected", "Bia", "1"),
+        ],
+        ids=["first cloze", "no cloze any more", "several", "new student", "reverse"],
+    )
+    def test_corrected_questions(
+        self, deck, study, sync_there, questions, corrected, student, reverse
+    ):
+        rows = [
+            [str(n), question, "a", "true", student, reverse]
+            for n, question in enumerate(questions, 3)
+        ]
+        deck.sync(*self.ROWS)
+        before = sync_there(*self.ROWS, *rows)
+        for note in deck.notes().values():
+            study(note)
+        for number, row in enumerate(rows):
+            row[1] = f"{corrected} {number}"
+
+        # Regression: these rows got new notes, because all questions were others.
+        stats = deck.sync(*self.ROWS, *rows, headers=FULL)
+
+        assert counts(stats) == {"unchanged": 2, "updated": len(before) - 2}
+        assert not stats.warnings
+        assert {key: note.id for key, note in deck.notes().items()} == before
+        assert {note.cards()[0].ivl for note in deck.notes().values()} == {30}
+        stats = deck.sync(*self.ROWS, *rows, headers=FULL)
+        assert counts(stats) == {"unchanged": len(before)}
+
+    def test_the_first_notes_were_made_there(self, deck, sync_there):
+        deck.sync(["1", "q", "a", "false", "Ana"])
+        before = sync_there(["1", "q", "a", "true", "Ana"])
+
+        stats = deck.sync(["1", "corrected", "a", "true", "Ana"])
+
+        assert counts(stats) == {"updated": 1} and not stats.warnings
+        assert {key: note.id for key, note in deck.notes().items()} == before
+
+    @pytest.mark.parametrize(("count", "are_ours"), [(4, True), (5, False)])
+    def test_most_rows_are_gone(self, col, deck, sync_there, count, are_ours):
+        rows = [[str(n), "{{c1::x}}", "", "true", "Ana"] for n in range(3, 3 + count)]
+        deck.sync(*self.ROWS)
+        before = sync_there(*self.ROWS, *rows)
+        for row in rows[:2]:
+            row[1] = "{{c1::corrected}}"
+
+        stats = deck.sync(*self.ROWS, *rows[:2])
+
+        # Without rows, they prove nothing. The other computer knows whether to delete them.
+        result = "updated" if are_ours else "created"
+        assert counts(stats) == {"unchanged": 2, result: 2}
+        assert bool(stats.warnings) != are_ours
+        questions = [col.get_note(i)["QUESTION"] for i in before.values()]
+        assert questions.count("{{c1::x}}") == (count - 2 if are_ours else count)
+
+    @pytest.mark.parametrize(
+        ("name", "is_new", "has_others", "is_ours"),
+        [
+            ("Biology - Ana", True, True, True),
+            ("Biology - Ana", False, True, False),
+            ("Biology #conflict1 - Ana", True, True, False),
+            ("Biology #conflict1 - Ana", True, False, True),
+        ],
+    )
+    def test_what_may_be_of_another_spreadsheet(
+        self, col, deck, name, is_new, has_others, is_ours
+    ):
+        """It may have the same title, and the user may have moved its notes here."""
+        deck.sync(*self.ROWS)
+        cloze = note_types.create_model(col, f"Sheets2Anki - {name} - Cloze", CLOZE)
+        if not is_new:
+            deck.sync(*self.ROWS)
+        if not has_others:
+            col.remove_notes([note.id for note in deck.notes().values()])
+        note = col.new_note(cloze)
+        note["ID"], note["QUESTION"] = "Ana_3", "{{c1::x}}"
+        col.add_note(note, deck.deck_id)
+
+        stats = deck.sync(*self.ROWS, ["3", "{{c1::other}}", "", "true", "Ana"])
+
+        assert stats.updated == is_ours
+        assert stats.unchanged == (2 if has_others else 0)
+        question = "{{c1::other}}" if is_ours else "{{c1::x}}"
+        assert col.get_note(note.id)["QUESTION"] == question
+
+    @pytest.mark.parametrize(("moved", "are_ours"), [(2, True), (3, False)])
+    def test_notes_in_another_deck(self, col, deck, sync_there, moved, are_ours):
+        """They may be those of another spreadsheet with this title."""
+        rows = [[str(n), "{{c1::x}}", "", "true", "Ana"] for n in (3, 4, 5, 6)]
+        deck.sync(*self.ROWS)
+        sync_there(*self.ROWS, *rows)
+        notes = [deck.notes()[f"Ana_{n}"] for n in (3, 4, 5, 6)]
+        cards = [note.cards()[0].id for note in notes[:moved]]
+        col.set_deck(cards, col.decks.id("Mine"))
+        for row in rows:
+            row[1] = "{{c1::corrected}}"
+
+        stats = deck.sync(*self.ROWS, *rows)
+
+        updated = {"updated": 4 - moved} if are_ours else {}
+        created = moved if are_ours else 4
+        assert counts(stats) == {"unchanged": 2, "created": created, **updated}
+        assert "another question" in stats.warnings[0]
+        assert {col.get_note(note.id)["QUESTION"] for note in notes[:moved]} == {
+            "{{c1::x}}"
+        }
 
 
 def test_students_are_compared_in_one_unicode_form(deck, students):

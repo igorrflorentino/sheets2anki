@@ -75,6 +75,7 @@ class TestOldFiles:
                 "sheet_gid": None,
                 "note_types": {},
                 "unclear_notes": {},
+                "newest_note_type": None,
                 "is_sync": True,
             }
         }
@@ -158,6 +159,7 @@ class TestOldFiles:
             "SHEET4#": {
                 "note_types": {},
                 "unclear_notes": {},
+                "newest_note_type": None,
                 "local_deck_id": None,
                 "other_deck_ids": [],
                 "sheet_gid": None,
@@ -178,6 +180,7 @@ class TestOldFiles:
         info = {
             "remote_deck_url": URL,
             "local_deck_id": damaged,
+            "newest_note_type": damaged,
             "other_deck_ids": [damaged, 5],
             "note_types": {"7": "a", str(2**63): "b", "0": "c"},
             "sync_count": damaged,
@@ -186,6 +189,7 @@ class TestOldFiles:
 
         stored = cm.get_remote_decks()["SHEET1"]
         assert stored["local_deck_id"] is None
+        assert stored["newest_note_type"] is None
         assert stored["other_deck_ids"] == [5]
         assert stored["note_types"] == {"7": "a"}
         assert cm.update_deck_sync_status(URL) is True
@@ -288,7 +292,12 @@ class TestConnectedDecks:
 
     def test_every_profile_has_a_deck_of_its_own(self, deck):
         for deck_id in (11, 12, 10):
+            cm.update_deck_info(deck, newest_note_type=5)
             cm.link_local_deck(deck, deck_id, f"Deck {deck_id}")
+            assert cm.get_deck_info(URL)["newest_note_type"] is None
+        cm.update_deck_info(deck, newest_note_type=5)
+        cm.link_local_deck(deck, 10, "Deck 10")
+        assert cm.get_deck_info(URL)["newest_note_type"] == 5
 
         info = cm.get_deck_info(URL)
         assert (info["local_deck_id"], info["local_deck_name"]) == (10, "Deck 10")
@@ -314,6 +323,7 @@ class TestConnectedDecks:
                 "remote_deck_name": "Bio",
                 "note_types": {"5": "Sheets2Anki - Bio - Ana - Basic"},
                 "unclear_notes": {},
+                "newest_note_type": None,
                 "deletion_declined": False,
             }
         }

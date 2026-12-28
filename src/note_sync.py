@@ -242,6 +242,7 @@ class NoteSync:
             self.progress(done, len(wanted))
         total = len(outdated) + sum(map(len, existing.values()))
         self._remove_outdated(outdated, total)
+        self.note_types.save_newest()
         return self.stats
 
     # -- reading the spreadsheet ----------------------------------------------
@@ -408,34 +409,38 @@ class NoteSync:
             )
         if self._is_source_of(here):
             return True
-        are_few = len(here) < FEW_NOTES and 2 * len(here) >= len(notes)
-        if are_few and (corrected := self._corrected_notes(wanted, note_type_id, here)):
-            # That says nothing about those that are in another deck.
-            self.note_types.examined({note_type_id: notes - corrected})
-            return True
-        return False
-
-    def _corrected_notes(
-        self, wanted: Mapping[str, WantedNote], note_type_id: int, note_ids: set[int]
-    ) -> set[int]:
-        """
-        Returns those of a few notes that belong to rows, although all of these have other
-        questions now. The rest of the deck tells, if its note types have names that go
-        with the one of these notes.
-
-        It only does so before the first synchronization with these settings. From then on,
-        it also has the notes that were made for the rows. They would vouch for those of
-        another spreadsheet, which were in the deck before.
-        """
-        if self.note_types.knows_deck:
-            return set()
-        in_area = self._types_in_area()
-        series = self.note_types.series_of(note_type_id) & in_area
-        if not self._is_source_of(self._of_types(series)):
-            return set()
-        others = self._of_types(in_area - {note_type_id})
+        if 2 * len(here) < len(notes) or not self._may_be_corrected(note_type_id, here):
+            return False
+        others = self._of_types(self._types_in_area() - {note_type_id})
         missing = wanted.keys() - self._keys_of(others)
-        return {i for i in note_ids if self._key_of(self.col.get_note(i)) in missing}
+        ours = {i for i in here if self._key_of(self.col.get_note(i)) in missing}
+        if 2 * len(ours) < len(here):
+            return False
+        # That says nothing about those that are in another deck.
+        self.note_types.examined({note_type_id: notes - ours})
+        return True
+
+    def _may_be_corrected(self, note_type_id: int, note_ids: set[int]) -> bool:
+        """
+        Checks whether notes in this deck may come from this spreadsheet, although most have
+        other questions than the rows with their IDs now. The name of their note type has to
+        go with those of the others here, if there are any, and one of these must be true:
+
+        - It is new. So the add-on made it on another computer, for this spreadsheet.
+        - There are only a few of these notes, and the others come from this spreadsheet.
+          That only counts before the first synchronization with these settings. From then
+          on, the others also are those that were made for the rows. They would vouch for
+          notes of another spreadsheet, which were in the deck before.
+        """
+        types = self.note_types
+        in_area = self._types_in_area()
+        series = types.series_of(note_type_id) & in_area
+        if types.is_new(note_type_id):
+            registered = types.registered & in_area
+            return not registered or not series.isdisjoint(registered)
+        if types.knows_deck or len(note_ids) >= FEW_NOTES:
+            return False
+        return self._is_source_of(self._of_types(series))
 
     def _has_row(self, note_id: int) -> bool:
         return bool(split_key(self._key_of(self.col.get_note(note_id)), self._rows))

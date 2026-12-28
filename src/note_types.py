@@ -153,6 +153,7 @@ class DeckNoteTypes:
             if int(note_type_id) not in self._foreign
         }
         self._has_changed = len(self._unclear) != len(deck_info["unclear_notes"])
+        self._newest_before = deck_info["newest_note_type"]
 
     @property
     def exclusive(self) -> set[int]:
@@ -204,6 +205,20 @@ class DeckNoteTypes:
             stored = {str(i): sorted(ids) for i, ids in self._unclear.items()}
             update_deck_info(self._deck_key, unclear_notes=stored)
             self._has_changed = False
+
+    def is_new(self, note_type_id: int) -> bool:
+        """
+        Checks whether a note type is newer than the last synchronization here. If it is not
+        registered, the add-on made it on another computer, whose settings are not known.
+        """
+        before = self._newest_before
+        return before is not None and note_type_id > before
+
+    def save_newest(self) -> None:
+        """Lets the next synchronization know which note types are new (see ``is_new``)."""
+        newest = max(int(entry.id) for entry in self._col.models.all_names_and_ids())
+        if newest != self._newest_before:
+            update_deck_info(self._deck_key, newest_note_type=newest)
 
     def _use(self, note_type_id: int, owner: Owner) -> None:
         """
