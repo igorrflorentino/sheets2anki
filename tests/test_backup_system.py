@@ -21,6 +21,7 @@ from src import backup_system as bs
 from src import config_manager as cm
 from src import decks
 from src import meta_store
+from src import naming
 from src.backup_system import BackupError
 from src.deck_options import apply_automatic_deck_options_system
 from src.note_types import card_types_with_api_key
@@ -128,13 +129,21 @@ def move_to_filtered_deck(col, search):
     return deck_id
 
 
-def made_card(tab, question="Q?", note_id=0, is_at_home=True, is_foreign=False):
+def made_card(
+    tab,
+    question="Q?",
+    note_id=0,
+    is_certain=True,
+    is_at_home=True,
+    is_foreign=False,
+):
     """A card the add-on made from row 1, as a restore sees it."""
     return backup_decks._Card(
         origin=backup_decks._Origin(tab, "Ana_1", 0),
         question=question,
         note_id=note_id,
         guid=f"guid {note_id}",
+        is_certain=is_certain,
         is_at_home=is_at_home,
         is_foreign=is_foreign,
         note_type_id=0,
@@ -1615,41 +1624,101 @@ class TestPlanning:
 
     def test_notes_of_spreadsheets_the_backup_does_not_know(self):
         # Note 1 has a card in the deck of another one, and nobody knows whose note 3 is. Of
-        # note 4, only one spreadsheet is known that it is not from.
+        # note 4, only one spreadsheet is known that it is not from. Note 5 may be from
+        # another one than it seems.
         cards = [made_card(tab, note_id=i) for tab, i in (("S1#", 1), ("S2#", 1))]
         cards += [made_card("S2#", note_id=2), made_card(None, note_id=3)]
         cards += [made_card(None, note_id=4, is_foreign=True)]
+        cards += [made_card("S2#", note_id=5, is_certain=False)]
+        # Nobody knows for certain that note 6 is not from the first one.
+        cards += [made_card("S1#", note_id=6, is_certain=False)]
+        cards += [made_card("S2#", note_id=6)]
 
         found = backup_decks._notes_of_other_tabs(dict(enumerate(cards)), {"S1#"})
 
         assert found == {"guid 2": 2, "guid 4": 4}
 
 
+FIRST, SECOND = made_card("S1#"), made_card("S2#")
+PERHAPS_FIRST = made_card("S1#", is_certain=False)
+PERHAPS_SECOND = made_card("S2#", is_certain=False)
+UNKNOWN, FOREIGN = made_card(None), made_card(None, is_foreign=True)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "is_same"),
+    [
+        (FIRST, FIRST, True),
+        (FIRST, SECOND, False),
+        # Only what was certain may be lost.
+        (FIRST, PERHAPS_SECOND, False),
+        (PERHAPS_FIRST, SECOND, True),
+        (FIRST, UNKNOWN, True),
+        (UNKNOWN, SECOND, True),
+        # The backup does not know the spreadsheet that the present one is from.
+        (FIRST, FOREIGN, False),
+        (FOREIGN, SECOND, True),
+        (FOREIGN, UNKNOWN, True),
+        (FOREIGN, SECOND._replace(question="other"), False),
+        (FOREIGN, FOREIGN._replace(question="other"), True),
+    ],
+)
+def test_a_card_and_the_one_with_its_id(before, after, is_same):
+    assert backup_decks._is_same(before, after, {before.guid}) == is_same
+
+
+def test_a_note_that_is_also_in_the_backup():
+    """Only the notes of spreadsheets that it does not know can be others."""
+    assert backup_decks._is_same(FIRST, FOREIGN, {"another"})
+    assert backup_decks._is_same(FOREIGN, SECOND._replace(question="other"), set())
+
+
 def test_the_spreadsheet_of_a_card(col, deck, connect):
     """
     The user may have moved it into the deck of another one. And version 3.0.3 used the same
-    note types for all spreadsheets with one title.
+    note types for all spreadsheets with one title, and forgot some of both.
     """
     note_types = deck.info["note_types"]
     second, third = connect("S2", "Physics"), connect("S3", "Chemistry")
+    before = col.decks.id("Before")
+    cm.update_deck_info(deck.key, other_deck_ids=[before])
     [card] = deck.notes()["Ana_1"].cards()
+    nobody = (None, False, False)
 
     def tabs():
+        """The tab, whether that is certain, and whether the card is at home."""
         found = []
-        for deck_id in (deck.deck_id, second.deck_id, third.deck_id, 1):
+        for deck_id in (deck.deck_id, before, second.deck_id, third.deck_id, 1):
             col.set_deck([card.id], deck_id)
             made = backup_decks._cards_by_id(col, ("ana_",))[card.id]
             assert made.content == ("Ana_1", "Q?", 0)
-            found.append((made.origin.tab, made.is_at_home))
+            assert made.certain_tab == (made.origin.tab if made.is_certain else None)
+            found.append((made.origin.tab, made.is_certain, made.is_at_home))
         return found
 
     first = f"{deck.key}#"
-    assert tabs() == [(first, True), (first, False), (first, False), (first, False)]
+    here = (first, True, True)
+    assert tabs() == [here, here, *3 * [(first, True, False)]]
+    # No synchronization has examined the notes yet, or only those with another note type.
+    other = {"99": naming.note_type_name("Biology", "Ana", "Cloze")}
+    for more, unclear in (({}, {}), (other, {"99": []})):
+        cm.update_deck_info(
+            deck.key, note_types={**note_types, **more}, unclear_notes=unclear
+        )
+        assert tabs() == [here, (first, False, True), *3 * [(first, False, False)]]
     cm.register_note_types(second.url, note_types)
-    assert tabs() == [(first, True), ("S2#", True), (None, False), (None, False)]
+    assert tabs() == [here, nobody, ("S2#", True, True), nobody, nobody]
     for url in (deck.url, second.url):
         cm.update_deck_info(cm.get_deck_id(url), note_types={}, unclear_notes={})
-    assert tabs() == [(first, False), ("S2#", False), ("S3#", False), (None, False)]
+    rest = [("S2#", True, False), ("S3#", True, False), nobody]
+    assert tabs() == [(first, True, False), nobody, *rest]
+    # A synchronization has registered the note types of the notes it knows.
+    cm.update_deck_info(deck.key, note_types=other, unclear_notes={"99": []})
+    assert tabs() == [(first, False, False), nobody, *rest]
+    # That it knows notes that a restored backup brought back proves nothing.
+    foreign = {cm.ANY_NOTE_TYPE: [1]}
+    cm.update_deck_info(deck.key, note_types={}, unclear_notes=foreign)
+    assert tabs() == [(first, True, False), nobody, *rest]
     assert backup_decks._cards_by_id(col, ("bia_",)) == {}
 
 

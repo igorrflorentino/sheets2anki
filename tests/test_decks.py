@@ -893,6 +893,11 @@ class TestArea:
             second.deck_id: "S2#8",
             third.deck_id: "S3#",
         }
+        assert decks.deck_owners(col, in_use=True) == {
+            first_id: "S1#7",
+            second.deck_id: "S2#8",
+            third.deck_id: "S3#",
+        }
 
     def test_decks_of_disconnected_spreadsheets_are_left_out(self, col, connect):
         # Regression: they were deleted together with the deck above them, although the

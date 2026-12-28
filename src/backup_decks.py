@@ -22,10 +22,13 @@ from . import naming
 from .backup_settings import settings_to_restore
 from .backup_settings import unite_tabs
 from .backup_settings import with_other_tab
+from .config_manager import ANY_NOTE_TYPE
 from .config_manager import add_foreign_notes
 from .config_manager import decks_by_tab
 from .config_manager import foreign_notes
 from .config_manager import get_meta
+from .config_manager import local_deck_candidates
+from .config_manager import remove_local_decks
 from .config_manager import restore_meta
 from .config_manager import save_meta
 from .config_manager import set_tabs
@@ -62,16 +65,19 @@ def _root_tree(col: Any) -> list[int]:
     return anki_ops.deck_tree_ids(col, root["id"]) if root else []
 
 
-def covered_cards(col: Any, tabs: Container[str]) -> set[int]:
+def _decks_of(col: Any, tabs: Container[str]) -> set[int]:
+    """Returns the local decks of these tabs, with their subdecks."""
+    return {deck_id for deck_id, tab in deck_owners(col).items() if tab in tabs}
+
+
+def _covered_cards(col: Any, decks: Iterable[int]) -> set[int]:
     """
     Returns the cards a backup is about.
 
-    They are all cards below the root deck and, where the user moved the deck of one of
-    these tabs somewhere else, the cards the add-on created in it. The others are the
-    user's own.
+    They are all cards below the root deck and, where the user moved one of these local
+    decks somewhere else, the cards the add-on created in it. The others are the user's own.
     """
-    area = [deck_id for deck_id, tab in deck_owners(col).items() if tab in tabs]
-    ours = anki_ops.card_ids_in_decks(col, area, note_type_kinds(col))
+    ours = anki_ops.card_ids_in_decks(col, decks, note_type_kinds(col))
     return {*anki_ops.card_ids_in_decks(col, _root_tree(col)), *ours}
 
 
@@ -86,7 +92,7 @@ def export_decks(col: Any, tabs: Container[str], path: Path) -> bool:
     from anki.collection import CardIdsLimit
     from anki.collection import ExportAnkiPackageOptions
 
-    card_ids = covered_cards(col, tabs)
+    card_ids = _covered_cards(col, _decks_of(col, tabs))
     if not card_ids:
         return False
     col.export_anki_package(
@@ -119,10 +125,15 @@ class _Card(NamedTuple):
     question: str  # as ``comparable`` returns it
     note_id: int
     guid: str
+    is_certain: bool  # There is no doubt that it is from this tab.
     is_at_home: bool  # in a deck of this tab, with a note type of this tab
     is_foreign: bool  # The tab is not known, but one it is not from is.
     note_type_id: int
     deck_id: int  # of the deck it belongs to
+
+    @property
+    def certain_tab(self) -> str | None:
+        return self.origin.tab if self.is_certain else None
 
     @property
     def content(self) -> tuple[str, str, int]:
@@ -135,6 +146,46 @@ class _Card(NamedTuple):
         return self.origin.key, self.question
 
 
+class _KnownTabs:
+    """What the settings tell about the tabs that the cards are from."""
+
+    def __init__(self, col: Any) -> None:
+        self._decks = deck_owners(col, in_use=True)
+        self._unclear: dict[str, set[int]] = {}
+        self._examined: dict[str, set[str]] = {}
+        self._of_type: dict[int, set[str]] = defaultdict(set)
+        self.foreign_notes: set[int] = set()
+        for tab, info in decks_by_tab(get_meta()).items():
+            self._unclear[tab] = unclear_notes(info)
+            self._examined[tab] = info["unclear_notes"].keys() - {ANY_NOTE_TYPE}
+            self.foreign_notes |= foreign_notes(info)
+            for note_type_id in info["note_types"]:
+                self._of_type[int(note_type_id)].add(tab)
+
+    def of_type(self, note_type_id: int) -> set[str]:
+        return self._of_type[note_type_id]
+
+    def of_card(
+        self, note_type_id: int, deck_id: int, note_id: int
+    ) -> tuple[str | None, bool]:
+        """
+        Returns the tab a card is from, if it is known, and whether that is certain: version
+        3.0.3 forgot spreadsheets, and gave their decks and note types to others.
+        """
+        tabs, tab = self._of_type[note_type_id], self._decks.get(deck_id)
+        is_certain = tab in tabs
+        if tabs and not is_certain:
+            # The user may have moved it into the deck of another spreadsheet.
+            tab = next(iter(tabs)) if len(tabs) == 1 else None
+        if not tab or note_id in self._unclear[tab]:
+            return None, False
+        # A synchronization examines the notes in other decks that have a note type of the
+        # tab, and registers the note types of all its notes in the local deck.
+        examined = self._examined[tab]
+        is_certain |= str(note_type_id) in examined if tabs else not examined
+        return tab, is_certain
+
+
 def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
     """
     Returns the cards the add-on made.
@@ -143,22 +194,8 @@ def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
         prefixes: How the keys of their notes start (see ``naming.key_prefix``). The user
             may have made notes with the same note types by hand.
     """
-    known_tabs = decks_by_tab(get_meta())
-    unclear = {tab: unclear_notes(info) for tab, info in known_tabs.items()}
-    foreign = set().union(*map(foreign_notes, known_tabs.values()))
-    tabs_of_type = defaultdict(set)
-    for known_tab, info in known_tabs.items():
-        for note_type_id in info["note_types"]:
-            tabs_of_type[int(note_type_id)].add(known_tab)
+    known = _KnownTabs(col)
     owners = deck_owners(col)
-
-    def tab_of_card(tabs: set[str], owner: str | None, note_id: int) -> str | None:
-        # The user may have moved a card into the deck of another spreadsheet.
-        tab = owner if not tabs or owner in tabs else None
-        if len(tabs) == 1:
-            tab = next(iter(tabs))
-        return None if tab and note_id in unclear[tab] else tab
-
     query = (
         "select c.id, case c.odid when 0 then c.did else c.odid end, c.ord,"
         " n.id, n.guid, n.flds from cards c join notes n on n.id = c.nid where n.mid = ?"
@@ -166,22 +203,22 @@ def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
     found = {}
     for note_type_id in note_type_kinds(col):
         fields = [field["name"] for field in col.models.get(note_type_id)["flds"]]
-        tabs = tabs_of_type[note_type_id]
+        tabs = known.of_type(note_type_id)
         rows = col.db.execute(query, note_type_id)
         for card_id, deck_id, number, note_id, guid, values in rows:
             texts = dict(zip(fields, values.split("\x1f"), strict=True))
             key = texts.get(identifier, "").strip()
             if not naming.folded(key).startswith(prefixes):
                 continue
-            owner = owners.get(deck_id)
-            tab = tab_of_card(tabs, owner, note_id)
+            tab, is_certain = known.of_card(note_type_id, deck_id, note_id)
             found[card_id] = _Card(
                 origin=_Origin(tab, key, number),
                 question=comparable(texts.get(question, "")),
                 note_id=note_id,
                 guid=guid,
-                is_at_home=owner == tab and tab in tabs,
-                is_foreign=tab is None and note_id in foreign,
+                is_certain=is_certain,
+                is_at_home=owners.get(deck_id) == tab and tab in tabs,
+                is_foreign=tab is None and note_id in known.foreign_notes,
                 note_type_id=note_type_id,
                 deck_id=deck_id,
             )
@@ -463,7 +500,7 @@ class _Kept:
     cards: set[int] = field(default_factory=set)
     # The notes of a spreadsheet it does not know that it has as those of another one
     notes: set[int] = field(default_factory=set)
-    # The tabs of which it has no notes, but those of another one for their local decks
+    # The tabs of which it has no notes, but those of another one in their local decks
     tabs: set[str] = field(default_factory=set)
 
     def learn(self, more: "_Kept") -> bool:
@@ -570,26 +607,47 @@ def _notes_of_other_tabs(
     cards: dict[int, _Card], tabs: Container[str]
 ) -> dict[str, int]:
     """Returns the notes that are from other tabs than these for certain, by guid."""
-    known = [card for card in cards.values() if card.origin.tab or card.is_foreign]
-    of_these = {card.note_id for card in known if card.origin.tab in tabs}
+    known = (card for card in cards.values() if card.certain_tab or card.is_foreign)
+    of_these = {card.note_id for card in cards.values() if card.origin.tab in tabs}
     others = (card for card in known if card.note_id not in of_these)
     return {card.guid: card.note_id for card in others}
+
+
+def _take_decks_away(col: Any, stored: dict[str, Any], tabs: Iterable[str]) -> set[int]:
+    """
+    Lets tabs that are kept (see ``_Kept.tabs``) only have the local deck that is in use. If
+    it is not the one in the backup, that one is replaced, because it has the notes of
+    another spreadsheet.
+
+    Returns:
+        The decks they do not have any more, with their subdecks.
+    """
+    present, then = get_meta(), decks_by_tab(stored)
+    now = decks_by_tab(present)
+    left: set[int] = set()
+    for tab in then.keys() & tabs:
+        in_use = {deck["id"] for deck in existing_local_decks(col, now[tab])[:1]}
+        others = {*local_deck_candidates(then[tab])} - in_use
+        remove_local_decks(now[tab], others)
+        left.update(i for did in others for i in anki_ops.deck_tree_ids(col, did))
+    save_meta(present)
+    return left - deck_owners(col).keys()
 
 
 def _plan(
     col: Any, stored: dict[str, Any], created: float | None, kept: _Kept
 ) -> _Plan:
+    tabs = decks_by_tab(stored).keys() - kept.tabs
+    decks = _take_decks_away(col, stored, kept.tabs) | _decks_of(col, tabs)
     present = get_meta()
     now = decks_by_tab(present)
 
     def decks_of(tab: str) -> list[int]:
         return [int(deck["id"]) for deck in existing_local_decks(col, now[tab])]
 
-    tabs = decks_by_tab(stored).keys() - kept.tabs
     names = _names_in_backup(stored, tabs)
     local_decks = {tab: decks_of(tab) for tab in names}
     owners = deck_owners(col)
-    decks = {deck_id for deck_id, tab in owners.items() if tab in tabs}
     replaced = decks.union(set(_root_tree(col)) - owners.keys())
     prefixes = _prefixes(present, stored)
     cards = _cards_by_id(col, prefixes)
@@ -599,7 +657,7 @@ def _plan(
         card_id
         for card_id in later_cards
         if cards[card_id].is_at_home
-        and cards[card_id].origin.tab in connected.intersection(names)
+        and cards[card_id].certain_tab in connected.intersection(names)
     }
     return _Plan(
         present=present,
@@ -609,14 +667,14 @@ def _plan(
         names=names,
         local_decks=local_decks,
         decks=decks,
-        owned={*owners},
+        owned={*owners, *decks},
         other_decks=[d for d in col.decks.all() if int(d["id"]) not in replaced],
-        cards=covered_cards(col, tabs),
+        cards=_covered_cards(col, decks),
         known=cards,
         in_use={
-            card.origin.tab
+            card.certain_tab
             for card in cards.values()
-            if card.origin.tab == owners.get(card.deck_id)
+            if card.certain_tab == owners.get(card.deck_id)
         },
         later_cards=later_cards,
         new_cards=new_cards,
@@ -723,40 +781,60 @@ def _settle_notes(col: Any, stored: dict[str, Any], in_package: set[int]) -> Non
     save_meta(meta)
 
 
-def _find_foreign_notes(
+def _doubtful_cards(
     col: Any, plan: _Plan, stored: dict[str, Any], others: Container[int]
-) -> None:
+) -> dict[tuple[str, int, bool], list[_Card]]:
     """
-    Remembers which of the restored notes only seem to belong to a tab, so that no
-    synchronization takes them for its own.
-
-    Version 3.0.3 forgot a spreadsheet when it was disconnected, and gave its deck and its
-    note types to the next one with the same title. So if the backup does not know that a
-    note type is from a tab, the present settings are no proof. But the questions are: most
-    must be those of the tab, or all if there are only a few.
+    Returns the cards that the settings now take for those of a tab without any proof. The
+    keys only tell which of them belong together. The first item is the tab.
 
     Args:
         stored: See ``_with_added_note_types``.
         others: The cards that existed before the import.
     """
-    meta = get_meta()
-    tabs, then = decks_by_tab(meta), decks_by_tab(stored)
+    then = decks_by_tab(stored)
+    found = defaultdict(list)
+    for card_id, card in _cards_by_id(col, plan.prefixes).items():
+        tab = card.origin.tab
+        stayed = card_id in others
+        if stayed:
+            # Its deck may only now be the local deck of this tab again.
+            before = plan.known.get(card_id)
+            is_proven = not card.is_certain or (before and before.certain_tab == tab)
+        else:
+            is_proven = (
+                tab in then and str(card.note_type_id) in then[tab]["note_types"]
+            )
+        if tab and not is_proven:
+            found[tab, card.note_type_id, stayed].append(card)
+    return found
+
+
+def _find_foreign_notes(
+    col: Any, plan: _Plan, stored: dict[str, Any], others: Container[int]
+) -> None:
+    """
+    Remembers which notes only seem to belong to a tab, so that no synchronization takes
+    them for its own.
+
+    Version 3.0.3 forgot a spreadsheet when it was disconnected, and gave its deck and its
+    note types to the next one with the same title. So the settings are no proof. But the
+    questions are: most must be those of the tab, or all if there are only a few.
+
+    Args:
+        stored: See ``_with_added_note_types``.
+        others: The cards that existed before the import.
+    """
     rows = defaultdict(set)
     for card in plan.known.values():
-        rows[card.origin.tab].add(card.row)
-    imported = defaultdict(list)
-    for card_id, card in _cards_by_id(col, plan.prefixes).items():
-        if card.origin.tab and card_id not in others:
-            imported[card.origin.tab, card.note_type_id].append(card)
-
-    for (tab, note_type_id), cards in imported.items():
-        if tab in then and str(note_type_id) in then[tab]["note_types"]:
-            continue
-        restored = {card.row for card in cards}
-        needed = len(restored) / (2 if len(restored) >= FEW_NOTES else 1)
-        if len(restored & rows[tab]) >= needed:
-            continue
-        add_foreign_notes(tabs[tab], (card.note_id for card in cards))
+        rows[card.certain_tab].add(card.row)
+    meta = get_meta()
+    tabs = decks_by_tab(meta)
+    for (tab, *_), cards in _doubtful_cards(col, plan, stored, others).items():
+        found = {card.row for card in cards}
+        needed = len(found) / (2 if len(found) >= FEW_NOTES else 1)
+        if len(found & rows[tab]) < needed:
+            add_foreign_notes(tabs[tab], (card.note_id for card in cards))
     save_meta(meta)
 
 
@@ -799,15 +877,30 @@ def _tabs_to_keep(
     """
     owners = deck_owners(col)
     imported = [card for card_id, card in now.items() if card_id not in others]
-    foreign = {card.deck_id for card in imported if card.is_foreign}
+    unclear = {card.deck_id for card in imported if card.origin.tab is None}
     # If a tab in the backup has no notes now, nothing would be lost, and those in the
     # backup may be its own after all. The next synchronization will tell.
     certain = plan.in_use - {card.origin.tab for card in imported}
     return {
         owners[deck_id]
-        for deck_id in foreign & owners.keys()
+        for deck_id in unclear & owners.keys()
         if owners[deck_id] in certain or owners[deck_id] not in plan.tabs
     }
+
+
+def _is_same(before: _Card, after: _Card, later_notes: Container[str]) -> bool:
+    """
+    Checks whether a card and the one from the backup that has its id now are the same. The
+    latter may be from another spreadsheet, which had this deck then.
+
+    Args:
+        later_notes: See ``_Plan``.
+    """
+    if before.is_foreign != after.is_foreign:
+        # The settings in the backup may not tell that it is foreign.
+        is_unchanged = before.is_foreign and before.row == after.row
+        return is_unchanged or before.guid not in later_notes
+    return len({before.certain_tab, after.origin.tab} - {None}) < 2
 
 
 def _lost_cards(
@@ -828,18 +921,13 @@ def _lost_cards(
         now: See ``_cards_by_id``.
         in_package: The notes in the package.
     """
+    changed = {
+        card_id
+        for card_id in plan.known.keys() & now.keys()
+        if not _is_same(plan.known[card_id], now[card_id], plan.later_notes)
+    }
     present = set(col.db.list("select id from cards"))
-
-    def is_same(card_id: int) -> bool:
-        before, after = plan.known.get(card_id), now.get(card_id)
-        if not before or not after:
-            return True
-        # The one in the backup may be from another spreadsheet that had this deck then.
-        if before.is_foreign != after.is_foreign:
-            return before.guid not in plan.later_notes
-        return len({before.origin.tab, after.origin.tab} - {None}) < 2
-
-    same = {card_id for card_id in plan.cards & present if is_same(card_id)}
+    same = (plan.cards & present) - changed
     # Decks that were created again, or on another computer, have cards with other ids.
     # Each of them stands for one card only: there may be copies, and not all in the backup.
     restored = Counter(

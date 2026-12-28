@@ -183,18 +183,21 @@ def own_area(col: Any, deck_key: str) -> list[int]:
     return [did for did in area if did not in foreign]
 
 
-def deck_owners(col: Any) -> dict[int, str]:
+def deck_owners(col: Any, in_use: bool = False) -> dict[int, str]:
     """
     Returns to which tab (see ``tab_key``) the decks in Anki belong that belong to one.
 
-    Like ``own_area``, but for all tabs at once, and with the decks that were the local deck
-    of a tab before.
+    Like ``own_area``, but for all tabs at once.
+
+    Args:
+        in_use: Do not look for the decks that were the local deck of a tab before.
     """
     found = {
         tab: [int(deck["id"]) for deck in existing_local_decks(col, info)]
         for tab, info in decks_by_tab(get_meta()).items()
     }
-    owners = {deck_id: tab for tab, ids in found.items() for deck_id in ids}
+    before = {} if in_use else found
+    owners = {deck_id: tab for tab, ids in before.items() for deck_id in ids}
     owners |= {ids[0]: tab for tab, ids in found.items() if ids}
 
     # A subdeck belongs to the tab that has the deck above it, unless it is one of these.

@@ -245,6 +245,302 @@ def test_the_second_one_was_connected_since(col, sheet, connect, tmp_path):
     assert second.sync(*SECOND).created == 5
 
 
+class TestDeckRenamedSince:
+    """
+    Version 3.0.3 then created another deck for the second one. The old one still has the
+    notes of the first one.
+    """
+
+    @pytest.fixture(params=["Sheets2Anki::Bio", "Bio"])
+    def name(self, request):
+        return request.param
+
+    @staticmethod
+    def rename_deck(col, connect, second, note_type_id, name):
+        """Then the second one gets a new deck, and notes with the old note type."""
+        col.decks.rename(second.deck_id, name)
+        second.forget()
+        second = connect("SHEET2")
+        register(second, note_type_id)
+        second.sync(*SECOND)
+        return second
+
+    @pytest.fixture(params=["registered", "not examined", "lost"])
+    def second(self, request, col, sheet, connect, study, tmp_path, name):
+        """It may also have lost track of the note types."""
+        [note_type_id] = sheet.info["note_types"]
+        sheet.forget()
+        second = connect("SHEET2")
+        old_backup(col, tmp_path / "b.zip")
+        second = self.rename_deck(col, connect, second, note_type_id, name)
+        for note in second.notes().values():
+            study(note, reviews=2)
+        if request.param != "registered":
+            cm.update_deck_info(second.key, unclear_notes={})
+        if request.param == "lost":
+            cm.update_deck_info(second.key, note_types={})
+        assert notes_in(col) == studied(SECOND, 2)
+        assert notes_in(col, name) == studied(FIRST, 1)
+        return second
+
+    @pytest.mark.parametrize("times", [1, 2])
+    def test_both_have_notes(self, col, second, study, tmp_path, name, times):
+        # Regression: those in the old deck counted as notes of the second one, so the
+        # next synchronization deleted those in the backup.
+        for note_id in col.find_notes(f'"deck:{name}::*"'):
+            study(col.get_note(note_id), reviews=1)
+
+        for _ in range(times):
+            assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 5
+
+        for _ in range(2):
+            assert notes_in(col) == studied(FIRST, 1)
+            assert notes_in(col, f"{DECK}_2") == studied(SECOND, 2)
+            assert second.sync(*SECOND).unchanged == 5
+        assert col.decks.id_for_name(name) is None
+
+    def test_a_card_of_the_users_own(self, col, second, add_basic, tmp_path, name):
+        """It stays in the old deck."""
+        card = add_basic(name).cards()[0]
+
+        kept = bs.restore_backup(tmp_path / "b.zip").kept_cards
+
+        assert kept == (6 if name.startswith("Sheets2Anki") else 5)
+        assert col.decks.name(col.get_card(card.id).did) == name
+        assert anki_ops.card_ids_in_decks(
+            col, anki_ops.deck_tree_ids(col, col.decks.id_for_name(name))
+        ) == [card.id]
+        assert notes_in(col) == studied(FIRST, 1)
+        assert second.sync(*SECOND).unchanged == 5
+
+    @pytest.mark.parametrize("is_synchronized", [False, True])
+    def test_the_first_one_is_connected_again(
+        self, col, second, connect, remote_deck, tmp_path, is_synchronized
+    ):
+        """It goes on where it was."""
+        bs.restore_backup(tmp_path / "b.zip")
+        if is_synchronized:
+            second.sync(*SECOND)
+
+        first = connect("SHEET1", content=remote_deck(*FIRST))
+
+        assert col.decks.name(first.deck_id) == DECK
+        for connected, rows in ((first, FIRST), (second, SECOND)):
+            stats = connected.sync(*rows)
+            assert (stats.created, stats.deleted) == (0, 0)
+        assert notes_in(col) == studied(FIRST, 1)
+        assert notes_in(col, f"{DECK}_2") == studied(SECOND, 2)
+
+    @pytest.mark.parametrize("is_synchronized", [False, True])
+    def test_going_back(self, col, second, tmp_path, name, is_synchronized):
+        restored = bs.restore_backup(tmp_path / "b.zip")
+        if is_synchronized:
+            second.sync(*SECOND)
+
+        # Regression: if no synchronization had examined the notes yet, those of the first
+        # one were there twice.
+        assert bs.restore_backup(restored.safety_backup).kept_cards == 0
+
+        for _ in range(2):
+            assert notes_in(col) == studied(SECOND, 2)
+            assert notes_in(col, name) == studied(FIRST, 1)
+            assert second.sync(*SECOND).unchanged == 5
+        assert col.card_count() == 10
+
+    @pytest.mark.parametrize("is_later", [False, True])
+    def test_a_note_was_edited(self, col, second, tmp_path, name, is_later):
+        """
+        It is replaced like all others. But if the settings in the backup do not tell that
+        it is from the first one, it may be another note, so it stays.
+        """
+        is_unknown = not second.info["unclear_notes"] and second.info["note_types"]
+        path = bs.restore_backup(tmp_path / "b.zip").safety_backup
+        if is_later:
+            path = tmp_path / "later.zip"
+            bs.create_backup(path, with_deck=True)
+        [note_id] = col.find_notes('"QUESTION:First 1?"')
+        note = col.get_note(note_id)
+        note["QUESTION"] = "Mine"
+        col.update_note(note)
+
+        stay = int(bool(is_unknown and not is_later))
+        assert bs.restore_backup(path).kept_cards == stay
+
+        assert notes_in(col, DECK if is_later else name) == studied(FIRST, 1)
+        assert len(col.find_notes("QUESTION:Mine")) == stay
+        assert col.card_count() == 10 + stay
+        assert second.sync(*SECOND).unchanged == 5
+
+    def test_the_deck_of_another_one_below_it(
+        self, col, second, connect, tmp_path, name
+    ):
+        """The user moved it there. That spreadsheet was connected since the backup."""
+        third = connect("SHEET3", "Physics")
+        third.sync(*FIRST)
+        col.decks.rename(third.deck_id, f"{name}::Physics")
+
+        kept = bs.restore_backup(tmp_path / "b.zip").kept_cards
+
+        assert kept == (10 if name.startswith("Sheets2Anki") else 5)
+        assert notes_in(col) == studied(FIRST, 1)
+        assert notes_in(col, f"{DECK}_2") == studied(SECOND, 2)
+        assert notes_in(col, name) == studied(FIRST, 0)
+        assert third.sync(*FIRST).unchanged == second.sync(*SECOND).unchanged == 5
+
+    def test_the_second_one_has_no_notes(self, col, second, tmp_path, name):
+        """Then it goes on in the state of the backup."""
+        col.remove_notes([note.id for note in second.notes().values()])
+
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 0
+
+        assert col.decks.name(second.deck_id) == DECK
+        assert notes_in(col, "Sheets2Anki") == notes_in(col) == studied(FIRST, 1)
+        assert col.decks.id_for_name(name) is None
+        stats = second.sync(*SECOND)
+        assert (stats.created, stats.deleted) == (5, 0)
+
+    def test_a_third_one_had_that_name(self, col, connect, sheet, add_basic, tmp_path):
+        """It gets it back, although the user has added a card to the old deck."""
+        [note_type_id] = sheet.info["note_types"]
+        third, name = connect("SHEET3", "Physics"), "Sheets2Anki::Physics"
+        third.sync(*SECOND)
+        sheet.forget()
+        second = connect("SHEET2")
+        old_backup(col, tmp_path / "b.zip")
+        col.decks.rename(third.deck_id, "Sheets2Anki::Mine")
+        second = self.rename_deck(col, connect, second, note_type_id, name)
+        [card] = add_basic(name).cards()
+
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 6
+
+        assert col.decks.name(third.deck_id) == name
+        assert notes_in(col, name) == studied(SECOND, 0)
+        assert notes_in(col) == studied(FIRST, 1)
+        assert col.decks.name(col.get_card(card.id).did) == f"{name}_2"
+        for connected in (second, third):
+            assert connected.sync(*SECOND).unchanged == 5
+
+    @pytest.mark.parametrize("is_examined", [False, True])
+    def test_the_first_one_was_still_connected(
+        self, col, connect, sheet, study, tmp_path, name, is_examined
+    ):
+        """Then the backup tells whose notes they are."""
+        [note_type_id] = sheet.info["note_types"]
+        old_backup(col, tmp_path / "b.zip")
+        sheet.forget()
+        second = self.rename_deck(col, connect, connect("SHEET2"), note_type_id, name)
+        if not is_examined:
+            cm.update_deck_info(second.key, unclear_notes={})
+        for note in [*map(col.get_note, col.find_notes("QUESTION:First*"))]:
+            study(note, reviews=1)
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert col.decks.name(sheet.deck_id) == DECK
+        assert notes_in(col) == studied(FIRST, 1)
+        assert notes_in(col, f"{DECK}_2") == studied(SECOND, 0)
+        assert col.card_count() == 10
+        for connected, rows in ((sheet, FIRST), (second, SECOND)):
+            assert connected.sync(*rows).unchanged == 5
+
+    @pytest.mark.parametrize("is_examined", [False, True])
+    @pytest.mark.parametrize("is_in_backup", [False, True])
+    def test_the_first_one_was_connected_since(
+        self, col, connect, students, study, tmp_path, name, is_examined, is_in_backup
+    ):
+        """
+        Its notes are not in the backup, and nothing would create them again. They stay in
+        the old deck, which becomes the one of the second one again.
+        """
+        students("Ana")
+        second = connect("SHEET2")
+        second.sync(*SECOND)
+        [note_type_id] = second.info["note_types"]
+        for note in second.notes().values():
+            study(note, reviews=2)
+        if not is_in_backup:  # The note type
+            cm.update_deck_info(second.key, note_types={}, unclear_notes={})
+        old_backup(col, tmp_path / "b.zip")
+        second.forget()
+        first = connect("SHEET1")
+        register(first, note_type_id)
+        col.remove_notes(col.find_notes(""))
+        first.sync(*FIRST)
+        first.forget()
+        second = self.rename_deck(col, connect, connect("SHEET2"), note_type_id, name)
+        if not is_examined:
+            cm.update_deck_info(second.key, unclear_notes={})
+
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 5
+
+        # Regression: if no synchronization had examined the notes yet, the next one deleted
+        # those of the first one.
+        for _ in range(2):
+            assert notes_in(col) == studied(FIRST, 0) + studied(SECOND, 2)
+            stats = second.sync(*SECOND)
+            assert (stats.unchanged, stats.deleted, stats.warnings) == (5, 0, [])
+        assert col.decks.id_for_name(name) is None
+
+
+@pytest.mark.parametrize("times", [1, 2])
+@pytest.mark.parametrize("goes_back", [False, True])
+def test_the_second_one_was_synchronized_in_that_deck(
+    col, sheet, connect, study, tmp_path, times, goes_back
+):
+    """This version did not touch the notes of the first one."""
+    sheet.forget()
+    second = connect("SHEET2")
+    old_backup(col, tmp_path / "b.zip")
+    assert second.sync(*SECOND).created == 5
+    for note_id in col.find_notes("QUESTION:Second*"):
+        study(col.get_note(note_id), reviews=2)
+    assert notes_in(col) == studied(FIRST, 1) + studied(SECOND, 2)
+
+    safety_backups = []
+    for _ in range(times):
+        restored = bs.restore_backup(tmp_path / "b.zip")
+        assert restored.kept_cards == 5
+        safety_backups.append(restored.safety_backup)
+
+    for _ in range(2):
+        assert notes_in(col) == studied(FIRST, 1)
+        assert notes_in(col, f"{DECK}_2") == studied(SECOND, 2)
+        assert second.sync(*SECOND).unchanged == 5
+    if goes_back:
+        assert bs.restore_backup(safety_backups[0]).kept_cards == 0
+        for _ in range(2):
+            assert notes_in(col) == studied(FIRST, 1) + studied(SECOND, 2)
+            assert second.sync(*SECOND).unchanged == 5
+
+
+def test_the_backup_has_other_notes_of_the_second_one(
+    col, sheet, connect, study, tmp_path
+):
+    """They have another note type, so they do not tell whose the rest is."""
+    [note_type_id] = sheet.info["note_types"]
+    first = [note.id for note in sheet.notes().values()]
+    clozes = [
+        (str(i), f"{{{{c1::Cloze {i}}}}}", "", "true", "Ana") for i in range(11, 16)
+    ]
+    sheet.forget()
+    second = connect("SHEET2")
+    assert second.sync(*clozes).created == 5
+    for note_id in col.find_notes("QUESTION:*Cloze*"):
+        study(col.get_note(note_id), reviews=2)
+    cm.update_deck_info(second.key, note_types={}, unclear_notes={})
+    old_backup(col, tmp_path / "b.zip")
+    in_backup = notes_in(col)
+    col.remove_notes(first)
+    register(second, note_type_id)
+    assert second.sync(*clozes, *SECOND).created == 5
+
+    assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 0
+
+    assert notes_in(col) == in_backup
+    stats = second.sync(*clozes, *SECOND)
+    assert (stats.created, stats.unchanged, stats.deleted) == (5, 5, 0)
+
+
 class TestInOneDeck:
     """What if notes of both are in the deck of the second one?"""
 
