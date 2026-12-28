@@ -410,10 +410,10 @@ class _SyncRun:
         return StyledMessageBox.question(
             self.dialog,
             "Delete Notes?",
-            f"{count} of the {total} notes in '{deck_name}' are no longer in the "
-            f"spreadsheet.\n\nDelete them, with their review history?",
+            f"The spreadsheet no longer has a row for {count} of the {total} notes in "
+            f"'{deck_name}'.\n\nDelete them, with their review history?",
             detailed_text=(
-                "This is right if you removed those rows on purpose.\n\n"
+                "This is right if you removed those rows, or students, on purpose.\n\n"
                 "If something went wrong in the spreadsheet, keep the notes, correct "
                 "the spreadsheet and synchronize again."
             ),

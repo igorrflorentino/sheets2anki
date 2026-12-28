@@ -242,8 +242,9 @@ def _rotate(newest: Path, max_files: int) -> None:
         newest: The backup that was just made. It stays, too, even if the clock of the
             computer was wrong before, and the others seem to be newer.
     """
+    backups = newest.parent.glob(f"{_PREFIX}{AUTO}_*.zip")
     others = sorted(
-        (p for p in newest.parent.glob(f"{_PREFIX}{AUTO}_*.zip") if p != newest),
+        (path for path in backups if path != newest and path.is_file()),
         key=lambda path: path.stat().st_mtime,
         reverse=True,
     )

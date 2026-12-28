@@ -582,8 +582,8 @@ class NoteSync:
             update_deck_info(self._deck_key, deletion_declined=declines)
         if declines:
             self.stats.warnings.append(
-                f"Sync safety: {count} of {total} notes are no longer in the "
-                f"spreadsheet. They were kept. Check the spreadsheet, then sync again."
+                f"Sync safety: the spreadsheet no longer has a row for {count} of "
+                f"{total} notes. They were kept. Check the spreadsheet, then sync again."
             )
         return count > 0 and not declines
 

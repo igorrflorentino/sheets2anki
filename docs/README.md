@@ -193,10 +193,12 @@ For a new dialog:
 - Put it together with `screen_fit.fill_dialog()`, and set its size with
   `resize_within_screen()`. On a small screen, its contents scroll then, and the buttons stay
   visible.
-- Call `setDefault(True)` for the main button, but not before it is in the window: otherwise
-  Qt forgets it, and Enter presses the first button. Do not call `setAutoDefault(False)`:
-  Enter would then press the main button even if another one has the focus. (The only
-  exception is the button that cancels a running sync, which Enter must not press.)
+- Call `setDefault(True)` for the main button. If it is inside another widget, and not put
+  into the window directly as `fill_dialog()` does, wait until that widget is in the window:
+  otherwise Qt forgets it, and Enter presses the first button.
+- Do not call `setAutoDefault(False)`: Enter would then press the main button even if another
+  one has the focus. (The only exception is the button that cancels a running sync, which
+  Enter must not press.)
 - Add it to `DIALOGS` in `tests/test_ui_instantiate_smoke.py`, and to `MAIN_BUTTONS` in
   `tests/test_keyboard.py`. The tests then check its size, its buttons, and what Enter does.
 

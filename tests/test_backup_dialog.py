@@ -385,10 +385,11 @@ class TestSettings:
         assert "Cannot Create Directory" in dialogs.text
         assert not was_closed(dialog)
 
-    def test_a_folder_without_its_full_path(self, dialogs):
+    @pytest.mark.parametrize("folder", ["backups", "~nobody_here/backups"])
+    def test_a_folder_without_its_full_path(self, dialogs, folder):
         """It would depend on how Anki was started."""
         dialog = BackupDialog()
-        dialog.dir_input.setText("backups")
+        dialog.dir_input.setText(folder)
 
         click(dialog, "✓ Save")
 

@@ -12,6 +12,7 @@ copy read earlier undoes whatever other steps of a sync stored in the meantime.
 
 import contextlib
 import copy
+import os
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -760,7 +761,8 @@ def get_auto_backup_directory() -> str:
     """
     configured = get_auto_backup_config()["directory"]
     if configured:
-        directory = Path(configured).expanduser()
+        # ``Path.expanduser`` would raise something else if there is no such user.
+        directory = Path(os.path.expanduser(configured))
         if not directory.is_absolute():
             # Such as a Windows folder on a Mac, after settings were restored there. It
             # would become a folder somewhere below the current one.

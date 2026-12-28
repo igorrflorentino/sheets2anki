@@ -381,7 +381,9 @@ class TestAutomaticBackup:
         with pytest.raises(OSError):
             cm.get_auto_backup_directory()
 
-    @pytest.mark.parametrize("folder", ["C:\\Users\\ana\\Backups", "Backups"])
+    @pytest.mark.parametrize(
+        "folder", ["C:\\Users\\ana\\Backups", "Backups", "~nobody_here/Backups"]
+    )
     def test_a_folder_of_another_computer(self, tmp_path, monkeypatch, folder):
         # Regression: it became a folder below the one Anki was started from.
         monkeypatch.chdir(tmp_path)

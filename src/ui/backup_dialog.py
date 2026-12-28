@@ -9,6 +9,7 @@ This module provides a comprehensive dialog for managing backups with:
 """
 
 import html
+import os
 import traceback
 from collections.abc import Callable
 from collections.abc import Iterator
@@ -826,7 +827,7 @@ class BackupDialog(QDialog):
             "Restore Failed",
             lambda: backup_system.restore_backup(path),
         )
-        mw.reset()  # Also after a failure: its steps were undone one by one.
+        mw.reset()  # Also after a failure: Anki has nothing left to undo.
         if restored:
             parts = ["Backup restored successfully!"]
             if restored.kept_cards:
@@ -903,7 +904,7 @@ class BackupDialog(QDialog):
 
     def _ensure_directory(self, directory: str) -> bool:
         """Checks the folder the user entered, creating it if they agree."""
-        path = Path(directory).expanduser()
+        path = Path(os.path.expanduser(directory))
         if not path.is_absolute():
             StyledMessageBox.warning(
                 self,

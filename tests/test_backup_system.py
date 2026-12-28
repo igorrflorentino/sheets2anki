@@ -245,6 +245,15 @@ class TestAutomaticBackup:
         assert bs.create_auto_backup() != first
         assert len(files(folder)) == 2
 
+    def test_an_old_backup_that_is_gone_does_not_matter(
+        self, deck, folder, monkeypatch
+    ):
+        # Regression: a link to a deleted file made every automatic backup fail.
+        gone = folder / "sheets2anki_backup_auto_simple_gone.zip"
+        monkeypatch.setattr(bs.Path, "glob", lambda *_: [gone])
+
+        assert Path(bs.create_auto_backup()).is_file()
+
     def test_a_folder_that_cannot_be_used_is_an_error(self, deck, tmp_path):
         """There used to be a silent fallback to another folder."""
         (tmp_path / "file").touch()

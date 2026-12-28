@@ -604,7 +604,7 @@ class TestMassDeletion:
         stats = deck.sync(*self.rows(15, 25))
 
         assert counts(stats) == {"created": 5, "unchanged": 5}
-        assert "15 of 20 notes are no longer in the spreadsheet" in stats.warnings[0]
+        assert "no longer has a row for 15 of 20 notes" in stats.warnings[0]
         assert len(deck.notes()) == 25
 
     def test_happens_once_confirmed(self, deck):
@@ -639,7 +639,7 @@ class TestMassDeletion:
         deck = connect()
         stats = deck.sync(*new, confirm_deletion=confirm)
         assert asked == [(5, 5), (5, 35), (5, 35)]
-        assert "5 of 35 notes are no longer in the spreadsheet" in stats.warnings[0]
+        assert "no longer has a row for 5 of 35 notes" in stats.warnings[0]
         assert len(deck.notes()) == 35
 
         reply = True
