@@ -68,6 +68,15 @@ def note_type_owners(deck_info: dict[str, Any]) -> dict[int, Owner]:
     return owners
 
 
+def note_types_of_deck(deck_key: str) -> set[int]:
+    """Returns the note types registered for a spreadsheet, connected or not."""
+    return {
+        int(note_type_id)
+        for decks in (get_remote_decks(), get_disconnected_decks())
+        for note_type_id in decks.get(deck_key, {}).get("note_types", {})
+    }
+
+
 def note_types_of_other_decks(deck_key: str) -> set[int]:
     """Returns the note types registered for other spreadsheets, connected or not."""
     return {

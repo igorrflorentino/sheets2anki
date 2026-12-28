@@ -1,9 +1,11 @@
 """The whole synchronization, from the selected decks to the summary."""
 
 import os
+import shutil
 import threading
 
 import pytest
+from anki.collection import Collection
 from aqt.qt import QApplication
 from aqt.qt import QTimer
 
@@ -419,6 +421,66 @@ class TestMassDeletion:
 
         assert syncDecks().total_stats.deleted == 11
         assert len(deck.notes()) == 1
+
+
+# =============================================================================
+# ANOTHER COLLECTION
+# =============================================================================
+
+
+class TestAnotherCollection:
+    """The settings belong to the add-on, whatever collection is open in Anki."""
+
+    @staticmethod
+    def rows(count):
+        return [(str(number), f"q{number}", "a") for number in range(count)]
+
+    def test_two_profiles(self, col, mw, connect, publish, tmp_path):
+        """Both of them keep their notes, although each sync only knows one."""
+        connect("SHEET1", "Biology")
+        other = Collection(str(tmp_path / "other.anki2"))
+        notes = {col: set(), other: set()}
+
+        for count, title in enumerate(["Biology", "Biology", *["Zoology"] * 3], 1):
+            publish("SHEET1", *self.rows(count), title=title)
+            for mw.col in (col, other):
+                report = syncDecks()
+
+                assert report.is_complete
+                assert report.total_stats.unchanged == len(notes[mw.col])
+                notes[mw.col] |= set(mw.col.find_notes(""))
+                assert len(notes[mw.col]) == mw.col.note_count() == count
+
+        # Regression: after the first profile had renamed the deck, the second one got
+        # another deck in each sync, "Zoology_2" and so on.
+        root = other.decks.id_for_name("Sheets2Anki")
+        decks = [
+            name for name, _ in other.decks.children(root) if name.count("::") == 1
+        ]
+        other.close()
+        assert decks == ["Sheets2Anki::Biology", "Sheets2Anki::Zoology"]
+
+    def test_a_backup_of_anki_was_opened(self, col, mw, connect, publish, tmp_path):
+        """The settings know note types and names that the collection does not have."""
+        deck = connect("SHEET1", "Biology")
+        publish("SHEET1", *self.rows(2), title="Biology")
+        syncDecks()
+        before = set(col.find_notes(""))
+        col.close()
+        backup = shutil.copy(col.path, tmp_path / "backup.anki2")
+        col.reopen()
+        publish("SHEET1", *self.rows(3), ("3", "{{c1::new}}", "a"), title="Zoology")
+        syncDecks()
+        assert col.note_count() == 4
+
+        mw.col = Collection(str(backup))
+        report = syncDecks()
+
+        assert report.is_complete
+        assert (report.total_stats.unchanged, report.total_stats.created) == (2, 2)
+        assert before < set(mw.col.find_notes(""))
+        assert mw.col.decks.name(deck.deck_id) == "Sheets2Anki::Biology"
+        mw.col.close()
 
 
 # =============================================================================

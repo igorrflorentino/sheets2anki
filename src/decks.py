@@ -14,6 +14,7 @@ from .config_manager import get_disconnected_decks
 from .config_manager import get_remote_decks
 from .config_manager import update_deck_info
 from .debug import add_debug_message
+from .note_types import note_types_of_deck
 from .note_types import note_types_of_other_decks
 from .note_types import rename_deck_in_note_types
 from .options_groups import rename_options_group
@@ -142,10 +143,13 @@ def _can_adopt(
     if not tree or deck["dyn"] or _claimed_deck_ids(deck_key) & set(tree):
         return False
     foreign = note_types_of_other_decks(deck_key)
+    # They still have the old name if the spreadsheet was renamed while another profile was
+    # open: all profiles share the settings of the add-on.
+    registered = note_types_of_deck(deck_key) & anki_ops.add_on_note_type_ids(col)
     for note_type_id in anki_ops.note_type_ids_in_decks(col, tree):
         name = col.models.get(note_type_id)["name"]
-        ours = naming.parse_note_type_name(name, remote_name)
-        if ours is None or note_type_id in foreign:
+        has_our_name = naming.parse_note_type_name(name, remote_name) is not None
+        if note_type_id in foreign or not (note_type_id in registered or has_our_name):
             return False
     if remote_deck is None:
         return True
