@@ -3,7 +3,8 @@
 A backup is a ZIP file with the settings and, if it is a complete one, the decks with
 all cards, their review history and media as an Anki package:
 
-- ``backup_info.json``: version of the format and what the file contains;
+- ``backup_info.json``: version of the format, what the file contains, and what the note
+  types were made for (see ``note_type_marks``);
 - ``config/meta.json``: the add-on's sections of ``meta.json``, without API keys;
 - ``sheets2anki_deck.apkg``: the decks.
 
@@ -35,8 +36,12 @@ from .backup_settings import learn_decks
 from .backup_settings import settings_to_restore
 from .backup_settings import with_present_tabs
 from .compat import mw
+from .decks import apply_marks
 from .decks import local_deck
 from .decks import relink_local_decks
+from .note_type_marks import Mark
+from .note_type_marks import Marks
+from .note_type_marks import read_marks
 from .note_types import update_existing_note_type_templates
 
 try:
@@ -126,7 +131,9 @@ def create_backup(path: str | Path, with_deck: bool) -> bool:
     Raises:
         Exception: No backup was created.
     """
-    col, meta = _collection(), get_meta()
+    col = _collection()
+    apply_marks(col)
+    meta = get_meta()
     target = Path(path)
     unfinished = target.with_suffix(".tmp")
     with tempfile.TemporaryDirectory() as folder:
@@ -137,6 +144,7 @@ def create_backup(path: str | Path, with_deck: bool) -> bool:
             "created_at": datetime.now().astimezone().isoformat(),
             "apkg_included": has_deck,
             "config_only": not with_deck,
+            "note_type_marks": Marks(col).to_save(),
         }
         settings = _settings_to_save(col, meta)
         try:
@@ -233,6 +241,7 @@ class Contents:
     settings: dict[str, Any]  # went through ``complete_meta``
     has_deck: bool
     created: float | None  # seconds since 1970, or None if it is not known
+    marks: dict[str, Mark]  # of the note types, by id
 
 
 @contextmanager
@@ -277,7 +286,8 @@ def read_backup(path: str | Path) -> Contents:
     settings = complete_meta(settings)
     if has_deck and "addon_version" in info:  # Only versions up to 3.0.3 stored this.
         _correct_deck_names(settings, path)
-    return Contents(settings, has_deck, _created(info))
+    marks = read_marks(info.get("note_type_marks"))
+    return Contents(settings, has_deck, _created(info), marks)
 
 
 def _correct_deck_names(settings: dict[str, Any], path: str | Path) -> None:
@@ -502,7 +512,7 @@ def restore_backup(path: str | Path) -> Restored:
             package = archive.extract(DECK_FILE, folder)
         stored, safety_backup = _prepare(col, settings, with_deck=True)
         kept_cards = replace_decks(
-            col, stored, _tabs(settings), contents.created, package
+            col, stored, _tabs(settings), contents.marks, contents.created, package
         )
     _log(f"Backup restored from {path}")
     restored = _apply_to_cards(col, settings, Restored(safety_backup, kept_cards))

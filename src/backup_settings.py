@@ -182,7 +182,7 @@ def _association(
         "other_deck_ids": entries[0]["other_deck_ids"],
         "note_types": names,
         "unclear_notes": unclear,
-        "newest_note_type": None,
+        "note_types_checked": False,
         "deletion_declined": any(entry.get("deletion_declined") for entry in entries),
     }
     for entry in entries:

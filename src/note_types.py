@@ -2,7 +2,8 @@
 
 Each deck has up to three note types per student (Basic, Cloze, Reverse). Their ids are
 registered in ``meta.json``; the id, not the name, says which note type belongs to what.
-Losing track of one means recreating its notes and with them the review history.
+Losing track of one means recreating its notes and with them the review history. So most
+note types also have a mark that says it (see ``note_type_marks``).
 """
 
 import copy
@@ -16,16 +17,23 @@ from . import naming
 from .anki_ops import add_on_note_type_ids
 from .anki_ops import forget_undo_history
 from .anki_ops import note_counts
+from .anki_ops import note_ids_of_types
 from .config_manager import ANY_NOTE_TYPE
 from .config_manager import get_ai_assistance_config
 from .config_manager import get_deck_id
 from .config_manager import get_global_student_config
 from .config_manager import get_known_decks
+from .config_manager import get_meta
 from .config_manager import get_remote_decks
+from .config_manager import known_decks
 from .config_manager import register_note_types
+from .config_manager import save_meta
+from .config_manager import tab_of
 from .config_manager import unique_names
 from .config_manager import update_deck_info
 from .debug import add_debug_message
+from .note_type_marks import Marks
+from .note_type_marks import put_mark
 from .templates_and_definitions import DEFAULT_STUDENT
 from .templates_and_definitions import NOTE_FIELDS
 from .templates_and_definitions import create_card_template
@@ -96,6 +104,30 @@ def note_types_of_other_decks(deck_key: str) -> set[int]:
     }
 
 
+def register_marked(col: Any) -> Marks:
+    """
+    Corrects in the settings which note types belong to each spreadsheet, connected or not,
+    as far as their marks tell. ``decks.apply_marks`` does the same for the decks, too.
+
+    Returns:
+        The marks.
+    """
+    marks = Marks(col)
+    meta = get_meta()
+    for deck_key, info in known_decks(meta).items():
+        tab, registered = tab_of(deck_key, info), info["note_types"]
+        others = marks.of_others(tab)
+        for note_type_id in [i for i in registered if int(i) in others]:
+            del registered[note_type_id]
+        for note_type_id, mark in marks.of(tab).items():
+            name = naming.note_type_name(info["remote_deck_name"], *mark.owner)
+            registered.setdefault(str(note_type_id), name)
+            # Whoever marked it has examined its notes.
+            info["unclear_notes"].setdefault(str(note_type_id), [])
+    save_meta(meta)
+    return marks
+
+
 def note_types_by_title(
     col: Any, remote_name: str, students: Iterable[str]
 ) -> dict[int, tuple[str, str]]:
@@ -122,19 +154,24 @@ def note_types_by_title(
 
 class DeckNoteTypes:
     """
-    Finds the note types of one spreadsheet, creating those that do not exist yet.
+    Finds the note types of one spreadsheet, creating those that do not exist yet. Corrects
+    the settings before (see ``register_marked``).
 
     Args:
         deck_ids: The local decks of the spreadsheet.
     """
 
     def __init__(self, col: Any, url: str, deck_ids: Iterable[int]) -> None:
+        marks = register_marked(col)
         self._col = col
         self._url = url
         self._deck_key = get_deck_id(url)
         deck_info = get_remote_decks()[self._deck_key]
         self._deck = deck_info["remote_deck_name"]
+        self._tab = tab_of(self._deck_key, deck_info)
+        self._in_doubt = marks.in_doubt(self._tab)
         self._foreign = note_types_of_other_decks(self._deck_key)
+        self._foreign |= marks.of_others(self._tab)
         self.owners = note_type_owners(deck_info)
         self.registered = note_types_of_deck(col, deck_info)
         self._in_deck = note_counts(col, deck_ids)
@@ -153,7 +190,6 @@ class DeckNoteTypes:
             if int(note_type_id) not in self._foreign
         }
         self._has_changed = len(self._unclear) != len(deck_info["unclear_notes"])
-        self._newest_before = deck_info["newest_note_type"]
 
     @property
     def exclusive(self) -> set[int]:
@@ -162,7 +198,7 @@ class DeckNoteTypes:
 
     @property
     def foreign(self) -> set[int]:
-        """Note types registered only for other decks."""
+        """Note types that only belong to other spreadsheets."""
         return self._foreign - self.registered
 
     @property
@@ -206,19 +242,25 @@ class DeckNoteTypes:
             update_deck_info(self._deck_key, unclear_notes=stored)
             self._has_changed = False
 
-    def is_new(self, note_type_id: int) -> bool:
+    def is_marked_with_other_link(self, note_type_id: int) -> bool:
         """
-        Checks whether a note type is newer than the last synchronization here. If it is not
-        registered, the add-on made it on another computer, whose settings are not known.
+        Checks whether a note type was made for this spreadsheet, on another computer, where
+        its link names the tab, or this one does. Maybe both mean the same tab.
         """
-        before = self._newest_before
-        return before is not None and note_type_id > before
+        return note_type_id in self._in_doubt
 
-    def save_newest(self) -> None:
-        """Lets the next synchronization know which note types are new (see ``is_new``)."""
-        newest = max(int(entry.id) for entry in self._col.models.all_names_and_ids())
-        if newest != self._newest_before:
-            update_deck_info(self._deck_key, newest_note_type=newest)
+    def mark(self) -> None:
+        """
+        Marks the note types that have nothing but notes of this spreadsheet. A
+        synchronization must have examined them before.
+        """
+        unclear = self.unclear_notes
+        for note_type_id in self.exclusive & self._unclear.keys():
+            student, kind = self.owners.get(note_type_id, (None, ""))
+            if not student or not self._col.models.get(note_type_id):
+                continue
+            if unclear.isdisjoint(note_ids_of_types(self._col, [note_type_id])):
+                put_mark(self._col, note_type_id, self._tab, student, kind)
 
     def _use(self, note_type_id: int, owner: Owner) -> None:
         """
@@ -248,6 +290,17 @@ class DeckNoteTypes:
         }
         return {i for i in series if series[i] == series[note_type_id]}
 
+    def may_be_of_a_copy(self, note_type_id: int) -> bool:
+        """
+        Checks whether a note type that is not registered may have been made for a copy of
+        this spreadsheet, or of the tab. Its notes have the same questions as ours.
+        """
+        in_use = {i for i in self.registered if self._anywhere[i]}
+        is_of_the_same_series = not self.series_of(note_type_id).isdisjoint(in_use)
+        return note_type_id in self._in_doubt or bool(
+            in_use and not is_of_the_same_series
+        )
+
     def adopt_by_name(self, is_ours: Callable[[int], bool]) -> None:
         """
         Registers note types that exist in Anki but are missing from ``meta.json``.
@@ -260,7 +313,10 @@ class DeckNoteTypes:
             is_ours: Looks at the notes of a note type, because the name is no proof.
         """
         found = note_types_by_title(self._col, self._deck, known_students())
-        for note_type_id in sorted(found.keys() - self.registered - self._foreign):
+        found |= {i: mark.owner for i, mark in self._in_doubt.items()}
+        candidates = found.keys() - self.registered - self._foreign
+        # Those with notes in the deck come first, because they tell more about the others.
+        for note_type_id in sorted(candidates, key=lambda i: (not self._in_deck[i], i)):
             if is_ours(note_type_id):
                 self._remember(*found[note_type_id], note_type_id)
 
@@ -280,7 +336,7 @@ class DeckNoteTypes:
     def _unused(self, name: str) -> int | None:
         """Returns a note type with this name that has no notes and belongs to no deck."""
         note_type_id = int(self._col.models.id_for_name(name) or 0)
-        is_taken = note_type_id in self.registered | self._foreign
+        is_taken = note_type_id in {*self.registered, *self._foreign, *self._in_doubt}
         return None if is_taken or self._anywhere[note_type_id] else note_type_id
 
     def get(self, student: str, kind: str, used: int | None = None) -> dict[str, Any]:
@@ -303,6 +359,7 @@ class DeckNoteTypes:
             unused = self._unused(name)
             note_type_id = unused or int(create_model(self._col, name, kind)["id"])
             self._remember(student, kind, note_type_id, is_new=True)
+            put_mark(self._col, note_type_id, self._tab, student, kind)
         return self._ids[student, kind]
 
 

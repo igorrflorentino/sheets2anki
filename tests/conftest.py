@@ -400,6 +400,7 @@ def col(mw, tmp_path):
 # =============================================================================
 
 HEADERS = ("ID", "QUESTION", "ANSWER", "SYNC", "STUDENTS")
+FULL = (*HEADERS, "REVERSE", "TOPIC")
 
 
 def _read(rows, headers, url: str):
@@ -421,17 +422,26 @@ def remote_deck():
     return lambda *rows, headers=HEADERS: _read(rows, headers, "")
 
 
+def without_marks(col) -> None:
+    """Makes the note types look as if version 3.0.3 had made them."""
+    from src.note_type_marks import remove_later_marks
+
+    remove_later_marks(col, [entry.id for entry in col.models.all_names_and_ids()], {})
+
+
 class ConnectedDeck:
     """A connected spreadsheet, for tests of what a sync does to the notes."""
 
-    def __init__(self, col, web, sheet_id, name, gid=None, content=None) -> None:
+    def __init__(
+        self, col, web, sheet_id, name, gid=None, content=None, **options
+    ) -> None:
         from src import decks
 
         self._col = col
         self._web = web
         self.key = sheet_id
         self.url = web.url(sheet_id) + (f"#gid={gid}" if gid else "")
-        decks.connect_deck(col, self.url, name, content)
+        decks.connect_deck(col, self.url, name, content, **options)
 
     @property
     def info(self) -> dict:
@@ -462,6 +472,32 @@ class ConnectedDeck:
         from src.config_manager import forget_deck
 
         forget_deck(disconnect_deck(self.url))
+        without_marks(self._col)
+
+    def as_in_303(self, **info) -> None:
+        """
+        Makes it look as if only version 3.0.3 had synchronized it.
+
+        Args:
+            info: What else that version stored of the deck, or lost.
+        """
+        from src.config_manager import get_meta
+        from src.config_manager import save_meta
+
+        meta = get_meta()
+        deck_info = meta["decks"][self.key]
+        for name in (
+            "sheet_gid",
+            "other_deck_ids",
+            "unclear_notes",
+            "note_types_checked",
+            "deletion_declined",
+        ):
+            del deck_info[name]
+        deck_info["last_sync"] = deck_info["last_sync"] or 1
+        deck_info.update(info)
+        save_meta(meta)
+        without_marks(self._col)
 
     def notes(self) -> dict:
         """Returns the notes of the local deck by their ID field."""
@@ -474,14 +510,26 @@ class ConnectedDeck:
         return {note["ID"]: note for note in notes if "ID" in note}
 
 
+def counts(stats):
+    """Returns what a sync did, for compact comparisons."""
+    return {
+        name: getattr(stats, name)
+        for name in ("created", "updated", "deleted", "unchanged", "errors")
+        if getattr(stats, name)
+    }
+
+
 @pytest.fixture
 def connect(col, web):
     """
     Connects a spreadsheet: ``deck = connect("sheet-id", "Name")``. Optional are the id of
-    the tab in the link (``gid``) and what is in it (``content``, see ``remote_deck``).
+    the tab in the link (``gid``), what is in it (``content``, see ``remote_deck``), and
+    whether other tabs have the same content (``compared``, see ``connect_deck``).
     """
-    return lambda sheet_id="SHEET1", name="Biology", gid=None, content=None: (
-        ConnectedDeck(col, web, sheet_id, name, gid, content)
+    return (
+        lambda sheet_id="SHEET1", name="Biology", gid=None, content=None, **options: (
+            ConnectedDeck(col, web, sheet_id, name, gid, content, **options)
+        )
     )
 
 
@@ -511,6 +559,37 @@ def study(col):
         return card
 
     return review
+
+
+@pytest.fixture
+def use_note_type(col):
+    """Gives notes another note type, like "Change Note Type" in Anki's browser."""
+
+    def change(note_type_id, *notes):
+        for note in notes:
+            info = col.models.change_notetype_info(
+                old_notetype_id=note.mid, new_notetype_id=note_type_id
+            )
+            info.input.note_ids.append(note.id)
+            col.models.change_notetype_of_notes(info.input)
+
+    return change
+
+
+@pytest.fixture
+def add_by_hand(col, deck):
+    """
+    Adds a note to the local deck of the fixture ``deck``, which each test file defines, with
+    the note type of a synchronized one.
+    """
+
+    def add(note_id, question="mine"):
+        note = col.new_note(next(iter(deck.notes().values())).note_type())
+        note["ID"], note["QUESTION"] = note_id, question
+        col.add_note(note, deck.deck_id)
+        return note
+
+    return add
 
 
 @pytest.fixture

@@ -77,13 +77,15 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 | A new row | A new note. |
 | A changed row | The note changes and keeps its review history. |
 | `SYNC` is no longer marked | The note stays as it is. |
-| A row is deleted | The note is deleted. If that would affect many notes at once, the add-on asks first. |
+| A row is deleted | The note is deleted. The add-on asks first if that would affect many notes at once, or if they may be those of another spreadsheet. |
 | A name is removed from `STUDENTS`, or `REVERSE` is emptied | The note stays as it is, unless you turned on the automatic removal in `Configure Students Globally`. |
 | The spreadsheet is renamed | The deck is renamed, unless you gave it a name of your own in Anki. |
 
 The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay. Cards that you moved out of the deck of their spreadsheet stay where they are, and still get the changes of their rows. If you moved a card to another subdeck of it, it goes back as soon as its row changes.
 
 To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck. Another tab with other rows gets a deck of its own. So does a copy of a spreadsheet, for example for the next year, even if both have the same title.
+
+If you use Anki on several computers, install the same version of the add-on on each of them, and add your spreadsheets there, too: AnkiWeb synchronizes your cards, but not the settings of add-ons. All computers go on with the same decks and notes.
 
 ## Spreadsheet schema
 

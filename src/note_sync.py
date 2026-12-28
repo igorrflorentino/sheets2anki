@@ -12,10 +12,11 @@ What a sync may touch, for one deck:
 - nothing else. Notes of other note types belong to the user or to another spreadsheet,
   and so do those the user made by hand with a note type of the add-on.
 
-Version 3.0.3 used the same note types for two spreadsheets with the same title, for example
-those of two years. So each note type that is not from this version is examined once: which
-of its notes in other decks may be those of another spreadsheet (``NoteSync._elsewhere``) is
-remembered. They are only touched if they have the question of a row.
+Whose a note type is, its mark tells (see ``note_type_marks``). Those of version 3.0.3 have
+none, and it used the same ones for two spreadsheets with the same title, for example those
+of two years. So each of them is examined once: which of its notes in other decks may be
+those of another spreadsheet (``NoteSync._elsewhere``) is remembered. They are only touched
+if they have the question of a row. If there are none, the note type gets its mark.
 
 A restored backup may also bring back notes of another spreadsheet into the area (see
 ``backup_decks``). The same holds for them, and in other decks they are never touched.
@@ -44,6 +45,7 @@ from .config_manager import update_deck_info
 from .debug import add_debug_message
 from .decks import get_subdeck_name
 from .decks import local_deck
+from .decks import main_deck_name
 from .decks import own_area
 from .naming import KeyParts
 from .naming import split_key
@@ -51,6 +53,7 @@ from .note_types import DeckNoteTypes
 from .note_types import add_fields_of
 from .note_types import known_students
 from .remote_deck import RemoteDeck
+from .remote_deck import comparable
 from .remote_deck import has_reverse
 from .remote_deck import is_marked_for_sync
 from .remote_deck import row_id
@@ -211,6 +214,10 @@ class NoteSync:
         self._in_area = set(anki_ops.note_ids_in_decks(col, self._area))
         self.note_types = DeckNoteTypes(col, deck_url, self._area)
         self._known_prefixes = tuple(map(naming.key_prefix, known_students()))
+        # What the settings knew before this synchronization: all note types of this deck,
+        # and those of which one has looked at every note
+        self._known_types = {*self.note_types.registered}
+        self._examined_types = self._known_types - self.note_types.unexamined
         self._subdeck_ids: dict[str, int] = {}
         self._scratch: Any = None
 
@@ -242,7 +249,8 @@ class NoteSync:
             self.progress(done, len(wanted))
         total = len(outdated) + sum(map(len, existing.values()))
         self._remove_outdated(outdated, total)
-        self.note_types.save_newest()
+        self.note_types.mark()
+        update_deck_info(self._deck_key, note_types_checked=True)
         return self.stats
 
     # -- reading the spreadsheet ----------------------------------------------
@@ -404,6 +412,7 @@ class NoteSync:
             notes = {note_id for note_id in notes if self._has_row(note_id)}
             return (
                 bool(notes)
+                and not self.note_types.may_be_of_a_copy(note_type_id)
                 and self._have_our_questions(notes)
                 and not self._have_counterparts(notes)
             )
@@ -423,23 +432,21 @@ class NoteSync:
     def _may_be_corrected(self, note_type_id: int, note_ids: set[int]) -> bool:
         """
         Checks whether notes in this deck may come from this spreadsheet, although most have
-        other questions than the rows with their IDs now. The name of their note type has to
-        go with those of the others here, if there are any, and one of these must be true:
+        other questions than the rows with their IDs now. One of these must be true:
 
-        - It is new. So the add-on made it on another computer, for this spreadsheet.
-        - There are only a few of these notes, and the others come from this spreadsheet.
-          That only counts before the first synchronization with these settings. From then
-          on, the others also are those that were made for the rows. They would vouch for
-          notes of another spreadsheet, which were in the deck before.
+        - Their note type was made for this spreadsheet, and only the links are different.
+        - There are only a few of them, and the others whose note types have names that go
+          with it come from this spreadsheet. That only counts before the first
+          synchronization with these settings. From then on, the others also are those that
+          were made for the rows. They would vouch for notes of another spreadsheet, which
+          were in the deck before.
         """
         types = self.note_types
-        in_area = self._types_in_area()
-        series = types.series_of(note_type_id) & in_area
-        if types.is_new(note_type_id):
-            registered = types.registered & in_area
-            return not registered or not series.isdisjoint(registered)
+        if types.is_marked_with_other_link(note_type_id):
+            return True
         if types.knows_deck or len(note_ids) >= FEW_NOTES:
             return False
+        series = types.series_of(note_type_id) & self._types_in_area()
         return self._is_source_of(self._of_types(series))
 
     def _has_row(self, note_id: int) -> bool:
@@ -491,13 +498,17 @@ class NoteSync:
         found: dict[str, list[Any]] = {}
         outdated: list[KeyedNote] = []
         bare: set[int] = set()
+        corrected: list[KeyedNote] = []
         for note_id in sorted(own) + sorted(ours):
             note = self.col.get_note(note_id)
             key = self._key_of(note)
             if key in wanted and key != _id_of(note):
                 bare.add(note_id)
             elif key in wanted and self._may_be_of(wanted[key], note):
-                found.setdefault(key, []).append(note)
+                if note.mid in self._known_types or self._is_source_of([note_id]):
+                    found.setdefault(key, []).append(note)
+                else:
+                    corrected.append((key, note))
             elif note_id in own and self._is_ours(note):
                 # It may be deleted, so it has to look like one of ours.
                 outdated.append((key, note))
@@ -505,6 +516,11 @@ class NoteSync:
         left_alone = self._add_missing_notes(
             found, wanted, others | (unclear & self._in_area)
         )
+        # The settings did not know their note types. Most notes with these are ours, but
+        # version 3.0.3 may have used them for another spreadsheet, too. So one that has the
+        # question of the row comes first.
+        for key, note in corrected:
+            found.setdefault(key, []).append(note)
         # The user may have made one of these by hand, with a note type of the add-on.
         are_ours = self._have_our_questions(bare)
         left_alone |= self._add_missing_notes(found, wanted, bare, are_ours)
@@ -545,12 +561,16 @@ class NoteSync:
         readings = split_key(key, self._rows)
         student, kind = self.note_types.owners.get(note.mid, (None, ""))
         if student and key.startswith(f"{student}_"):
-            # The note type tells which of them is right. Only version 3.0.3 took that of
-            # some reverse notes for a basic one.
+            # The note type tells which of them is right.
             readings = [parts for parts in readings if parts.student == student]
             is_reverse = kind == naming.REVERSE
             same_kind = [parts for parts in readings if parts.is_reverse == is_reverse]
-            if same_kind or kind != naming.BASIC:
+            # If none is, the user has changed the note type, or version 3.0.3 took the one
+            # of a reverse note for a basic one. But if there were rows "1" and "1_REV", and
+            # one was deleted, the note "1_REV" of the first is not that of the second, nor
+            # the other way round.
+            is_ambiguous = key.endswith(naming.REVERSE_SUFFIX) and kind != naming.BASIC
+            if same_kind or (is_ambiguous and not self._is_source_of([note.id])):
                 return same_kind
         return readings
 
@@ -621,7 +641,7 @@ class NoteSync:
                 doubtful |= keys.keys()
                 # Rows that were deleted, and notes the user made by hand, prove nothing.
                 candidates = {
-                    note_id
+                    note_id: new[note_id]
                     for note_id, key in keys.items()
                     if note_id in new
                     and key not in keys_here
@@ -635,11 +655,36 @@ class NoteSync:
         unclear = types.unclear_notes
         return {note.id for note in elsewhere} - unclear, doubtful & unclear
 
-    def _ours_among(self, note_ids: set[int]) -> set[int]:
-        """Returns those notes that come from this spreadsheet for certain."""
-        if self._have_our_questions(note_ids):
-            return note_ids
-        return {note_id for note_id in note_ids if self._is_source_of([note_id])}
+    def _ours_among(self, notes: Mapping[int, int]) -> set[int]:
+        """
+        Returns those notes in other decks that come from this spreadsheet for certain,
+        given their note types.
+
+        If most have the question of their row, the others were corrected since. But if the
+        settings did not know their note type, version 3.0.3 may have used it for another
+        spreadsheet, too, and what is in the deck of that one may be its own.
+        """
+        are_ours = self._have_our_questions({*notes})
+        return {
+            note_id
+            for note_id, note_type_id in notes.items()
+            if self._is_source_of([note_id])
+            or are_ours
+            and (note_type_id in self._known_types or not self._is_in_place(note_id))
+        }
+
+    def _is_in_place(self, note_id: int) -> bool:
+        """
+        Checks whether a note is in the local deck of a spreadsheet, or in one the add-on
+        does not know any more.
+        """
+        note = self.col.get_note(note_id)
+        student, _ = self.note_types.owners.get(note.mid, ("", ""))
+        homes = {anki_ops.home_deck_id(card) for card in note.cards()}
+        return any(
+            main_deck_name(self.col.decks.name(deck_id), [student or ""])
+            for deck_id in homes
+        )
 
     def _by_student(self, notes: Iterable[Any]) -> NotesByStudent:
         found: NotesByStudent = {}
@@ -829,7 +874,10 @@ class NoteSync:
             doomed.append((key, note, reason, parts))
             if parts and reason == DISABLED_STUDENT:
                 disabled.add(parts.student)
-        if self._may_delete(len(doomed), total, sorted(disabled)):
+        is_risky = is_mass_deletion(len(doomed), total) or self._may_be_of_others(
+            [(key, note) for key, note, *_ in doomed]
+        )
+        if self._may_delete(len(doomed), total, sorted(disabled), is_risky):
             anki_ops.remove_notes_from_decks(
                 self.col, [note.id for _, note, _, _ in doomed], self._area
             )
@@ -860,9 +908,29 @@ class NoteSync:
             return SYNC_DISABLED
         return NOT_LISTED
 
-    def _may_delete(self, count: int, total: int, disabled: list[str]) -> bool:
+    def _may_be_of_others(self, doomed: list[KeyedNote]) -> bool:
         """
-        Asks the user before a large deletion.
+        Checks whether some of the notes that no row asks for may not come from this
+        spreadsheet. Either is true:
+
+        - Only the questions of the others tell that they do, or what version 3.0.3 stored.
+          The spreadsheet may be a copy, for example for a new year, and these are what is
+          left of the original. That is over once the user agreed, or none are left.
+        - The user made a copy of a note in Anki, and gave it another question.
+        """
+        questions: dict[str, set[str]] = {}
+        for key, note in doomed:
+            question = note[cols.question] if cols.question in note else ""
+            questions.setdefault(key, set()).add(comparable(question))
+        return any(len(different) > 1 for different in questions.values()) or any(
+            note.mid not in self._examined_types for _, note in doomed
+        )
+
+    def _may_delete(
+        self, count: int, total: int, disabled: list[str], is_risky: bool
+    ) -> bool:
+        """
+        Asks the user before a large deletion, or if there is another risk.
 
         After a refusal, every deletion in this deck needs their consent until there is
         nothing left to delete. By then it also has the notes of the new rows, so those
@@ -872,11 +940,10 @@ class NoteSync:
         knew of before it began (see ``student_manager``), and these are not among them.
         """
         info = get_remote_decks()[self._deck_key]
-        declined_before = bool(info.get("deletion_declined"))
-        is_risky = declined_before or bool(disabled) or is_mass_deletion(count, total)
+        declined_before = info["deletion_declined"]
         declines = (
             count > 0
-            and is_risky
+            and (is_risky or declined_before or bool(disabled))
             and not self.confirm_deletion(self.deck_name, count, total, disabled)
         )
         if declines != declined_before:
@@ -928,18 +995,24 @@ def create_or_update_notes(
 # =============================================================================
 
 
-def _fitness(note: Any, wanted: WantedNote) -> tuple[int, int]:
+def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
     """
     Orders several notes with the same ID. The highest one is synchronized.
 
     An older version made two notes of two new rows with the same ID. Writing the text of
     one row into the note of the other would lose a question, with its reviews.
     """
+    values = wanted.field_values()
+    question = note[cols.question] if cols.question in note else ""
     fitting = sum(
         name in note and note[name] == _normalized(value)
-        for name, value in wanted.field_values().items()
+        for name, value in values.items()
     )
-    return fitting, sum(card.reps for card in note.cards())
+    return (
+        comparable(question) == comparable(values[cols.question]),
+        fitting,
+        sum(card.reps for card in note.cards()),
+    )
 
 
 def _count_counterparts(

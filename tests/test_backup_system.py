@@ -544,7 +544,7 @@ class TestFullRestore:
     @pytest.mark.parametrize("is_moved", [False, True])
     def test_a_note_type_nobody_knows(self, col, deck, tmp_path, is_moved):
         """Version 3.0.3 lost track of some. The notes are still those of the backup."""
-        cm.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        deck.as_in_303(note_types={})
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         if is_moved:
             [card] = deck.notes()["Ana_1"].cards()
@@ -557,7 +557,7 @@ class TestFullRestore:
     def test_only_the_deck_tells_where_a_card_is_from(self, col, deck, tmp_path):
         """And that is another one now. It is still the same card."""
         note = deck.notes()["Ana_1"]
-        cm.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        deck.as_in_303(note_types={})
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         before = state(col)
         col.set_deck(note.card_ids(), col.decks.id("Sheets2Anki::Mine"))
@@ -1497,7 +1497,7 @@ class TestMovedByTheUser:
     def forget_progress(*connected):
         """Version 3.0.3 did not store what this one knows after a synchronization."""
         for one in connected:
-            cm.update_deck_info(one.key, unclear_notes={}, newest_note_type=None)
+            one.as_in_303()
 
     @staticmethod
     def move(col, card, deck):
@@ -1604,7 +1604,7 @@ class TestLostCards:
     @pytest.fixture
     def nobody_knows(self, col, deck, note):
         """Nothing tells which spreadsheet the restored card is from."""
-        cm.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        deck.as_in_303(note_types={})
         col.set_deck(note.card_ids(), col.decks.id("Mine"))
 
     def test_there_is_one_in_the_backup(self, lost):
@@ -2623,11 +2623,11 @@ class TestRestoringSettings:
 
         assert state(col) == before
         assert deck.info["local_deck_name"] == name
-        assert deck.info["newest_note_type"] is None, "Nobody knows what came since."
+        assert deck.info["note_types_checked"] is False
         # In a full restore, Anki may give the deck another id.
         may_differ = ("local_deck_id", "local_deck_name", "other_deck_ids")
         for settings in (now := cm.get_meta(), meta):
-            for key in (*may_differ, "newest_note_type"):
+            for key in (*may_differ, "note_types_checked"):
                 settings["decks"][deck.key].pop(key)
         assert now == meta
 
@@ -2643,10 +2643,13 @@ class TestRestoringSettings:
         assert deck.info["local_deck_name"] == "My name"
 
     @pytest.mark.parametrize("has_foreign_card", [False, True])
+    @pytest.mark.parametrize("has_marks", [False, True])
     def test_a_deck_with_another_id(
-        self, col, deck, add_basic, tmp_path, has_foreign_card
+        self, col, deck, add_basic, tmp_path, has_marks, has_foreign_card
     ):
         """The settings come from another collection, so the ids do not match."""
+        if not has_marks:
+            deck.as_in_303()
         cm.update_deck_info(deck.key, local_deck_id=999)
         bs.create_backup(tmp_path / "b.zip", with_deck=False)
         if has_foreign_card:
@@ -2657,8 +2660,9 @@ class TestRestoringSettings:
         # In the other collection, it is still that one.
         assert 999 in cm.local_deck_candidates(deck.info)
         found = decks.local_deck_ids(col).get(deck.key)
+        is_certain = has_marks or not has_foreign_card
         name = "Sheets2Anki::Biology"
-        assert found == (None if has_foreign_card else col.decks.id_for_name(name))
+        assert found == (col.decks.id_for_name(name) if is_certain else None)
 
     def test_what_the_deck_got_since_is_not_forgotten(
         self, col, deck, connect, tmp_path
@@ -2724,7 +2728,7 @@ class TestRestoringSettings:
 
         bs.restore_settings(path)
 
-        assert first.info == {**entry, "newest_note_type": None}
+        assert first.info == {**entry, "note_types_checked": False}
         assert first.sync(ROW).unchanged == 1
 
     def test_options_groups(self, col, deck, tmp_path):

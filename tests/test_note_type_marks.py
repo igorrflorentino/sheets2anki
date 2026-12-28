@@ -1,0 +1,384 @@
+"""Marks in the note types of the add-on that tell for which spreadsheet each was made."""
+
+import copy
+import json
+
+import pytest
+from anki.collection import ExportAnkiPackageOptions
+from anki.collection import ImportAnkiPackageOptions
+from anki.collection import ImportAnkiPackageRequest
+
+from src import config_manager as cm
+from src import note_types
+from src.naming import BASIC
+from src.naming import CLOZE
+from src.note_type_marks import Mark
+from src.note_type_marks import Marks
+from src.note_type_marks import move_marks
+from src.note_type_marks import put_mark
+from src.note_type_marks import read_marks
+from src.note_type_marks import remove_later_marks
+from tests.conftest import without_marks
+
+pytestmark = pytest.mark.integration
+
+KEY = "sheets2anki"
+
+
+@pytest.fixture
+def add_type(col):
+    """Adds a note type for Ana, marked for a tab: ``add_type("S1#7")`` returns its id."""
+
+    def add(tab="S1#7", kind=BASIC):
+        note_type = note_types.create_model(col, f"For {tab}", kind)
+        put_mark(col, note_type["id"], tab, "Ana", kind)
+        return note_type["id"]
+
+    return add
+
+
+@pytest.fixture
+def no_one_way_sync(col):
+    """Makes sure that AnkiWeb does not need a one-way synchronization afterwards."""
+    col.db.execute("update col set scm = 0, ls = 1")
+    yield
+    assert not col.schema_changed()
+
+
+class TestReading:
+    def test_links_with_and_without_the_tab(self, col, add_type):
+        first, seventh, eighth, other = map(add_type, ("S1#", "S1#7", "S1#8", "S2#7"))
+        marks = Marks(col)
+
+        assert (marks.of("S1#").keys(), marks.of("S1#7").keys()) == ({first}, {seventh})
+        # A link that names no tab leads to the first one, whatever its number is.
+        assert marks.in_doubt("S1#").keys() == {seventh, eighth}
+        assert marks.in_doubt("S1#7").keys() == {first}
+        assert marks.of_others("S1#") == {other}
+        assert marks.of_others("S1#7") == {eighth, other}
+        assert marks.of_others("S3#") == {first, seventh, eighth, other}
+        assert {tab: {*found} for tab, found in marks.tabs_of("S1").items()} == {
+            "S1#": {first},
+            "S1#7": {seventh},
+            "S1#8": {eighth},
+        }
+        assert marks.tabs_of("S3") == {}
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"spreadsheet": ""},
+            {"spreadsheet": None},
+            {"student": ""},
+            {"kind": "Image Occlusion"},
+            {"kind": None},
+            {"id": 1},
+            {"id": None},
+        ],
+    )
+    def test_what_is_not_complete_does_not_count(self, col, add_type, change):
+        note_type = copy.deepcopy(col.models.get(add_type()))
+        note_type[KEY].update(change)
+        col.models.update_dict(note_type)
+
+        marks = Marks(col)
+
+        assert not marks.of("S1#7") and not marks.of_others("S2#")
+
+    @pytest.mark.parametrize("value", [None, "", "S1#7", 7, [], {}])
+    def test_what_is_no_mark_does_not_count(self, col, add_type, value):
+        """Whoever stored it."""
+        note_type = copy.deepcopy(col.models.get(add_type()))
+        note_type[KEY] = value
+        col.models.update_dict(note_type)
+
+        assert not Marks(col).tabs_of("S1")
+
+    def test_a_note_type_the_user_copied_is_not_ours(self, col, add_type):
+        """ "Clone" in Anki copies everything."""
+        note_type_id = add_type()
+        clone = col.models.copy(col.models.get(note_type_id))
+        assert clone[KEY] == col.models.get(note_type_id)[KEY]
+
+        assert Marks(col).of("S1#7").keys() == {note_type_id}
+        assert not Marks(col).of_others("S1#7")
+
+    def test_a_note_type_from_a_package(self, col, add_type, tmp_path):
+        """If its id is taken, Anki gives it another one, and stores the old one."""
+        old = add_type()
+        note = col.new_note(col.models.get(old))
+        note["QUESTION"] = "q"
+        col.add_note(note, col.decks.id("Shared"))
+        path = str(tmp_path / "shared.apkg")
+        col.export_anki_package(
+            out_path=path, options=ExportAnkiPackageOptions(), limit=None
+        )
+        col.remove_notes([note.id])
+        # Now they cannot be the same one any more.
+        changed = copy.deepcopy(col.models.get(old))
+        col.models.add_field(changed, col.models.new_field("Mine"))
+        changed.pop(KEY)
+        col.models.update_dict(changed)
+
+        options = ImportAnkiPackageOptions(merge_notetypes=False)
+        col.import_anki_package(
+            ImportAnkiPackageRequest(package_path=path, options=options)
+        )
+
+        [imported] = {col.get_note(i).mid for i in col.find_notes("")}
+        assert imported != old
+        marks = Marks(col).of("S1#7")
+        assert marks.keys() == {imported}
+        # A backup may have been made when it had the old id.
+        remove_later_marks(col, [imported], {str(old): marks[imported]})
+        assert Marks(col).of("S1#7") == marks
+        # From then on, the mark has the new id. So a copy of this one is not ours either.
+        put_mark(col, imported, "S1#7", "Ana", BASIC)
+        assert col.models.get(imported)[KEY]["id"] == imported
+
+
+@pytest.mark.usefixtures("no_one_way_sync")
+class TestWriting:
+    def test_what_is_stored(self, col, add_type):
+        note_type_id = add_type("SECRET-ID#7", CLOZE)
+
+        [(found, mark)] = Marks(col).of("SECRET-ID#7").items()
+
+        assert found == note_type_id
+        assert (mark.gid, mark.owner) == ("7", ("Ana", CLOZE))
+        # Who gets a shared deck must not get access to the spreadsheet with it.
+        assert "SECRET-ID" not in json.dumps(col.models.get(note_type_id)[KEY])
+
+    def test_nothing_is_lost_when_anki_is_closed(self, col, add_type):
+        note_type_id = add_type()
+        name = col.models.get(note_type_id)["name"]
+        col.close()
+        col.reopen()
+
+        assert Marks(col).of("S1#7").keys() == {note_type_id}
+        note_type = col.models.get(note_type_id)
+        note_type["name"] = f"{name}, renamed"
+        col.models.update_dict(note_type)
+        assert Marks(col).of("S1#7").keys() == {note_type_id}
+
+    @pytest.mark.parametrize(
+        ("before", "link", "expected"),
+        [
+            ("S1#", "S1#7", "S1#7"),
+            # This link tells less.
+            ("S1#7", "S1#", "S1#7"),
+            ("S1#7", "S1#7", "S1#7"),
+        ],
+    )
+    def test_the_tab_is_only_named_once(self, col, add_type, before, link, expected):
+        note_type_id = add_type(before)
+
+        put_mark(col, note_type_id, link, "Ana", BASIC)
+
+        assert Marks(col).tabs_of("S1").keys() == {expected}
+
+    @pytest.mark.parametrize(
+        ("before", "tab", "expected"),
+        [
+            ("S1#", "S1#7", "S1#7"),
+            ("S1#7", "S1#9", "S1#9"),
+            # Nothing is known about the tab that this link leads to.
+            ("S1#7", "S1#", "S1#7"),
+        ],
+    )
+    def test_another_tab_goes_on_with_them(self, col, add_type, before, tab, expected):
+        moved, other = add_type(before), add_type("S1#8")
+
+        move_marks(col, before, tab)
+
+        assert Marks(col).of(expected).keys() == {moved}
+        assert Marks(col).of("S1#8").keys() == {other}
+
+    def test_nothing_is_written_without_a_change(self, col, add_type, monkeypatch):
+        """AnkiWeb would have to send the note type again."""
+        note_type_id = add_type()
+        without = note_types.create_model(col, "Without", BASIC)["id"]
+        monkeypatch.setattr(col.models, "update_dict", None)
+
+        put_mark(col, note_type_id, "S1#7", "Ana", BASIC)
+        move_marks(col, "S1#7", "S1#7")
+        remove_later_marks(col, [without], {})
+
+    def test_a_failure_leaves_no_mark(self, col, monkeypatch):
+        """Not even in the copy of the note types that Anki keeps in memory."""
+        note_type_id = note_types.create_model(col, "New", BASIC)["id"]
+
+        def fail(*_, **__):
+            raise RuntimeError("full disk")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col.models, "update_dict", fail)
+            with pytest.raises(RuntimeError):
+                put_mark(col, note_type_id, "S1#7", "Ana", BASIC)
+
+        assert not Marks(col).of("S1#7")
+
+    def test_a_broken_card_template_does_not_matter(self, col, add_type):
+        """The user may have changed it. Anki refuses to save such a note type."""
+        note_type = copy.deepcopy(col.models.get(add_type("S1#")))
+        note_type["tmpls"][0]["qfmt"] = "{{Nope}}"
+        col.models.update_dict(note_type, skip_checks=True)
+
+        put_mark(col, note_type["id"], "S1#7", "Ana", BASIC)
+
+        assert Marks(col).of("S1#7").keys() == {note_type["id"]}
+        [template] = col.models.get(note_type["id"])["tmpls"]
+        assert template["qfmt"] == "{{Nope}}"
+
+
+class TestBackups:
+    """A backup tells what the note types were made for (see ``remove_later_marks``)."""
+
+    def test_what_it_has(self, col, add_type):
+        first, second = add_type("S1#"), add_type("S2#7", CLOZE)
+        note_types.create_model(col, "Without a mark", BASIC)
+
+        saved = json.loads(json.dumps(Marks(col).to_save()))
+
+        assert read_marks(saved) == {
+            str(first): Marks(col).of("S1#")[first],
+            str(second): Marks(col).of("S2#7")[second],
+        }
+
+    @pytest.mark.parametrize(
+        "saved",
+        [None, "x", 7, ["x"], {"1": None}, {"1": "x"}, {"1": {"student": "Ana"}}],
+    )
+    def test_what_is_no_mark_does_not_count(self, saved):
+        """Older backups have none."""
+        assert read_marks(saved) == {}
+
+    @pytest.mark.parametrize(
+        ("then", "stays"),
+        [
+            ("S1#7", True),
+            # It is the same tab: one link did not name it, or it went on as another one.
+            ("S1#", True),
+            ("S1#8", True),
+            ("S2#7", False),
+            (None, False),
+        ],
+    )
+    @pytest.mark.usefixtures("no_one_way_sync")
+    def test_a_later_one_is_removed(self, col, add_type, then, stays):
+        note_type_id, other = add_type(), add_type()
+        before = {str(other): Marks(col).of("S1#7")[other]}
+        if then:
+            example = add_type(then)
+            before[str(note_type_id)] = Marks(col).of(then)[example]
+
+        remove_later_marks(col, [note_type_id], before)
+
+        marked = Marks(col).of("S1#7")
+        assert (note_type_id in marked) == stays and other in marked
+        assert (KEY in col.models.get(note_type_id)) == stays
+
+    @pytest.mark.parametrize(
+        "change", [{"student": "Bia"}, {"kind": CLOZE}], ids=["student", "kind"]
+    )
+    def test_one_for_other_notes_is_removed(self, col, add_type, change):
+        note_type_id = add_type()
+        mark = Marks(col).of("S1#7")[note_type_id]
+
+        remove_later_marks(
+            col, [note_type_id], {str(note_type_id): mark._replace(**change)}
+        )
+
+        assert not Marks(col).of("S1#7")
+
+
+class TestSettings:
+    """The marks correct what the settings know (see ``register_marked``)."""
+
+    ROWS = tuple((str(n), f"q{n}", "a", "true", "Ana") for n in range(3))
+
+    @pytest.fixture(autouse=True)
+    def ana(self, students):
+        students("Ana")
+
+    def test_a_note_type_is_marked_as_soon_as_it_exists(self, col, connect):
+        """If the synchronization fails then, its notes are on their own."""
+        deck = connect("S1", gid="7")
+
+        created = note_types.DeckNoteTypes(col, deck.url, []).get("Ana", BASIC)
+
+        [(note_type_id, mark)] = Marks(col).of("S1#7").items()
+        assert note_type_id == created["id"]
+        assert mark == Mark(mark.spreadsheet, "7", "Ana", BASIC)
+
+    def test_those_of_version_303_are_marked_later(self, col, connect):
+        """The sync has to look at the notes before."""
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        [note_type_id] = map(int, deck.info["note_types"])
+        deck.as_in_303()
+        note_types.register_marked(col)
+        assert not Marks(col).of("S1#")
+
+        deck.sync(*self.ROWS)
+
+        assert Marks(col).of("S1#").keys() == {note_type_id}
+
+    def test_a_sheet_without_a_row_that_counts(self, col, connect):
+        """Then nobody looks at the notes that they have in other decks."""
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        deck.as_in_303()
+
+        deck.sync(*((*row[:3], "false", "Ana") for row in self.ROWS))
+
+        assert not Marks(col).of("S1#")
+        deck.sync(*self.ROWS)
+        assert Marks(col).of("S1#")
+
+    @pytest.mark.parametrize("is_connected", [True, False])
+    def test_they_win_over_the_settings(self, col, connect, is_connected):
+        first, second = connect("S1"), connect("S2", "Physics")
+        for deck in (first, second):
+            deck.sync(*self.ROWS)
+        own, others = first.info["note_types"], second.info["note_types"]
+        cm.update_deck_info("S1", note_types=others)
+        cm.update_deck_info("S2", unclear_notes={})
+        if not is_connected:
+            cm.disconnect_deck(first.url)
+
+        note_types.register_marked(col)
+
+        known = {
+            info["remote_deck_name"]: info for info in cm.get_known_decks().values()
+        }
+        assert known["Biology"]["note_types"] == own
+        assert known["Physics"]["note_types"] == others
+        # Whoever marked it has looked at all its notes.
+        assert known["Physics"]["unclear_notes"] == {i: [] for i in others}
+
+    def test_what_is_known_about_unclear_notes_stays(self, col, connect):
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        [note_type_id] = deck.info["note_types"]
+        cm.update_deck_info("S1", unclear_notes={note_type_id: [7]})
+
+        note_types.register_marked(col)
+
+        assert deck.info["unclear_notes"] == {note_type_id: [7]}
+
+    def test_notes_that_may_be_of_another_one(self, col, connect):
+        """Then the note type does not get a mark, because it would be wrong for these."""
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        note = deck.notes()["Ana_1"]
+        without_marks(col)
+        cm.update_deck_info("S1", unclear_notes={str(note.mid): [note.id]})
+        types = note_types.DeckNoteTypes(col, deck.url, [deck.deck_id])
+
+        types.mark()
+        assert not Marks(col).of("S1#")
+
+        types.settle(note.id)
+        types.mark()
+        assert Marks(col).of("S1#").keys() == {note.mid}

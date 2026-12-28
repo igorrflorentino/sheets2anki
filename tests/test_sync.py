@@ -416,15 +416,17 @@ class TestNotesOfAnotherSpreadsheet:
         name = "Sheets2Anki - Biology - [MISSING_STUDENT] - Basic"
         cm.register_note_types(biology.url, {note.mid: name})
         for deck in (biology, physics):
-            cm.update_deck_info(deck.key, unclear_notes={}, newest_note_type=None)
+            deck.as_in_303()
         return note
 
-    def test_the_row_of_the_other_one_was_deleted(self, col, publish, moved):
+    def test_the_row_of_the_other_one_was_deleted(self, col, publish, moved, asked):
         # Regression: the note was deleted.
         publish("SHEET1", ("1", "biology 1", "a"), ("2", "biology 2", "a"))
+        asked.reply(True)
 
         stats = syncDecks().total_stats
 
+        assert "no longer contains 1 of the 3 notes" in asked[0]
         assert (stats.deleted, stats.unchanged) == (1, 5)
         assert col.get_note(moved.id).cards()[0].reps == 7
 
@@ -452,8 +454,8 @@ class TestNotesOfAnotherSpreadsheet:
         note_type["name"] = "Sheets2Anki - Biology - [MISSING_STUDENT] - Basic"
         col.models.update_dict(note_type)
         cm.register_note_types(biology.url, {note.mid: note_type["name"]})
-        cm.update_deck_info(biology.key, unclear_notes={}, newest_note_type=None)
-        cm.update_deck_info(physics.key, note_types={}, unclear_notes={})
+        biology.as_in_303()
+        physics.as_in_303(note_types={})
 
         stats = syncDecks().total_stats
 
@@ -685,7 +687,7 @@ class TestDisabledStudents:
     @pytest.mark.parametrize("reply", [False, True])
     def test_notes_that_are_only_found_during_the_sync(self, deck, asked, reply):
         # Regression: they were deleted without a question that names the student.
-        cm.update_deck_info(deck.key, note_types={})
+        deck.as_in_303(note_types={})
         asked.reply(reply)
 
         report = syncDecks()

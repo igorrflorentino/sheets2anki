@@ -313,9 +313,9 @@ class TestDisconnecting:
         deck.sync(("1", "q", "a"))
 
         def fail(*_, **__):
-            raise cm.MetaStoreError("No space left on device")
+            raise OSError("No space left on device")
 
-        monkeypatch.setattr(meta_store, "save", fail)
+        monkeypatch.setattr(meta_store, "_write_atomic", fail)
         disconnect("S1", delete=True)
 
         assert len(deck.notes()) == 1

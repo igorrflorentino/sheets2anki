@@ -105,6 +105,18 @@ def split_note_type_name(name: str, title: str) -> tuple[str | None, str] | None
     return (middle[1], ending[1]) if middle else None
 
 
+def title_in(name: str, student: str, kind: str) -> str | None:
+    """
+    Returns the title in the name of a note type, given for whom it was made, or None if the
+    user renamed it.
+    """
+    ending = KIND_ENDING.search(name)
+    if ending is None or ending[1] != kind or not name.startswith(PREFIX):
+        return None
+    title, separator, _ = name[len(PREFIX) : ending.start()].rpartition(f" - {student}")
+    return title_of(title) if separator else None
+
+
 def series_of(name: str, title: str) -> tuple[str, bool]:
     """
     Returns what note types made for the same spreadsheet have in common, given the title it

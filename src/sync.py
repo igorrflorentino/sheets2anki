@@ -36,12 +36,13 @@ from .debug import add_debug_message
 from .debug import clear_debug_messages
 from .debug import initialize_debug_log
 from .deck_options import apply_automatic_deck_options_system
+from .decks import apply_marks
 from .decks import apply_remote_title
+from .decks import check_note_types
 from .decks import current_name
 from .decks import ensure_local_deck
 from .decks import local_deck_ids
 from .decks import own_area
-from .decks import unregister_note_types_of_others
 from .image_processor import ImageProcessorError
 from .image_processor import process_images
 from .note_sync import NoteSync
@@ -204,6 +205,8 @@ class _SyncRun:
         self.dialog.show()
         wait_until_painted()
         try:
+            # Another computer may have made note types for students who are disabled here.
+            self._step("Reading the note types", lambda: apply_marks(self.col))
             # Everything that can be declined comes before the first change.
             students = self._ask_for_students_to_remove()
             if students is None or not self._create_backup():
@@ -292,9 +295,7 @@ class _SyncRun:
         return True
 
     def _prepare(self, students: set[str]) -> None:
-        self._step(
-            "Checking the note types", lambda: unregister_note_types_of_others(self.col)
-        )
+        self._step("Checking the note types", lambda: check_note_types(self.col))
         self._step("Updating the card templates", self._update_templates)
         self._check_cancelled()
         self._step(
@@ -422,7 +423,9 @@ class _SyncRun:
             detailed_text=(
                 "This is right if you removed those rows, or students, on purpose.\n\n"
                 "If something went wrong in the spreadsheet, keep the notes, correct "
-                "the spreadsheet and synchronize again."
+                "the spreadsheet and synchronize again.\n\n"
+                "If they are those of another spreadsheet, or a copy you made in Anki, "
+                "keep them, and move them to a deck of their own. There, they stay."
             ),
             yes_text=f"DELETE {count} NOTE{'' if count == 1 else 'S'}",
             no_text="KEEP NOTES",

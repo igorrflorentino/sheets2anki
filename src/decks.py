@@ -26,17 +26,23 @@ from .config_manager import get_remote_decks
 from .config_manager import keys_by_tab
 from .config_manager import link_local_deck
 from .config_manager import local_deck_candidates
+from .config_manager import remove_local_decks
+from .config_manager import save_meta
 from .config_manager import spreadsheet_of
 from .config_manager import tab_key
 from .config_manager import tab_of
 from .config_manager import unclear_notes
 from .config_manager import unregister_note_types
 from .config_manager import update_deck_info
+from .config_manager import what_is_remembered
 from .debug import add_debug_message
+from .note_type_marks import Marks
+from .note_type_marks import move_marks
 from .note_types import note_type_owners
 from .note_types import note_types_by_title
 from .note_types import note_types_of_deck
 from .note_types import note_types_of_other_decks
+from .note_types import register_marked
 from .note_types import rename_deck_in_note_types
 from .options_groups import rename_options_group
 from .remote_deck import RemoteDeck
@@ -98,11 +104,7 @@ def known_title(url: str, title: str | None) -> str:
         title: Its title, or None if it could not be read. Then it gets the one it had when
             it was connected the last time.
     """
-    before = [
-        info["remote_deck_name"]
-        for key, info in get_disconnected_decks().items()
-        if spreadsheet_of(key) == get_deck_id(url)
-    ]
+    before = [info["remote_deck_name"] for info in _remembered_tabs(url).values()]
     if title or not before:
         return title or fallback_deck_name(url)
     return naming.title_of(before[-1])
@@ -115,13 +117,17 @@ def _clean_deck_level(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _student_level(student: str) -> str:
+    return student.replace("::", "_")
+
+
 def get_subdeck_name(
-    main_deck_name: str, fields: dict[str, Any], student: str | None = None
+    main_deck: str, fields: dict[str, Any], student: str | None = None
 ) -> str:
     """Returns ``{main}::[{student}::]{importance}::{topic}::{subtopic}::{concept}``."""
-    levels = [main_deck_name]
+    levels = [main_deck]
     if student:
-        levels.append(student.replace("::", "_"))
+        levels.append(_student_level(student))
     for column, default in (
         (cols.hierarchy_1, cols.DEFAULT_IMPORTANCE),
         (cols.hierarchy_2, cols.DEFAULT_TOPIC),
@@ -135,6 +141,17 @@ def get_subdeck_name(
 # =============================================================================
 # LOCAL DECKS
 # =============================================================================
+
+
+def main_deck_name(deck_name: str, students: Iterable[str]) -> str:
+    """
+    Returns the name of the local deck above a deck, if that is one where the add-on puts
+    notes of these students. If not, returns "".
+    """
+    names = deck_name.split("::")
+    main = names[:-_SUBDECK_LEVELS]
+    levels = {_student_level(student).casefold() for student in students}
+    return "::".join(main) if main and names[len(main)].casefold() in levels else ""
 
 
 def existing_local_decks(col: Any, deck_info: dict[str, Any]) -> list[dict[str, Any]]:
@@ -220,6 +237,41 @@ def _claimed_deck_ids(col: Any, deck_key: str) -> set[int]:
     return {did for key, did in local_deck_ids(col).items() if key != deck_key}
 
 
+def _marks_allow(
+    col: Any, deck: dict[str, Any], tab: str, has_known_name: bool
+) -> bool | None:
+    """
+    Checks whether a deck may become the local deck of a tab, as far as the marks of the note
+    types tell.
+
+    Only notes that are where the add-on puts them count. The user may have moved others
+    there from the deck of another spreadsheet.
+
+    Args:
+        has_known_name: The deck has the name that the add-on gave it, or the one it had when
+            it was the local deck of the tab.
+
+    Returns:
+        None if there are no such notes with a mark.
+    """
+    tree = anki_ops.deck_tree_ids(col, deck["id"])
+    level = deck["name"].count("::") + _SUBDECK_LEVELS
+    in_place = anki_ops.note_counts(
+        col, [i for i in tree if col.decks.name(i).count("::") == level]
+    )
+    marks = Marks(col)
+    ours = marks.of(tab).keys()
+    certain = sum(in_place[i] for i in ours)
+    of_others = sum(in_place[i] for i in marks.of_others(tab))
+    if not certain and not of_others:
+        return None
+    # Below a deck of the user's own, there may be nothing but some subdecks that were moved
+    # there. Then it is not for the add-on to give it options, or to delete it.
+    types = {*anki_ops.note_type_ids_in_decks(col, tree)}
+    is_mixed = bool(types - ours - anki_ops.add_on_note_type_ids(col))
+    return certain > of_others and (has_known_name or not is_mixed)
+
+
 def _is_original_name(deck_name: str, remote_name: str) -> bool:
     """Checks whether the add-on may have given a deck its name."""
     title = re.escape(naming.title_of(remote_name))
@@ -244,7 +296,7 @@ def _can_adopt(
     the right one, its notes have to show that it is.
 
     Args:
-        deck_key: The key of the spreadsheet, or of the tab it continues.
+        deck_key: The key of the spreadsheet, or of the tab that is connected.
         remote_deck: The content of the spreadsheet. Without it, notes created for any
             spreadsheet of this name will do.
         may_be_mixed: Even without the content, there may be other cards next to them.
@@ -252,6 +304,13 @@ def _can_adopt(
     tree = anki_ops.deck_tree_ids(col, deck["id"])
     if not tree or deck["dyn"] or _claimed_deck_ids(col, deck_key) & set(tree):
         return False
+    info = get_known_decks().get(deck_key)
+    tab = tab_of(deck_key, info) if info else deck_key
+    is_original = _is_original_name(deck["name"], remote_name)
+    had_name = info is not None and info["local_deck_name"] == deck["name"]
+    is_certain = _marks_allow(col, deck, tab, is_original or had_name)
+    if is_certain is not None:
+        return is_certain
     in_deck = set(anki_ops.note_type_ids_in_decks(col, tree))
     notes = set(anki_ops.note_ids_in_decks(col, tree))
     # Another one may have the note types, and know that these notes are not its own.
@@ -261,14 +320,15 @@ def _can_adopt(
         if key != deck_key
     ):
         return False
-    ours = _made_for(col, deck_key, remote_name, in_deck)
+    maybe_ours = in_deck - Marks(col).of_others(tab)
+    ours = _made_for(col, deck_key, remote_name, maybe_ours)
     if remote_deck and not ours:
         # Version 3.0.3 gave a note type the title of another spreadsheet if the user had
         # moved a card into its deck.
-        ours = in_deck & anki_ops.add_on_note_type_ids(col)
+        ours = maybe_ours & anki_ops.add_on_note_type_ids(col)
     if remote_deck is None or not ours:
         return ours == in_deck or (may_be_mixed and bool(ours))
-    if ours != in_deck and not _is_original_name(deck["name"], remote_name):
+    if ours != in_deck and not is_original:
         return False
     notes.intersection_update(anki_ops.note_ids_of_types(col, ours))
     return _comes_from(col, remote_deck, notes)
@@ -319,56 +379,125 @@ def _choose_local_deck(
 
 
 def _deck_with_notes_of(
-    col: Any, remote_name: str, deck_key: str, remote_deck: RemoteDeck
+    col: Any, remote_name: str, deck_key: str, remote_deck: RemoteDeck | None = None
 ) -> dict[str, Any] | None:
     """
     Finds the local deck of a spreadsheet by the notes in it, whatever the user called it.
 
     On a new computer the settings do not know it, because AnkiWeb only has the collection.
+
+    Args:
+        remote_deck: See ``_can_adopt``. Without it, only marked note types tell.
     """
-    students = {student for row in remote_deck.notes for student in row_students(row)}
-    note_types = note_types_by_title(col, remote_name, students).keys()
-    levels = {student.replace("::", "_").casefold() for student in students}
+    rows = remote_deck.notes if remote_deck else ()
+    students = {student for row in rows for student in row_students(row)}
+    marked = Marks(col).of(deck_key)
+    students.update(mark.student for mark in marked.values())
+    note_types = marked or note_types_by_title(col, remote_name, students)
     found: Counter[str] = Counter()
     for deck_id, cards in anki_ops.card_counts(col, note_types).items():
-        names = col.decks.name(deck_id).split("::")
-        main = names[:-_SUBDECK_LEVELS]
-        if main and names[len(main)].casefold() in levels:
-            found["::".join(main)] += cards
+        if main := main_deck_name(col.decks.name(deck_id), students):
+            found[main] += cards
 
     def fitness(name: str) -> tuple[bool, int]:
         return _is_original_name(name, remote_name), found[name]
 
-    decks = map(col.decks.by_name, sorted(found, key=fitness, reverse=True))
-    return next(
-        (
-            deck
-            for deck in decks
-            if deck and _can_adopt(col, deck, deck_key, remote_name, remote_deck)
-        ),
-        None,
-    )
+    decks = [
+        deck
+        for deck in map(col.decks.by_name, sorted(found, key=fitness, reverse=True))
+        if deck and _can_adopt(col, deck, deck_key, remote_name, remote_deck)
+    ]
+    if remote_deck and len(decks) > 1:
+        return _best_fitting(col, decks, note_types, remote_deck)
+    return decks[0] if decks else None
 
 
-def tabs_in_doubt(url: str) -> dict[str, str | None]:
+def _best_fitting(
+    col: Any,
+    decks: list[dict[str, Any]],
+    note_type_ids: Iterable[int],
+    remote_deck: RemoteDeck,
+) -> dict[str, Any]:
     """
-    Returns the disconnected tabs that may be the one a link leads to, with their gids.
-
-    A link that names no tab leads to the first one. If the other link did, only their
-    content tells whether both mean the same.
+    Returns the first of these decks, or one that has notes with the same IDs, if they fit
+    the spreadsheet better. Then one is that of a copy of it. If the IDs are others, the
+    user has only moved some of the notes to another deck.
     """
-    return _tabs_in_doubt(get_deck_id(url), extract_gid(url))
+    of_types = {*anki_ops.note_ids_of_types(col, note_type_ids)}
+    contents = []
+    for deck in decks:
+        tree = anki_ops.deck_tree_ids(col, deck["id"])
+        notes = of_types.intersection(anki_ops.note_ids_in_decks(col, tree))
+        fields = anki_ops.field_values(col, notes, cols.identifier, cols.question)
+        contents.append([*fields])
+    ids = [{key for key, _ in content} for content in contents]
+
+    def fitness(number: int) -> float:
+        in_both = len(ids[0] & ids[number])
+        if 2 * in_both < min(len(ids[0]), len(ids[number])):
+            return 0
+        return remote_deck.similarity(contents[number])
+
+    return decks[max(range(len(decks)), key=fitness)]
 
 
-def _tabs_in_doubt(spreadsheet: str, gid: str | None) -> dict[str, str | None]:
-    tabs = {
-        key: info["sheet_gid"]
+def _remembered_tabs(url: str) -> dict[str, dict[str, Any]]:
+    """Returns the disconnected tabs of a spreadsheet."""
+    return {
+        key: info
         for key, info in get_disconnected_decks().items()
-        if spreadsheet_of(key) == spreadsheet
+        if spreadsheet_of(key) == get_deck_id(url)
     }
-    if tab_key(spreadsheet, gid) in tabs:
+
+
+def tabs_in_doubt(col: Any, url: str, remote_deck: RemoteDeck) -> dict[str, str | None]:
+    """
+    Returns the disconnected tabs that may be the one a link leads to, with their gids. Only
+    what is in them now tells whether both are the same:
+
+    - A link that names no tab leads to the first one, which another link may name.
+    - A tab gets another gid if the user replaces the whole spreadsheet with a file. But if
+      its rows are the same, it may also be a copy, next to the original.
+
+    Args:
+        remote_deck: The content of the tab the link leads to.
+    """
+    _learn_from_marks(col, url)
+    tabs, gid = _remembered_tabs(url), extract_gid(url)
+    if tab_key(get_deck_id(url), gid) in tabs or not remote_deck.notes:
         return {}
-    return {key: tab for key, tab in tabs.items() if (tab is None) != (gid is None)}
+    return {
+        key: info["sheet_gid"]
+        for key, info in tabs.items()
+        if (info["sheet_gid"] is None) != (gid is None)
+        or _comes_from(col, remote_deck, _notes_of(col, info))
+    }
+
+
+def _learn_from_marks(col: Any, url: str) -> None:
+    """
+    Remembers the tabs of a spreadsheet that only the marks of the note types know, because
+    they were connected on another computer, or the settings were lost.
+    """
+    check_note_types(col)
+    for tab, marks in Marks(col).tabs_of(get_deck_id(url)).items():
+        if tab in get_disconnected_decks():
+            continue
+        found = (
+            naming.title_in(col.models.get(note_type_id)["name"], *mark.owner)
+            for note_type_id, mark in marks.items()
+        )
+        title = next(filter(None, found), fallback_deck_name(url))
+        gid = tab.partition("#")[2] or None
+        info = create_deck_info(
+            url, None, naming.local_deck_name(title), title, sheet_gid=gid
+        )
+        meta = get_meta()
+        meta["disconnected_decks"][tab] = what_is_remembered(info)
+        save_meta(meta)
+        if deck := _deck_with_notes_of(col, title, tab):
+            link_local_deck(tab, int(deck["id"]), deck["name"])
+    register_marked(col)
 
 
 def _notes_of(col: Any, deck_info: dict[str, Any]) -> set[int]:
@@ -378,34 +507,35 @@ def _notes_of(col: Any, deck_info: dict[str, Any]) -> set[int]:
 
 
 def _connected_before(
-    col: Any, url: str, remote_deck: RemoteDeck | None, same_tab: str
-) -> str:
+    col: Any, url: str, remote_deck: RemoteDeck | None, compared: Mapping[str, bool]
+) -> tuple[str, bool]:
     """
     Returns the key of the disconnected tab that a spreadsheet goes on with, or "" if it
-    starts from zero.
+    starts from zero, and whether that is certain.
 
     A tab that was not connected before only gets the notes of another one if they come
     from it. The tabs may have rows with the same ids and different questions.
 
     Args:
-        same_tab: The one of ``tabs_in_doubt`` that has the same content.
+        compared: Whether the ``tabs_in_doubt`` have the same content now. Those that could
+            not be downloaded are missing. They may have been deleted.
     """
-    spreadsheet = get_deck_id(url)
-    remembered = get_disconnected_decks()
-    for key in (tab_key(spreadsheet, extract_gid(url)), same_tab):
+    remembered = _remembered_tabs(url)
+    same = (key for key, is_same in compared.items() if is_same)
+    for key in (tab_key(get_deck_id(url), extract_gid(url)), *same):
         if key in remembered:
-            return key
+            return key, True
 
     fitting: Counter[str] = Counter()
     for key, info in remembered.items():
-        if spreadsheet_of(key) != spreadsheet:
+        if key in compared:
             continue
         notes = _notes_of(col, info)
         # If there is neither a note nor a deck, they may be in another profile.
         if notes or local_deck(col, info):
             if remote_deck is None or _comes_from(col, remote_deck, notes):
                 fitting[key] = len(notes)
-    return max(fitting, key=lambda key: fitting[key], default="")
+    return max(fitting, key=lambda key: fitting[key], default=""), False
 
 
 class _Connection(NamedTuple):
@@ -413,18 +543,23 @@ class _Connection(NamedTuple):
 
     remote_name: str
     before_key: str  # see ``_connected_before``
+    is_certain: bool
     deck_name: str
     deck: dict[str, Any] | None  # None if it has to be created
 
 
 def _plan_connection(
-    col: Any, url: str, title: str, remote_deck: RemoteDeck | None, same_tab: str
+    col: Any,
+    url: str,
+    title: str,
+    remote_deck: RemoteDeck | None,
+    compared: Mapping[str, bool],
 ) -> _Connection:
-    unregister_note_types_of_others(col)
+    _learn_from_marks(col, url)
     remote_name = resolve_remote_name_conflict(url, title)
-    before_key = _connected_before(col, url, remote_deck, same_tab)
+    before_key, is_certain = _connected_before(col, url, remote_deck, compared)
     # Other tabs count as other spreadsheets.
-    key = before_key or get_deck_id(url)
+    key = before_key or tab_key(get_deck_id(url), extract_gid(url))
     deck = None
     if before_key:
         deck = local_deck(col, get_disconnected_decks()[before_key])
@@ -435,7 +570,7 @@ def _plan_connection(
     name = deck["name"] if deck else ""
     if deck is None:
         name, deck = _choose_local_deck(col, remote_name, key, remote_deck)
-    return _Connection(remote_name, before_key, name, deck)
+    return _Connection(remote_name, before_key, is_certain, name, deck)
 
 
 def preview_local_deck(
@@ -443,7 +578,7 @@ def preview_local_deck(
     url: str,
     title: str,
     remote_deck: RemoteDeck | None = None,
-    same_tab: str = "",
+    compared: Mapping[str, bool] = MappingProxyType({}),
 ) -> tuple[str, bool]:
     """
     Tells which local deck ``connect_deck`` would use, without connecting the spreadsheet.
@@ -451,7 +586,7 @@ def preview_local_deck(
     Returns:
         ``(deck_name, already_exists)``
     """
-    plan = _plan_connection(col, url, title, remote_deck, same_tab)
+    plan = _plan_connection(col, url, title, remote_deck, compared)
     return plan.deck_name, plan.deck is not None
 
 
@@ -460,7 +595,7 @@ def connect_deck(
     url: str,
     title: str,
     remote_deck: RemoteDeck | None = None,
-    same_tab: str = "",
+    compared: Mapping[str, bool] = MappingProxyType({}),
     **extra: Any,
 ) -> dict[str, Any]:
     """
@@ -472,14 +607,14 @@ def connect_deck(
     Args:
         title: Name for the remote deck, made unique if another deck has it.
         remote_deck: See ``_can_adopt``.
-        same_tab: See ``_connected_before``.
+        compared: See ``_connected_before``.
         extra: Further fields for ``create_deck_info``.
 
     Returns:
         The stored deck information.
     """
-    key = get_deck_id(url)
-    plan = _plan_connection(col, url, title, remote_deck, same_tab)
+    key, gid = get_deck_id(url), extract_gid(url)
+    plan = _plan_connection(col, url, title, remote_deck, compared)
     # Even if the deck is gone, its note types may have notes in another one.
     before = get_disconnected_decks().get(plan.before_key, {})
     deck_id = int(plan.deck["id"] if plan.deck else col.decks.id(plan.deck_name))
@@ -487,8 +622,12 @@ def connect_deck(
 
     old_name = before.get("remote_deck_name") or plan.remote_name
     kept = {name: before[name] for name in _KEPT if name in before}
+    if plan.before_key:
+        # It may be another tab after all, so the user decides about its notes.
+        kept["deletion_declined"] |= not plan.is_certain
+        move_marks(col, plan.before_key, tab_key(key, gid))
     info = create_deck_info(url, deck_id, deck_name, old_name)
-    info = {**info, "sheet_gid": extract_gid(url), **kept, **extra}
+    info = {**info, "sheet_gid": gid, **kept, **extra}
     add_remote_deck(url, info, plan.before_key)
     link_local_deck(key, deck_id, deck_name)
     if old_name != plan.remote_name:
@@ -535,18 +674,18 @@ def _go_on_with_same_tab(col: Any, deck_key: str, remote_deck: RemoteDeck) -> No
     in the meantime.
     """
     info = get_remote_decks()[deck_key]
-    remembered = get_disconnected_decks()
-    for key in _tabs_in_doubt(deck_key, info["sheet_gid"]):
-        before = remembered[key]
+    url, title = info["remote_deck_url"], info["remote_deck_name"]
+    for key, before in _remembered_tabs(url).items():
+        if (before["sheet_gid"] is None) == (info["sheet_gid"] is None):
+            continue
         notes = _notes_of(col, before)
         if not notes or not _comes_from(col, remote_deck, notes):
             continue
         add_knowledge(before, info)
-        was_declined = before["deletion_declined"] or info.get("deletion_declined")
-        url, title = info["remote_deck_url"], info["remote_deck_name"]
         old_title = before["remote_deck_name"] or title
         kept = {name: before[name] for name in _KEPT}
-        kept |= {"remote_deck_name": old_title, "deletion_declined": bool(was_declined)}
+        # It may be another tab after all, so the user decides about its notes.
+        kept |= {"remote_deck_name": old_title, "deletion_declined": True}
         add_remote_deck(url, {**info, **kept}, key)
         if old_title != title:
             _rename_remote_deck(col, url, title)
@@ -560,7 +699,7 @@ def relink_local_decks(
 ) -> None:
     """
     Makes settings from a backup fit the collection: finds the local decks again, and
-    corrects what version 3.0.3 stored (see ``unregister_note_types_of_others``).
+    corrects the note types (see ``check_note_types``).
 
     A deck that is not found is recreated by the next sync.
 
@@ -569,6 +708,7 @@ def relink_local_decks(
         may_be_mixed: See ``_can_adopt``. A sync knows the content of the spreadsheet, so
             this is only for what cannot wait for it.
     """
+    apply_marks(col)
     keys = keys_by_tab(get_meta())
     for tab, deck_id in certain.items():
         link_local_deck(keys.pop(tab), deck_id, col.decks.name(deck_id))
@@ -586,7 +726,7 @@ def relink_local_decks(
             ):
                 continue
         link_local_deck(key, int(deck["id"]), deck["name"])
-    unregister_note_types_of_others(col)
+    check_note_types(col)
 
 
 def apply_remote_title(col: Any, url: str, title: str | None) -> tuple[str, str] | None:
@@ -674,16 +814,18 @@ class _NotesOfTab(NamedTuple):
     in_place: Counter[int]
 
 
-def unregister_note_types_of_others(col: Any) -> None:
+def check_note_types(col: Any) -> None:
     """
-    Corrects what version 3.0.3 stored. It registered the note types of all cards that were
-    directly in a local deck. But the add-on only puts cards into subdecks, so the user had
-    moved these there, maybe from the deck of another spreadsheet. A synchronization would
-    take them for its own.
+    Corrects which note types and decks belong to which spreadsheets, before anything takes
+    those of another one for its own.
 
-    If a note type belongs to the spreadsheet after all, the synchronization finds that out:
-    its notes have the questions of the rows.
+    First, the marks of the note types tell (see ``apply_marks``). The rest is what version
+    3.0.3 stored. It registered the note types of all cards that were directly in a local
+    deck. But the add-on only puts cards into subdecks, so the user had moved these there,
+    maybe from the deck of another spreadsheet. If a note type belongs to the spreadsheet
+    after all, the synchronization finds that out: its notes have the questions of the rows.
     """
+    apply_marks(col)
     by_tab = _notes_by_tab(col)
     in_place = sum((notes.in_place for notes in by_tab.values()), Counter())
     ids = {naming.nfc(n.name): int(n.id) for n in col.models.all_names_and_ids()}
@@ -696,6 +838,30 @@ def unregister_note_types_of_others(col: Any) -> None:
             unregister_note_types(wrong, deck_key)
 
 
+def apply_marks(col: Any) -> None:
+    """
+    Corrects in the settings which note types and local decks belong to each spreadsheet,
+    connected or not, as far as the marks of the note types tell.
+
+    All that the add-on has put into a deck may be from another spreadsheet: the deck had
+    become empty, and then that one was connected on another computer, whose settings do not
+    know whose deck it is.
+    """
+    marks = register_marked(col)
+    add_on = anki_ops.add_on_note_type_ids(col)
+    by_tab = _notes_by_tab(col)
+    meta = get_meta()
+    for tab, info in decks_by_tab(meta).items():
+        others = marks.of_others(tab)
+        ours = (add_on | {int(i) for i in info["note_types"]}) - others
+        in_place = by_tab[tab].in_place.keys()
+        deck = local_deck(col, info)
+        if deck and in_place & others and not in_place & ours:
+            add_debug_msg(f"'{deck['name']}' belongs to another spreadsheet than {tab}")
+            remove_local_decks(info, {int(deck["id"])})
+    save_meta(meta)
+
+
 def _is_synchronized_here(col: Any, deck_info: dict[str, Any]) -> bool:
     """
     Checks that this version has synchronized a spreadsheet, and not only in another profile
@@ -703,7 +869,7 @@ def _is_synchronized_here(col: Any, deck_info: dict[str, Any]) -> bool:
     """
     deck = local_deck(col, deck_info)
     is_same_profile = deck is not None and deck["id"] == deck_info["local_deck_id"]
-    return is_same_profile and deck_info["newest_note_type"] is not None
+    return is_same_profile and bool(deck_info["note_types_checked"])
 
 
 def _notes_by_tab(col: Any) -> dict[str, _NotesOfTab]:

@@ -224,6 +224,29 @@ class TestSource:
     def test_notes_from_elsewhere(self, sheet, notes):
         assert not sheet.is_source_of(notes)
 
+    @pytest.mark.parametrize(
+        ("notes", "similarity"),
+        [
+            ([("Ana_1", "q"), ("Bia_1", "q"), ("Ana_2", "r"), ("Ana_2_REV", "r")], 1),
+            ([("Ana_1", "{{c1::q}}"), ("Bia_1", "q"), ("Ana_2", "r")], 3 / 4),
+            ([("Ana_1", "q"), ("Ana_1", "other"), ("Ana_3", "q"), ("mine", "")], 1 / 7),
+            ([("Bia_2", "r"), ("Ana_1_REV", "q")], 0),
+            ([], 0),
+        ],
+    )
+    def test_similarity(self, remote_deck, notes, similarity):
+        rows = (
+            ["1", "q", "a", "true", "Ana, Bia"],
+            ["2", "r", "a", "true", "Ana", "x"],
+        )
+        headers = ("ID", "QUESTION", "ANSWER", "SYNC", "STUDENTS", "REVERSE")
+        sheet = remote_deck(*rows, ["", "no id", "", "true", "Ana"], headers=headers)
+
+        assert sheet.similarity(iter(notes)) == similarity
+
+    def test_similarity_of_nothing(self, remote_deck):
+        assert remote_deck().similarity([]) == 0
+
 
 class TestTags:
     def test_every_branch(self):

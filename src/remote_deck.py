@@ -11,8 +11,11 @@ from typing import Any
 
 from . import templates_and_definitions as cols
 from .cloze import clean_cloze_formatting
+from .naming import BASIC
+from .naming import REVERSE
 from .naming import REVERSE_SUFFIX
 from .naming import nfc
+from .naming import note_key
 from .naming import split_key
 from .sheet_url import RemoteDeckError
 from .sheet_url import download_tsv_data
@@ -157,6 +160,25 @@ class RemoteDeck:
             self._has_question(key, question) for (_, question), key in distinct.items()
         ]
         return 0 < len(matches) <= 2 * sum(matches)
+
+    def similarity(self, notes: Iterable[tuple[str, ...]]) -> float:
+        """
+        Tells how well notes fit this spreadsheet, given their ID and QUESTION. That tells
+        its own notes from those of a copy of it, which come from both.
+
+        Returns:
+            From 0, if none fits, to 1, if each row has one per student, and no other is
+            left.
+        """
+        expected = {
+            (note_key(student, row_id(row), kind), comparable(row[cols.question]))
+            for row in self.notes
+            if row_id(row)
+            for student in row_students(row)
+            for kind in ((BASIC, REVERSE) if has_reverse(row) else (BASIC,))
+        }
+        present = {(key, comparable(question)) for key, question in notes}
+        return len(expected & present) / max(1, len(expected | present))
 
     def may_be_key(self, note_id: str) -> bool:
         """

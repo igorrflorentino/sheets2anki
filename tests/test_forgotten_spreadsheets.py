@@ -39,7 +39,8 @@ def studied(rows, reviews):
 def register(connected, note_type_id):
     """Version 3.0.3 did so after a synchronization."""
     name = naming.note_type_name("Biology", "Ana", naming.BASIC)
-    cm.register_note_types(connected.url, {note_type_id: name}, are_new=False)
+    registered = {**connected.info["note_types"], str(note_type_id): name}
+    connected.as_in_303(note_types=registered)
 
 
 @dataclasses.dataclass
@@ -279,7 +280,7 @@ class TestDeckRenamedSince:
         for note in second.notes().values():
             study(note, reviews=2)
         if request.param != "registered":
-            cm.update_deck_info(second.key, unclear_notes={})
+            second.as_in_303()
         if request.param == "lost":
             cm.update_deck_info(second.key, note_types={})
         assert notes_in(col) == studied(SECOND, 2)
@@ -433,7 +434,7 @@ class TestDeckRenamedSince:
         sheet.forget()
         second = self.rename_deck(col, connect, connect("SHEET2"), note_type_id, name)
         if not is_examined:
-            cm.update_deck_info(second.key, unclear_notes={})
+            second.as_in_303()
         for note in [*map(col.get_note, col.find_notes("QUESTION:First*"))]:
             study(note, reviews=1)
 
@@ -462,7 +463,7 @@ class TestDeckRenamedSince:
         for note in second.notes().values():
             study(note, reviews=2)
         if not is_in_backup:  # The note type
-            cm.update_deck_info(second.key, note_types={}, unclear_notes={})
+            second.as_in_303(note_types={})
         old_backup(col, tmp_path / "b.zip")
         second.forget()
         first = connect("SHEET1")
@@ -472,7 +473,7 @@ class TestDeckRenamedSince:
         first.forget()
         second = self.rename_deck(col, connect, connect("SHEET2"), note_type_id, name)
         if not is_examined:
-            cm.update_deck_info(second.key, unclear_notes={})
+            second.as_in_303()
 
         assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 5
 
@@ -491,17 +492,10 @@ class TestItsDeckWasTakenOver:
     deck and its note type, and replaced its notes.
     """
 
-    @staticmethod
-    def as_in_303(connected, **info):
-        """No synchronization of this version has looked at the notes yet."""
-        cm.update_deck_info(
-            connected.key, unclear_notes={}, newest_note_type=None, **info
-        )
-
     @pytest.fixture(params=["created", "overwritten"])
     def second(self, request, col, sheet, connect, study, tmp_path):
         [note_type_id] = sheet.info["note_types"]
-        self.as_in_303(sheet)
+        sheet.as_in_303()
         old_backup(col, tmp_path / "b.zip")
         notes = sheet.notes()
         sheet.forget()
@@ -529,9 +523,9 @@ class TestItsDeckWasTakenOver:
         # Regression: those with an ID that the first one has, too, were lost. And then
         # nothing was restored, because the notes that stayed seemed to be lost.
         if state == "lost":
-            self.as_in_303(second, note_types={})
+            second.as_in_303(note_types={})
         elif state == "registered":
-            self.as_in_303(second)
+            second.as_in_303()
         if is_connected_again:
             connect("SHEET1")
 
@@ -560,7 +554,7 @@ class TestItsDeckWasTakenOver:
         is_connected_again,
         is_synchronized,
     ):
-        self.as_in_303(second, note_types={})
+        second.as_in_303(note_types={})
         if is_connected_again:
             connect("SHEET1")
         path = bs.restore_backup(tmp_path / "b.zip").safety_backup
@@ -660,7 +654,7 @@ def test_the_backup_has_other_notes_of_the_second_one(
     assert second.sync(*clozes).created == 5
     for note_id in col.find_notes("QUESTION:*Cloze*"):
         study(col.get_note(note_id), reviews=2)
-    cm.update_deck_info(second.key, note_types={}, unclear_notes={})
+    second.as_in_303(note_types={})
     old_backup(col, tmp_path / "b.zip")
     in_backup = notes_in(col)
     col.remove_notes(first)
@@ -749,7 +743,7 @@ class TestTheirOwnNotes:
     def path(self, col, sheet, tmp_path):
         """A backup from such a time. Then, the note type was registered again."""
         [note_type_id] = sheet.info["note_types"]
-        cm.update_deck_info(sheet.key, note_types={}, unclear_notes={})
+        sheet.as_in_303(note_types={})
         old_backup(col, tmp_path / "b.zip")
         register(sheet, note_type_id)
         return tmp_path / "b.zip"
@@ -782,7 +776,7 @@ class TestTheirOwnNotes:
         sheet = connect("SHEET1")
         sheet.sync(*FIRST[:count])
         [note_type_id] = sheet.info["note_types"]
-        cm.update_deck_info(sheet.key, note_types={}, unclear_notes={})
+        sheet.as_in_303(note_types={})
         old_backup(col, tmp_path / "b.zip")
         register(sheet, note_type_id)
         sheet.sync(*self.CORRECTED[:corrected], *FIRST[corrected:count])

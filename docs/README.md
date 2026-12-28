@@ -149,6 +149,8 @@ Each module starts with a docstring that says what it does and which rules it fo
 - **`decks.py`** — the local deck of a spreadsheet: connecting, finding, renaming.
 - **`note_types.py`** — the note types of a deck: creating, finding, renaming, and updating
   their templates.
+- **`note_type_marks.py`** — the marks in the note types that tell for which spreadsheet each
+  was made.
 - **`naming.py`** — builds and parses the names of note types, options groups and decks, and
   the keys of the notes.
 - **`deck_options.py`**, **`options_groups.py`** — which options group (preset) each deck
@@ -216,8 +218,8 @@ For a new dialog:
    that on. Declining ends the sync, and changes nothing.
 2. **Back up**, if automatic backups are on. If that fails, the user decides whether to go
    on.
-3. **Prepare:** correct which note types belong to which spreadsheet, if version 3.0.3
-   stored that, update the card templates, and remove the data from step 1.
+3. **Prepare:** correct which decks and note types belong to which spreadsheet, update the
+   card templates, and remove the data from step 1.
 4. **For each deck:**
    1. The Image Processor turns new images into links, if it is on.
    2. The **edit URL** becomes a TSV export URL (`.../export?format=tsv`), and is downloaded
@@ -257,23 +259,31 @@ history:
   `unclear_notes`: all other notes stay ours, wherever the user moves them.
 - **If a question gets its first cloze**, or loses its last one, the existing note changes
   its type. It is not created again.
-- **A name is no proof.** A deck or note type that has the right name, but is not registered,
-  is only taken over if its notes come from the spreadsheet: at least half of them must have
-  an ID and a question that are in it (`RemoteDeck.is_source_of()`). This is judged for each
-  student. Notes that seem to come from another spreadsheet stay as they are, the rows get
-  notes of their own, and the user is told.
+- **The note types have marks.** Each computer has settings of its own, and they may get
+  lost, but AnkiWeb gives all of them the same collection. So the add-on also stores in its
+  note types for which spreadsheet, tab, student and kind each was made
+  (`note_type_marks.py`). That comes before everything that the settings, the names and the
+  questions tell, and corrects the settings before each sync (`decks.apply_marks()`). A
+  note type that version 3.0.3 made gets its mark after the first sync, if all of its notes
+  are from the spreadsheet. Backups contain the marks, too: a mark that a note type only got
+  later says nothing about the notes that a restore brings back.
+- **A link may not name its tab.** Then it leads to the first one, maybe the same that another
+  link names. When the user connects such a spreadsheet, both are downloaded
+  (`decks.tabs_in_doubt()`). If they have the same rows, they are the same tab, and it goes on
+  with its deck. If not, it gets a deck of its own.
+- **A name is no proof.** A deck or note type with the right name that is neither registered
+  nor marked is only taken over if its notes come from the spreadsheet: at least half of them
+  must have an ID and a question that are in it (`RemoteDeck.is_source_of()`). This is judged
+  for each student. Notes that seem to come from another spreadsheet stay as they are, the
+  rows get notes of their own, and the user is told.
 - **What version 3.0.3 registered is no proof, either.** After every sync, it registered the
   note types of all cards directly in the local deck. But the add-on only puts cards into
   subdecks, five levels below, so these are cards that the user moved there, maybe from the
-  deck of another spreadsheet. Before anything relies on them (a sync, a restore, or
-  connecting a spreadsheet), `decks.unregister_note_types_of_others()` forgets these note
-  types. After that, the questions tell whose the notes are. A spreadsheet that it connected,
-  but never synchronized, only has its deck because of the title. So the next sync looks for
-  the right one.
-- **Each computer has settings of its own**, but AnkiWeb gives them the same notes. A note
-  type that is newer than the last sync here (`newest_note_type`), and not registered, was
-  made by the add-on on another computer. So its notes go on even if most of their questions
-  were corrected since then.
+  deck of another spreadsheet. Before anything relies on them (a sync, a restore, connecting
+  or disconnecting a spreadsheet), `decks.check_note_types()` forgets these note types. Then,
+  the questions tell whose the notes are. A spreadsheet that it connected, but never
+  synchronized, only has its deck because of the title. So the next sync looks for the right
+  one.
 
 ### Protection against mass deletion
 
@@ -283,6 +293,10 @@ history:
   more than 2, the add-on asks first (`note_sync.is_mass_deletion()`). After a "no", it asks
   before every deletion in this deck until there is nothing left to delete. This is stored
   as `deletion_declined`.
+- It also asks if the notes may be those of another spreadsheet, or a copy that the user made
+  of a note: if a sync wants to delete notes whose note type this version has not examined
+  before, if a tab only got its deck because of the questions, or if several notes with one ID
+  have different questions.
 - A page that is not a TSV export with the required columns is an error, not an empty deck.
 
 ## Column model & note keying

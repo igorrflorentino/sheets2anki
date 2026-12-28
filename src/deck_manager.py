@@ -19,6 +19,7 @@ from .config_manager import get_deck_info
 from .config_manager import get_remote_decks
 from .debug import add_debug_message
 from .deck_options import cleanup_orphaned_deck_option_groups
+from .decks import check_note_types
 from .decks import connect_deck
 from .decks import current_name
 from .decks import own_area
@@ -84,6 +85,8 @@ class _IncompleteDeletionError(Exception):
 
 def removeRemoteDeck() -> None:
     """Lets the user disconnect decks, and either keep or delete their local data."""
+    # On another computer, one of the decks may have become that of another spreadsheet.
+    check_note_types(mw.col)
     confirmed, urls, delete_local_data = show_disconnect_dialog(mw)
     if not confirmed or not urls:
         return

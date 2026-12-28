@@ -39,6 +39,8 @@ from .decks import existing_local_decks
 from .decks import local_deck_ids
 from .decks import relink_local_decks
 from .note_sync import FEW_NOTES
+from .note_type_marks import Mark
+from .note_type_marks import remove_later_marks
 from .note_types import known_students
 from .note_types import note_type_kinds
 from .note_types import note_type_owners
@@ -692,6 +694,7 @@ def _replace_everything(
     col: Any,
     plan: _Plan,
     tabs: dict[str, str | None],
+    marks: dict[str, Mark],
     package: str,
     kept: _Kept,
     merge_note_types: bool,
@@ -700,7 +703,7 @@ def _replace_everything(
     Replaces decks and settings. Only complete if nothing is raised.
 
     Args:
-        tabs: See ``replace_decks``.
+        tabs, marks: See ``replace_decks``.
         package: Path of the Anki package in the backup.
         merge_note_types: See ``_import_decks``.
 
@@ -728,8 +731,10 @@ def _replace_everything(
     _look_for_same_tab(col, plan, found)
 
     stored = _with_added_note_types(col, plan.stored)
+    returned = _by_note_type(col, in_package)
+    remove_later_marks(col, map(int, returned), marks)
     restore_meta(settings_to_restore(plan.present, stored, with_decks=True))
-    _settle_notes(col, stored, in_package)
+    _settle_notes(stored, returned)
     relink_local_decks(col, found)
     # Those that were renamed since the backup are empty now.
     left = [deck_id for deck_id in plan.decks if anki_ops.own_deck(col, deck_id)]
@@ -764,15 +769,23 @@ def _with_added_note_types(col: Any, stored: dict[str, Any]) -> dict[str, Any]:
     return stored
 
 
-def _settle_notes(col: Any, stored: dict[str, Any], in_package: set[int]) -> None:
+def _by_note_type(col: Any, note_ids: Container[int]) -> dict[str, set[int]]:
+    found = defaultdict(set)
+    for note_id, note_type_id in col.db.execute("select id, mid from notes"):
+        if note_id in note_ids:
+            found[str(note_type_id)].add(note_id)
+    return found
+
+
+def _settle_notes(stored: dict[str, Any], returned: dict[str, set[int]]) -> None:
     """
     Makes notes certain that the backup has as those of a tab. What the present settings
     say of them may be about other notes, which had the same ids.
+
+    Args:
+        stored: See ``_with_added_note_types``.
+        returned: The notes in the package, by note type.
     """
-    returned = defaultdict(set)
-    for note_id, note_type_id in col.db.execute("select id, mid from notes"):
-        if note_id in in_package:
-            returned[str(note_type_id)].add(note_id)
     meta, then = get_meta(), decks_by_tab(stored)
     for tab, info in decks_by_tab(meta).items():
         if tab in then:
@@ -1045,6 +1058,7 @@ def replace_decks(
     col: Any,
     stored: dict[str, Any],
     tabs: dict[str, str | None],
+    marks: dict[str, Mark],
     created: float | None,
     package: str,
 ) -> int:
@@ -1060,6 +1074,7 @@ def replace_decks(
             (see ``backup_settings.learn_decks``).
         tabs: Which tab of each spreadsheet was connected, by deck key. ``stored`` may
             have another one that turned out to be the same (see ``with_present_tabs``).
+        marks: What the note types were made for, by id (see ``note_type_marks``).
         created: When the backup was made.
         package: Path of the Anki package in the backup.
 
@@ -1080,6 +1095,7 @@ def replace_decks(
                         col,
                         plan,
                         tabs,
+                        marks,
                         package,
                         kept,
                         merge,
@@ -1101,7 +1117,7 @@ def replace_decks(
         unite_tabs(present, e.old, e.new)
         restore_meta(present)
         stored = with_other_tab(stored, e.old, e.new)
-        return replace_decks(col, stored, tabs, created, package)
+        return replace_decks(col, stored, tabs, marks, created, package)
     finally:
         # "Undo" would only bring back the decks, without the settings they belong to.
         anki_ops.forget_undo_history(col)

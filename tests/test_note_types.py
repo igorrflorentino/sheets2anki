@@ -12,6 +12,9 @@ from src import naming
 from src import note_types
 from src import templates_and_definitions as cols
 from src.naming import parse_note_type_name
+from src.note_type_marks import Marks
+from src.note_type_marks import put_mark
+from tests.conftest import without_marks
 
 DECK = "Biology"
 
@@ -71,6 +74,22 @@ class TestNames:
     )
     def test_what_those_of_one_spreadsheet_have_in_common(self, name, expected):
         assert naming.series_of(f"Sheets2Anki - {name}", "Biology") == expected
+
+    @pytest.mark.parametrize(
+        ("name", "student", "expected"),
+        [
+            ("Sheets2Anki - Biology - Ana - Basic", "Ana", "Biology"),
+            ("Sheets2Anki - Biology #conflict2 - Ana - Basic+", "Ana", "Biology"),
+            ("Sheets2Anki - Bio - Ana - Ana - Basic-0a1b2", "Ana", "Bio - Ana"),
+            ("Sheets2Anki - Biology - Ana - Silva - Basic", "Ana - Silva", "Biology"),
+            ("Sheets2Anki - Biology - Ana - Basic", "Bia", None),
+            ("Sheets2Anki - Biology - Ana - Cloze", "Ana", None),
+            ("Biology - Ana - Basic", "Ana", None),
+            ("My favorite", "Ana", None),
+        ],
+    )
+    def test_the_title_in_it(self, name, student, expected):
+        assert naming.title_in(name, student, "Basic") == expected
 
     @pytest.mark.parametrize("name", ["José", " JOSÉ ", "Jose\u0301"])
     def test_spellings_of_the_same_name(self, name):
@@ -289,6 +308,20 @@ class TestDeckNoteTypes:
 
         assert [found.series_of(i) for i in sorted(one | two)] == [one, one, two, two]
 
+    @pytest.mark.parametrize("tab", ["S1#7", "S2#"])
+    def test_an_empty_one_that_is_marked_for_another_tab(self, col, connect, tab):
+        """That one may get notes again, and would take those of this one for its own."""
+        deck = connect("S1")
+        # Another computer made it since. The settings of this one do not know it.
+        name = naming.note_type_name(DECK, "Ana", "Basic")
+        empty = note_types.create_model(col, name, "Basic")["id"]
+        put_mark(col, empty, tab, "Ana", "Basic")
+
+        created = self.types(col, deck).get("Ana", "Basic")
+
+        assert created["id"] != empty
+        assert Marks(col).of(tab).keys() == {empty}
+
     def test_types_of_another_spreadsheet_are_not(self, col, connect, lost, add_notes):
         deck = connect()
         add_notes(lost["Ana", "Basic"], 1)
@@ -327,16 +360,19 @@ class TestDeckNoteTypes:
 
         assert self.types(col, deck).registered == {renamed["id"], copy["id"]}
 
-    def test_types_of_other_decks_are_told_apart(self, col, connect):
+    @pytest.mark.parametrize("has_marks", [True, False])
+    def test_types_of_other_decks_are_told_apart(self, col, connect, has_marks):
         first, second = connect("S1", "One"), connect("S2", "Two")
         mine = self.types(col, first).get("Ana", "Basic")["id"]
         shared = self.types(col, first).get("Bia", "Basic")["id"]
         other = self.types(col, second).get("Ana", "Basic")["id"]
         cm.register_note_types(second.url, {shared: "x"})
+        if not has_marks:
+            without_marks(col)
 
         types = self.types(col, first)
         assert types.registered == {mine, shared}
-        assert types.exclusive == {mine}
+        assert types.exclusive == ({mine, shared} if has_marks else {mine})
         assert types.foreign == {other}
 
         cm.disconnect_deck(second.url)

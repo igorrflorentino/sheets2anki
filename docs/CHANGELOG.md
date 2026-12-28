@@ -21,6 +21,8 @@ review history, and introduces automatic checks for every change to the code.
   | Configure Timer | `Ctrl+Shift+I` | `Ctrl+Shift+E` |
   | Configure Image Processor | `Ctrl+Shift+P` | `Ctrl+Shift+M` |
 
+- **If you use several computers, update the add-on on all of them.** They share your notes
+  through AnkiWeb, and earlier versions treat them as described below.
 - **Backups of earlier versions contain your API keys** as plain text. By default, they are in
   `Documents/Sheets2Anki/AutoBackups`. Delete those you do not need, and do not give them to
   others.
@@ -51,8 +53,9 @@ review history, and introduces automatic checks for every change to the code.
 - A damaged `meta.json` was treated like an empty one, and overwritten: all connected decks and
   settings were lost. Writing it is atomic now, there is a copy of the last good version, and a
   damaged file is never overwritten.
-- **New:** the add-on asks before a sync deletes a large part of a deck. A sheet without any
-  valid row deletes nothing.
+- **New:** the add-on asks before a sync deletes a large part of a deck, or notes that may be
+  those of another spreadsheet. The latter is the case when it deletes notes of an earlier
+  version for the first time. A sheet without any valid row deletes nothing.
 
 ### 🧠 Review history that was reset
 In these cases, notes were deleted and created again, and all their cards were new:
@@ -148,6 +151,14 @@ In these cases, notes were deleted and created again, and all their cards were n
   tab with other rows, it gets a deck of its own, and you can go back to the first one.
 - Two spreadsheets with the same title, such as those of two years, no longer share anything:
   each has its own deck and note types, and in the mode "individual" its own options.
+- The add-on also remembers in its note types for which spreadsheet, tab and student it made
+  them. So it finds the right deck and notes on your other computers and after a new
+  installation, even if the title or most of the questions changed. The link of the
+  spreadsheet is not stored there, in case you share your deck.
+- If you add a link that may lead to a tab you had connected before, the add-on compares the
+  two. If they have the same rows, it continues with the same deck.
+- A note whose type you changed in Anki to another one of the add-on gets its type back, and
+  keeps its review history.
 - If the automatic backup fails, the add-on asks whether to go on. If you decline to delete the
   data of a disabled student, the sync ends without changes.
 - If you say no to a large deletion, all notes stay, and the add-on asks before every deletion

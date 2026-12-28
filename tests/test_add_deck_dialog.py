@@ -14,6 +14,7 @@ from PyQt6.QtTest import QTest
 from src import config_manager as cm
 from src.compat import DialogAccepted
 from src.sheet_url import RemoteDeckError
+from src.sync import syncDecks
 from src.ui import add_deck_dialog
 from src.ui.add_deck_dialog import AddDeckDialog
 from src.ui.add_deck_dialog import show_add_deck_dialog
@@ -217,10 +218,71 @@ class TestPreview:
         if is_deleted:
             tsv = "\n".join("\t".join(row) for row in (HEADERS, *self.CORRECTED))
             web.respond(web.response(tsv, "text/tab-separated-values"))
+            web.respond(web.response("<title>Biology - Google</title>", "text/html"))
             web.respond(web.response("<html>Error</html>", "text/html"))
         enter(dialog, content)
         assert "validated" in dialog.status_label.text()
         assert dialog.name_preview.text() == "Sheets2Anki::Biology_2"
+
+    @pytest.mark.parametrize("is_known", [True, False])
+    @pytest.mark.parametrize(
+        "original, goes_on",
+        [("corrected", False), ("the same", True), ("deleted", True)],
+    )
+    def test_a_copy_of_a_tab(
+        self, col, students, dialog, web, disconnected, original, goes_on, is_known
+    ):
+        """
+        If the user replaces a spreadsheet with a file, its tabs get other numbers. That
+        does not look different from a copy of a tab, unless the original still exists.
+        """
+        # Regression: the copy got the deck of the original, and deleted notes there.
+        students()
+        deck_id = disconnected("7")
+        [first, second] = ROWS[:2]
+        corrected = [*first[:2], "corrected", *first[3:]]
+        rows = [corrected if original == "corrected" else first, second]
+        if original != "deleted":
+            web.sheet("S1", [HEADERS, *rows], gid="7")
+        url = web.sheet("S1", [HEADERS, *ROWS[:2]], title="Biology", gid="8")
+        if not is_known:
+            # On another computer, only the note types tell that there is another tab.
+            cm.save_meta(cm.complete_meta({}))
+            students()
+
+        enter(dialog, url.replace("?usp=sharing", "#gid=8"))
+        dialog.add_button.click()
+
+        info = cm.get_remote_decks()["S1"]
+        assert (info["local_deck_id"] == deck_id) == goes_on
+        assert {*cm.get_disconnected_decks()} == (set() if goes_on else {"S1#7"})
+        notes = {*col.find_notes("")}
+        [result] = syncDecks().deck_results
+        assert (result.stats.created, result.stats.deleted) == (0 if goes_on else 1, 0)
+        assert notes <= {*col.find_notes("")}
+        assert syncDecks().deck_results[0].stats.unchanged == 1
+
+    def test_the_settings_were_lost(self, col, dialog, web, connect, remote_deck):
+        """The note types tell which tabs there are, and the title they had."""
+        deck_ids = {}
+        for gid in ("7", "8"):
+            row = ["1", f"tab {gid}", "a", "true", ""]
+            deck = connect("S1", "Biology", gid, remote_deck(row))
+            deck.sync(row)
+            deck_ids[gid] = deck.deck_id
+            col.decks.rename(deck.deck_id, f"Mine::{gid}")
+            cm.save_meta(cm.complete_meta({}))
+        web.sheet("S1", [HEADERS, ["1", "corrected", "a", "true", ""]], gid="7")
+
+        enter(dialog, web.url("S1").replace("?usp=sharing", "#gid=7"))
+
+        assert dialog.name_preview.text() == "Mine::7"
+        assert dialog.name_label.text() == "Continues with your existing deck:"
+        known = cm.get_disconnected_decks()
+        assert {key: info["local_deck_id"] for key, info in known.items()} == {
+            f"S1#{gid}": deck_id for gid, deck_id in deck_ids.items()
+        }
+        assert {info["remote_deck_name"] for info in known.values()} == {"Biology"}
 
     def test_the_other_link_without_any_row(self, dialog, web, disconnected):
         """Two empty tabs do not have the same content."""

@@ -9,6 +9,9 @@ from src.deck_options import apply_automatic_deck_options_system
 from src.decks import connect_deck
 from src.decks import ensure_local_deck
 from src.decks import get_subdeck_name
+from src.note_type_marks import Marks
+from src.note_type_marks import remove_later_marks
+from tests.conftest import without_marks
 
 pytestmark = pytest.mark.integration
 
@@ -116,6 +119,17 @@ class TestReconnecting:
         assert again.info["local_deck_name"] == "My name"
         assert again.sync(ROW).unchanged == 1
         assert col.get_card(card.id).ivl == 30
+
+    def test_an_older_version_connected_it(self, connect):
+        deck = connect()
+        deck.sync(ROW)
+        deck.as_in_303()
+        cm.disconnect_deck(deck.url)
+
+        again = connect()
+
+        assert again.sync(ROW).unchanged == 1
+        assert again.info["deletion_declined"] is False
 
     def test_the_spreadsheet_was_renamed_meanwhile(self, col, connect, study):
         deck = connect()
@@ -316,21 +330,55 @@ class TestReconnecting:
         assert found[:2] == [(first, count, 0), (second, count, 0)]
         assert found[2:] == [(first, 0, count), (second, 0, count)]
 
-    def test_the_other_link_of_the_first_tab(self, connect, remote_deck):
-        """One names it, the other one does not. Only what is in the tabs tells."""
-        links = {}
+    def test_tabs_that_may_be_the_same(self, col, connect, remote_deck):
+        """
+        One link of the first tab names it, the other one does not. And a tab with the same
+        rows may be a copy, or the same one with a new number. What is in them now tells.
+        """
+        content = {gid: remote_deck(*rows(f"tab {gid}")) for gid in ("7", None, "9")}
         for gid in ("7", None):
-            deck = connect("S1", gid=gid, content=remote_deck(*rows(f"tab {gid}")))
+            deck = connect("S1", gid=gid, content=content[gid])
             deck.sync(*rows(f"tab {gid}"))
             cm.disconnect_deck(deck.url)
-            links[gid] = deck.url
+        link = deck.url
 
-        assert decks.tabs_in_doubt(links["7"]) == {}
-        assert decks.tabs_in_doubt(links[None]) == {}
-        assert decks.tabs_in_doubt(f"{links[None]}#gid=0") == {"S1#": None}
-        assert decks.tabs_in_doubt(links[None].replace("S1", "S2")) == {}
+        def in_doubt(url, gid):
+            return decks.tabs_in_doubt(col, url, content[gid])
+
+        assert in_doubt(f"{link}#gid=7", None) == {}  # They were connected before.
+        assert in_doubt(link, "7") == {}
+        assert in_doubt(f"{link}#gid=8", "9") == {"S1#": None}
+        assert in_doubt(f"{link}#gid=8", "7") == {"S1#": None, "S1#7": "7"}
+        assert in_doubt(link.replace("S1", "S2"), "7") == {}
+        without_marks(col)
         cm.forget_deck("S1#")
-        assert decks.tabs_in_doubt(links[None]) == {"S1#7": "7"}
+        assert in_doubt(link, "9") == {"S1#7": "7"}
+        assert in_doubt(f"{link}#gid=8", "9") == {}
+        assert decks.tabs_in_doubt(col, link, remote_deck()) == {}
+
+    @pytest.mark.parametrize("is_the_same", [False, True])
+    def test_the_first_deletion_after_another_tab(
+        self, connect, remote_deck, is_the_same
+    ):
+        """
+        The user is asked if only the questions tell that it is the one from before. If both
+        have the same content now, that is certain.
+        """
+        rows_there = rows("DNA")
+        content = remote_deck(*rows_there)
+        first = connect("S1", gid="7", content=content)
+        first.sync(*rows_there)
+        deck_id = first.deck_id
+        cm.disconnect_deck(first.url)
+        compared = {"S1#7": True} if is_the_same else {}
+
+        deck = connect("S1", gid="8", content=content, compared=compared)
+
+        assert deck.deck_id == deck_id
+        asked = []
+        stats = deck.sync(*rows_there[1:], confirm_deletion=lambda *a: asked.append(a))
+        assert (stats.unchanged, stats.deleted) == (4, int(is_the_same))
+        assert asked == ([] if is_the_same else [("Sheets2Anki::Biology", 1, 5, [])])
 
     def test_two_tabs_that_were_put_together(self, connect, remote_deck):
         """The new one goes on with the one that has most of its notes."""
@@ -412,11 +460,16 @@ class TestNewComputer:
 
         return connect_and_sync
 
-    @pytest.fixture
-    def forget_settings(self, students):
+    @pytest.fixture(params=["3.0.3", "this version"])
+    def forget_settings(self, col, students, request):
+        """Forgets them after one of these versions has made the notes."""
+
         def forget():
+            enabled = cm.get_enabled_students()
             cm.save_meta(cm.complete_meta({}))
-            students("Ana")
+            students(*enabled)
+            if request.param == "3.0.3":
+                without_marks(col)
 
         return forget
 
@@ -461,6 +514,51 @@ class TestNewComputer:
 
         assert self.notes(col) == before
         assert not col.schema_changed()
+
+    # What the copy has instead of the rows of the original
+    COPIES = {
+        "a few": rows("question", 4),
+        "less": rows("question", 8),
+        "more": rows("question", 10) + [["x", "new", "a", "true", "Ana"]],
+        "corrected": rows("new", 1) + rows("question", 10)[1:],
+        "another student": [[*row[:4], "Ana, Bia"] for row in rows("question", 8)],
+        "half": rows("question", 5)
+        + [[f"x{n}", "q", "", "true", "Ana"] for n in range(5)],
+    }
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("renamed", [(), (0,), (1,), (0, 1)])
+    @pytest.mark.parametrize("copy", COPIES)
+    def test_a_copy_of_the_spreadsheet(
+        self, col, students, use, forget_settings, copy, renamed, order
+    ):
+        # Regression: the one that was connected first got the deck with the name that the
+        # add-on gave it, or else the larger one, although the other one had its rows.
+        students("Ana", "Bia")
+        contents = [rows("question", 10), self.COPIES[copy]]
+        decks = [use(f"S{n}", None, contents[n]).deck_id for n in (0, 1)]
+        for number in renamed:
+            col.decks.rename(decks[number], f"Mine {number}")
+        before = {note_id: note[:2] for note_id, note in self.notes(col).items()}
+        forget_settings()
+
+        found = {n: use(f"S{n}", None, contents[n]).deck_id for n in order}
+
+        assert [found[0], found[1]] == decks
+        after = {note_id: note[:2] for note_id, note in self.notes(col).items()}
+        assert after == before
+
+    @pytest.mark.parametrize("student", ["Ana & Bia", "A: 1/2", "x::y", "É?"])
+    def test_a_name_that_is_no_level_of_a_deck(
+        self, col, students, use, forget_settings, student
+    ):
+        students(student)
+        content = [[*row[:4], student] for row in rows("question")]
+        deck_id = use("S1", None, content).deck_id
+        col.decks.rename(deck_id, "Mine")
+        forget_settings()
+
+        assert use("S1", None, content).deck_id == deck_id
 
     @pytest.mark.parametrize("change", ["renamed", "own card"])
     @pytest.mark.parametrize("corrected", [0, 2, 4])
@@ -552,6 +650,79 @@ class TestNewComputer:
 
         assert deck_name(col, deck) == "Sheets2Anki::Biology"
         assert self.notes(col) == before
+
+    @pytest.mark.parametrize(
+        "count, is_subdeck, is_adopted",
+        [(4, True, True), (5, True, False), (5, False, True)],
+    )
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Biology", "Mine"])
+    def test_a_deck_with_notes_of_another_one(
+        self, col, students, use, name, count, is_subdeck, is_adopted
+    ):
+        """
+        The user moved a subdeck of that one there. If the deck has as many notes of both,
+        neither gets it, and the notes stay where they are.
+        """
+        contents = {"S1": rows("first"), "S2": rows("second")}
+        before = {key: use(key, None, rows) for key, rows in contents.items()}
+        cards = [note.card_ids()[0] for note in before["S2"].notes().values()]
+        own_id = before["S1"].deck_id
+        col.decks.rename(own_id, name)
+        moved_to = get_subdeck_name(name, {}, "Ana") if is_subdeck else name
+        col.set_deck(cards[:count], col.decks.id(moved_to))
+        notes = self.notes(col)
+        cm.save_meta(cm.complete_meta({}))
+        students("Ana")
+
+        after = {key: use(key, None, rows).deck_id for key, rows in contents.items()}
+
+        assert (after["S1"] == own_id) == is_adopted
+        assert after["S2"] != own_id
+        assert self.notes(col) == notes
+
+    def test_a_copy_does_not_get_a_deck_without_subdecks(self, col, students, use):
+        """The user put all cards of the original into the deck itself."""
+        content = rows("question")
+        deck_id = use("S1", None, content).deck_id
+        col.set_deck(col.find_cards(""), deck_id)
+        before = self.notes(col)
+        cm.save_meta(cm.complete_meta({}))
+        students("Ana")
+
+        assert use("S2", None, content).deck_id != deck_id
+
+        assert len(self.notes(col)) == 2 * len(content)
+        assert self.notes(col).items() >= before.items()
+
+    @pytest.mark.parametrize("are_renamed", [False, True])
+    @pytest.mark.parametrize("is_deleted", [False, True])
+    def test_what_the_marks_tell_about_other_tabs(
+        self, col, use, forget_settings, remote_deck, are_renamed, is_deleted
+    ):
+        content = rows("question")
+        deck = use("S1", "7", content)
+        deck_id = deck.deck_id
+        [note_type_id] = map(int, deck.info["note_types"])
+        if are_renamed:
+            note_type = {**col.models.get(note_type_id), "name": "My favorite"}
+            col.models.update_dict(note_type)
+        if is_deleted:
+            cards = col.find_cards("")
+            col.set_deck(cards, col.decks.id("Mine"))
+            col.decks.remove([deck_id])
+        forget_settings()
+        is_marked = bool(Marks(col).of("S1#7"))
+
+        found = decks.tabs_in_doubt(
+            col, deck.url.replace("gid=7", "gid=8"), remote_deck(*content)
+        )
+
+        assert found == ({"S1#7": "7"} if is_marked else {})
+        for info in cm.get_disconnected_decks().values():
+            title = "Spreadsheet S1" if are_renamed else "Biology"
+            assert info["remote_deck_name"] == title
+            assert info["local_deck_id"] == (None if is_deleted else deck_id)
+            assert {*info["note_types"]} == {str(note_type_id)}
 
 
 def deck_id_of(info):
@@ -671,19 +842,13 @@ class TestTheSameTabWithAnotherLink:
         assert deck.sync(ROW).unchanged == 1
         assert col.get_note(note_id).cards()[0].ivl == 30
 
-    @pytest.mark.parametrize(
-        "before, now", [(True, False), (False, True), (False, False)]
-    )
-    def test_a_refused_deletion(self, col, restore, remote_deck, before, now):
+    def test_the_first_deletion_needs_consent(self, col, restore, remote_deck):
+        """It may be another tab after all, with some of the same rows."""
         deck, _ = restore(None, "0")
-        meta = cm.get_meta()
-        meta["disconnected_decks"]["S1#"]["deletion_declined"] = before
-        meta["decks"]["S1"]["deletion_declined"] = now
-        cm.save_meta(meta)
 
-        ensure_local_deck(col, deck.key, remote_deck(ROW))
+        ensure_local_deck(col, deck.key, remote_deck(ROW, OTHER_ROW))
 
-        assert deck.info["deletion_declined"] is (before or now)
+        assert deck.info["deletion_declined"] is True
 
     def test_it_has_a_deck_already(self, col, restore, remote_deck):
         deck, _ = restore(None, "0")
@@ -752,14 +917,22 @@ class TestLinksOfARestoredBackup:
 
         assert self.candidates() == {"S1#": [77], "S2": [deck_id, 77]}
 
-    def test_two_with_the_same_deck(self, col, two):
+    @pytest.mark.parametrize("has_marks", [True, False])
+    def test_two_with_the_same_deck(self, col, two, has_marks):
+        """The note types may tell whose it is. If not, the connected one gets it."""
         # Regression: both kept it. Each of them overwrote the notes of the other.
         first_id, second = two
+        second_id = second.deck_id
+        if not has_marks:
+            without_marks(col)
         self.change_all(local_deck_id=first_id)
 
         decks.relink_local_decks(col)
 
-        assert self.candidates() == {"S1#": [], "S2": [first_id]}
+        expected = {"S1#": [], "S2": [first_id]}
+        if has_marks:
+            expected = {"S1#": [first_id], "S2": [second_id]}
+        assert self.candidates() == expected
 
     def test_what_is_certain(self, col, two):
         """The other one does not get the deck, although its settings say so."""
@@ -774,14 +947,20 @@ class TestLinksOfARestoredBackup:
         assert info["local_deck_name"] == "Sheets2Anki::Physics"
 
     @pytest.mark.parametrize("may_be_mixed", [False, True])
-    def test_a_deck_with_cards_of_the_user(self, col, two, add_basic, may_be_mixed):
+    @pytest.mark.parametrize("has_marks", [False, True])
+    def test_a_deck_with_cards_of_the_user(
+        self, col, two, add_basic, has_marks, may_be_mixed
+    ):
         first_id, _ = two
+        if not has_marks:
+            without_marks(col)
         add_basic("Sheets2Anki::Biology")
         self.change_all(local_deck_id=77)
 
         decks.relink_local_decks(col, may_be_mixed=may_be_mixed)
 
-        assert (first_id in self.candidates()["S1#"]) is may_be_mixed
+        is_found = first_id in self.candidates()["S1#"]
+        assert is_found is (has_marks or may_be_mixed)
 
     def test_a_deck_with_nothing_else_is_not_mixed(self, col, two, add_basic):
         first_id, _ = two
@@ -1210,6 +1389,64 @@ class TestRenamedSpreadsheet:
         assert ensure_local_deck(col, deck.key)[1] == "Sheets2Anki::Bio 2"
 
 
+class TestDeckOfAnotherOne:
+    """
+    A deck was empty, so another spreadsheet got it on another computer. The settings of this
+    one do not know that, but the marks of the note types tell.
+    """
+
+    IN_PLACE = get_subdeck_name("Sheets2Anki::Biology", {}, "Ana")
+
+    @pytest.fixture
+    def biology(self, connect):
+        """The spreadsheet that had the deck, with one note."""
+        deck = connect("S1")
+        deck.sync(ROW)
+        return deck
+
+    def move_others(self, col, connect, deck_name):
+        """Moves the notes of the other one into the deck."""
+        physics = connect("S2", "Physics")
+        physics.sync(ROW)
+        col.set_deck(physics.notes()["Ana_1"].card_ids(), col.decks.id(deck_name))
+
+    def test_it_only_has_the_others_notes(self, col, connect, biology):
+        col.remove_notes(col.find_notes(""))
+        self.move_others(col, connect, self.IN_PLACE)
+        before = biology.info
+
+        decks.check_note_types(col)
+
+        # Nothing else changes. The next synchronization makes a deck for it.
+        assert biology.info == {**before, "local_deck_id": None}
+        assert before["local_deck_id"] and not before["other_deck_ids"]
+
+    def test_the_user_moved_them_there(self, col, connect, biology):
+        """The add-on does not put cards directly into a local deck."""
+        col.remove_notes(col.find_notes(""))
+        self.move_others(col, connect, "Sheets2Anki::Biology")
+
+        decks.check_note_types(col)
+
+        assert cm.local_deck_candidates(biology.info) == [biology.deck_id]
+
+    @pytest.mark.parametrize("known_by", ["mark", "name", "settings"])
+    def test_it_has_notes_of_both(self, col, connect, biology, known_by):
+        note_type_id = biology.notes()["Ana_1"].mid
+        if known_by != "mark":
+            remove_later_marks(col, [note_type_id], {})
+        if known_by == "name":
+            cm.update_deck_info("S1", note_types={})
+        elif known_by == "settings":
+            renamed = {**col.models.get(note_type_id), "name": "Mine"}
+            col.models.update_dict(renamed)
+        self.move_others(col, connect, self.IN_PLACE)
+
+        decks.check_note_types(col)
+
+        assert cm.local_deck_candidates(biology.info) == [biology.deck_id]
+
+
 class TestNoteTypesOfOthers:
     """
     Version 3.0.3 registered the note types of all cards directly in a local deck, also of
@@ -1229,7 +1466,7 @@ class TestNoteTypesOfOthers:
         def connect_with(sheet_id, title, *rows):
             deck = connect(sheet_id, title)
             deck.sync(*rows)
-            cm.update_deck_info(deck.key, unclear_notes={}, newest_note_type=None)
+            deck.as_in_303()
             return deck
 
         return connect_with
@@ -1270,7 +1507,7 @@ class TestNoteTypesOfOthers:
     def registered(self, col, deck_key="S1"):
         """The note types that stay registered. Nothing else may change."""
         before = cm.get_known_decks()
-        decks.unregister_note_types_of_others(col)
+        decks.check_note_types(col)
         after = cm.get_known_decks()
         note_types = {*map(int, after[deck_key]["note_types"])}
         for info in (*before.values(), *after.values()):
@@ -1400,13 +1637,13 @@ class TestNoteTypesOfOthers:
         if is_examined:
             cm.update_deck_info("S1", unclear_notes={str(other): []})
         else:
-            cm.update_deck_info("S1", newest_note_type=other)
+            cm.update_deck_info("S1", note_types_checked=True)
 
         assert self.registered(col) == {own, other}
 
     def test_this_version_was_used_in_another_profile(self, col, biology, own, other):
         self.move(col, other, self.BIOLOGY)
-        there = {"local_deck_id": 77, "newest_note_type": 78}
+        there = {"local_deck_id": 77, "note_types_checked": True}
         cm.update_deck_info("S1", other_deck_ids=[biology.deck_id], **there)
 
         assert self.registered(col) == {own}
