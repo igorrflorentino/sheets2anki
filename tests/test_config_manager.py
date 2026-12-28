@@ -452,10 +452,13 @@ class TestConnectedDecks:
         cm.register_note_types(URL, {5: "a", 6: "b"})
         assert cm.get_deck_info(URL)["unclear_notes"] == {}
 
-        damaged = {"5": [3, "x", True, 1], "6": None, "7": [8]}
+        damaged = {"5": [3, "x", True, 1], "6": None, "7": [8], "0": [4, None]}
         cm.update_deck_info(deck, unclear_notes=damaged)
 
-        assert cm.get_deck_info(URL)["unclear_notes"] == {"5": [3, 1], "6": []}
+        info = cm.get_deck_info(URL)
+        assert info["unclear_notes"] == {"5": [3, 1], "6": [], cm.ANY_NOTE_TYPE: [4]}
+        assert cm.unclear_notes(info) == {1, 3, 4}
+        assert cm.foreign_notes(info) == {4}
 
 
 class TestStudents:

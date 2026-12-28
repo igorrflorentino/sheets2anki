@@ -25,8 +25,8 @@ from . import paths
 
 # What the add-on keeps in the file. The rest belongs to Anki.
 SECTIONS = ("config", "students", "decks", "disconnected_decks", "options_groups")
-# On Windows a virus scanner or the search indexer may hold the file for an instant.
-_REPLACE_ATTEMPTS = 5
+# On Windows a virus scanner or the search indexer may hold the file for a moment.
+_REPLACE_ATTEMPTS = 20
 _REPLACE_WAIT_SECONDS = 0.05
 
 

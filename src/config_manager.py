@@ -108,6 +108,10 @@ _REMEMBERED = (
     "deletion_declined",
 )
 
+# ``unclear_notes`` has the ids of note types as keys. This one is for notes a restored
+# backup brought back that are from another spreadsheet, whatever their note types are.
+ANY_NOTE_TYPE = "0"
+
 # Settings that are one of several values
 _CHOICES: dict[str, tuple[str, ...]] = {
     "deck_options_mode": DECK_OPTIONS_MODES,
@@ -204,7 +208,7 @@ def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
             for note_type_id, note_ids in _as_dict(
                 deck_info.get("unclear_notes")
             ).items()
-            if note_type_id in deck_info["note_types"]
+            if note_type_id in deck_info["note_types"] or note_type_id == ANY_NOTE_TYPE
         }
         if not _is_id(deck_info.get("local_deck_id")):
             deck_info["local_deck_id"] = None
@@ -502,6 +506,24 @@ def add_knowledge(deck_info: dict[str, Any], other: dict[str, Any]) -> None:
     for name in ("note_types", "unclear_notes"):
         new = {i: value for i, value in other[name].items() if i in added}
         deck_info[name] = {**deck_info[name], **new}
+    if added:
+        add_foreign_notes(deck_info, foreign_notes(other))
+
+
+def unclear_notes(deck_info: dict[str, Any]) -> set[int]:
+    """Returns the notes that may be from another spreadsheet, whatever the reason is."""
+    return {i for note_ids in deck_info["unclear_notes"].values() for i in note_ids}
+
+
+def foreign_notes(deck_info: dict[str, Any]) -> set[int]:
+    """Returns those that a restored backup brought back (see ``ANY_NOTE_TYPE``)."""
+    return {*deck_info["unclear_notes"].get(ANY_NOTE_TYPE, ())}
+
+
+def add_foreign_notes(deck_info: dict[str, Any], note_ids: Iterable[int]) -> None:
+    """Remembers more of the ``foreign_notes``."""
+    if notes := foreign_notes(deck_info).union(note_ids):
+        deck_info["unclear_notes"][ANY_NOTE_TYPE] = sorted(notes)
 
 
 def save_sync_selection(deck_keys: Iterable[str]) -> None:

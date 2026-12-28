@@ -53,7 +53,7 @@ def has_reverse(row: Row) -> bool:
     return bool(row.get(cols.reverse, "").strip())
 
 
-def _comparable(question: str) -> str:
+def comparable(question: str) -> str:
     """Returns a question without what a sync may have changed in it."""
     return "".join(nfc(clean_cloze_formatting(question)).split())
 
@@ -125,7 +125,7 @@ class RemoteDeck:
     def _register(self, note_id: str, question: str) -> None:
         if note_id in self._questions and note_id not in self.duplicate_ids:
             self.duplicate_ids = sorted([*self.duplicate_ids, note_id])
-        self._questions.setdefault(note_id, set()).add(_comparable(question))
+        self._questions.setdefault(note_id, set()).add(comparable(question))
 
     def _count_students(self, row: Row) -> None:
         per_student = 2 if has_reverse(row) else 1
@@ -160,7 +160,7 @@ class RemoteDeck:
         """Checks whether a row has the question of the note with this key."""
         # Very old versions used the row id alone.
         row_ids = (key, *(parts.row_id for parts in split_key(key, self._questions)))
-        wanted = _comparable(question)
+        wanted = comparable(question)
         return any(
             wanted in self._questions.get(candidate, ()) for candidate in row_ids
         )

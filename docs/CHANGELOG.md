@@ -158,6 +158,10 @@ In these cases, notes were deleted and created again, and all their cards were n
 - Spreadsheets that you connected after a backup stay connected when you restore it. The
   restored settings take effect in your cards at once. If one of your own decks has the name of
   a restored one by now, the restored one gets a number.
+- A backup may have notes of a spreadsheet that you had disconnected before: version 3.0.3 did
+  not remember it, and gave its deck to the next one with the same title. After a restore, that
+  one no longer deletes or overwrites these notes. They get a deck of their own if it has notes
+  now.
 - A new deck is synchronized right after it was added. Its name is the title of the spreadsheet,
   and links that end with `/view` are accepted, too.
 - "Synchronize Decks" remembers your selection when you start the sync, not with every click.

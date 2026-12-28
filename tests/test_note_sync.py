@@ -1934,6 +1934,72 @@ class TestMovedNotes:
         assert set(deck.notes()) == {"Ana_1", "Ana_2", "Ana_3", "Ana_4"}
 
 
+class TestForeignNotes:
+    """
+    A restored backup brought them back, although they are not from this spreadsheet (see
+    ``config_manager.ANY_NOTE_TYPE``). They have the same note type.
+    """
+
+    ROWS = tuple([str(n), f"q{n}", "a", "true", "Ana"] for n in range(1, 6))
+
+    @pytest.fixture
+    def add_foreign(self, col, deck):
+        def add(deck_id, **questions):
+            added = []
+            for key, question in questions.items():
+                note = col.new_note(deck.notes()["Ana_1"].note_type())
+                note["ID"], note["QUESTION"] = key, question
+                col.add_note(note, deck_id)
+                added.append(note.id)
+            unclear = {
+                **deck.info["unclear_notes"],
+                config_manager.ANY_NOTE_TYPE: added,
+            }
+            config_manager.update_deck_info(deck.key, unclear_notes=unclear)
+            return added
+
+        return add
+
+    def test_one_with_the_question_of_a_row(self, deck, add_foreign):
+        """Those of two spreadsheets may have come back into one deck."""
+        deck.sync(*self.ROWS[:4])
+        same, *others = add_foreign(
+            deck.deck_id, Ana_5="q5", Ana_6="other", Ana_7="other"
+        )
+        rows = [*self.ROWS, ["6", "q6", "a", "true", "Ana"]]
+
+        stats = deck.sync(*rows)
+
+        assert counts(stats) == {"unchanged": 4, "updated": 1, "created": 1}
+        assert "another question: Ana_6" in stats.warnings[0]
+        assert config_manager.foreign_notes(deck.info) == {*others}
+        assert counts(deck.sync(*rows)) == {"unchanged": 6}
+
+    def test_in_another_deck(self, col, deck, add_foreign):
+        """There, not even that proves anything."""
+        deck.sync(*self.ROWS[:4])
+        foreign = add_foreign(
+            col.decks.id("Mine"), Ana_5="q5", Ana_6="other", Ana_7="other"
+        )
+
+        assert counts(deck.sync(*self.ROWS)) == {"unchanged": 4, "created": 1}
+
+        assert config_manager.foreign_notes(deck.info) == {*foreign}
+        assert col.get_note(foreign[0])["ANSWER"] == ""
+
+    def test_the_note_type_is_not_registered(self, deck, add_foreign):
+        """Only the other notes tell whether it belongs to this spreadsheet."""
+        deck.sync(*self.ROWS)
+        add_foreign(deck.deck_id, **{f"Ana_{n}": f"other {n}" for n in range(1, 11)})
+        config_manager.update_deck_info(deck.key, note_types={})
+        corrected = ["1", "corrected", "a", "true", "Ana"]
+
+        # If they counted, too, most would have other questions than the rows.
+        stats = deck.sync(corrected, *self.ROWS[1:])
+
+        assert counts(stats) == {"unchanged": 4, "updated": 1}
+
+
 class TestNoteTypesOfVersion303:
     """
     Version 3.0.3 registered new note types when a deck was connected again. The notes

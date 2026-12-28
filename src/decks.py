@@ -26,6 +26,7 @@ from .config_manager import link_local_deck
 from .config_manager import local_deck_candidates
 from .config_manager import spreadsheet_of
 from .config_manager import tab_key
+from .config_manager import unclear_notes
 from .config_manager import update_deck_info
 from .debug import add_debug_message
 from .note_types import note_types_by_title
@@ -244,17 +245,21 @@ def _can_adopt(
     if not tree or deck["dyn"] or _claimed_deck_ids(col, deck_key) & set(tree):
         return False
     in_deck = set(anki_ops.note_type_ids_in_decks(col, tree))
-    if in_deck & note_types_of_other_decks(deck_key):
+    notes = set(anki_ops.note_ids_in_decks(col, tree))
+    # Another one may have the note types, and know that these notes are not its own.
+    if in_deck & note_types_of_other_decks(deck_key) and any(
+        notes & _notes_of(col, info)
+        for key, info in get_known_decks().items()
+        if key != deck_key
+    ):
         return False
     ours = _made_for(col, deck_key, remote_name, in_deck)
     if remote_deck is None or not ours:
         return ours == in_deck or (may_be_mixed and bool(ours))
     if ours != in_deck and not _is_original_name(deck["name"], remote_name):
         return False
-    notes = anki_ops.note_ids_of_types(col, ours)
-    return _comes_from(
-        col, remote_deck, {*notes}.intersection(anki_ops.note_ids_in_decks(col, tree))
-    )
+    notes.intersection_update(anki_ops.note_ids_of_types(col, ours))
+    return _comes_from(col, remote_deck, notes)
 
 
 def _made_for(
@@ -356,9 +361,8 @@ def _tabs_in_doubt(spreadsheet: str, gid: str | None) -> dict[str, str | None]:
 
 def _notes_of(col: Any, deck_info: dict[str, Any]) -> set[int]:
     """Returns the notes that were made for a tab, wherever they are."""
-    notes = {*anki_ops.note_ids_of_types(col, note_types_of_deck(col, deck_info))}
-    notes.difference_update(*deck_info["unclear_notes"].values())
-    return notes
+    notes = anki_ops.note_ids_of_types(col, note_types_of_deck(col, deck_info))
+    return {*notes} - unclear_notes(deck_info)
 
 
 def _connected_before(

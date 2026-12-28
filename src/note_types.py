@@ -16,6 +16,7 @@ from . import naming
 from .anki_ops import add_on_note_type_ids
 from .anki_ops import forget_undo_history
 from .anki_ops import note_counts
+from .config_manager import ANY_NOTE_TYPE
 from .config_manager import get_ai_assistance_config
 from .config_manager import get_deck_id
 from .config_manager import get_global_student_config
@@ -174,6 +175,14 @@ class DeckNoteTypes:
         """Notes that may come from another spreadsheet, although they have our types."""
         return {note_id for note_ids in self._unclear.values() for note_id in note_ids}
 
+    @property
+    def foreign_notes(self) -> set[int]:
+        """
+        Those of them that a restored backup brought back. They are from another
+        spreadsheet, so they tell nothing about their note types.
+        """
+        return self._unclear.get(int(ANY_NOTE_TYPE), set())
+
     def examined(self, unclear: Mapping[int, set[int]]) -> None:
         """
         Remembers those notes of some note types that may come from another spreadsheet. All
@@ -182,11 +191,11 @@ class DeckNoteTypes:
         self._unclear.update(unclear)
         self._has_changed = True
 
-    def settle(self, note_id: int) -> None:
-        """Remembers that a note comes from this spreadsheet after all."""
-        for note_ids in self._unclear.values():
-            if note_id in note_ids:
-                note_ids.remove(note_id)
+    def settle(self, *note_ids: int) -> None:
+        """Remembers that notes come from this spreadsheet after all."""
+        for unclear in self._unclear.values():
+            if not unclear.isdisjoint(note_ids):
+                unclear.difference_update(note_ids)
                 self._has_changed = True
 
     def save_unclear_notes(self) -> None:

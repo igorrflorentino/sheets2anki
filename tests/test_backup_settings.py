@@ -150,6 +150,20 @@ class TestLearning:
         unclear = cm.known_decks(meta)[key]["unclear_notes"]
         assert unclear == {"2": [7], "1": []}
 
+    @pytest.mark.parametrize("types", [(), (2,), (1,), (1, 2)])
+    def test_notes_of_another_spreadsheet(self, types):
+        """
+        The present settings are right, except if they do not know all note types. They are
+        incomplete then.
+        """
+        meta = settings({"S1": entry(10, *types, unclear={cm.ANY_NOTE_TYPE: [7]})})
+        stored = settings({"S1": entry(10, 1, unclear={cm.ANY_NOTE_TYPE: [6]})})
+
+        learn_decks(meta, stored)
+
+        foreign = cm.foreign_notes(meta["decks"]["S1"])
+        assert foreign == ({7} if 1 in types else {6, 7})
+
     @pytest.mark.parametrize("is_known", [True, False])
     def test_the_deck_of_another_spreadsheet(self, is_known):
         """
@@ -213,9 +227,12 @@ class TestDecks:
 
     def test_the_notes_come_back(self):
         """Those of both may be there, so all that is known of them counts."""
-        stored = entry(10, 1, 3, 4, unclear={"1": [5, 6], "4": [8]}, others=[9])
+        foreign = cm.ANY_NOTE_TYPE
+        unclear = {"1": [5, 6], "4": [8], foreign: [1, 2]}
+        stored = entry(10, 1, 3, 4, unclear=unclear, others=[9])
         del stored["unclear_notes"]["3"]
-        now = entry(12, 1, 2, 3, unclear={"1": [6, 7]}, others=[11])
+        unclear = {"1": [6, 7], foreign: [2, 3]}
+        now = entry(12, 1, 2, 3, unclear=unclear, others=[11])
 
         result = settings_to_restore(
             settings({"S1": now}), settings({"S1": stored}), with_decks=True
@@ -223,7 +240,8 @@ class TestDecks:
 
         info = result["decks"]["S1"]
         assert {*info["note_types"]} == {"1", "2", "3", "4"}
-        assert info["unclear_notes"] == {"1": [5, 6, 7], "2": [], "4": [8]}
+        unclear = {"1": [5, 6, 7], "2": [], "4": [8], foreign: [1, 2, 3]}
+        assert info["unclear_notes"] == unclear
         # The decks are replaced later. Until then, these are right.
         assert (info["local_deck_id"], info["other_deck_ids"]) == (12, [11])
 

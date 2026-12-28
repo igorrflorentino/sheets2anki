@@ -18,6 +18,7 @@ from .config_manager import get_students_with_sync_history
 from .config_manager import is_auto_remove_disabled_students
 from .config_manager import is_sync_missing_students_notes
 from .config_manager import remove_students_from_sync_history
+from .config_manager import unclear_notes
 from .config_manager import unregister_note_types
 from .debug import add_debug_message
 from .decks import own_area
@@ -129,7 +130,7 @@ def _data_of(col: Any, students: set[str]) -> Iterator[StudentNoteType]:
         area = own_area(col, deck_key)
         in_area = set(anki_ops.note_ids_in_decks(col, area))
         # So do those that may come from another spreadsheet.
-        in_area.difference_update(*deck_info["unclear_notes"].values())
+        in_area -= unclear_notes(deck_info)
         for note_type_id, (student, _) in note_type_owners(deck_info).items():
             if student is None or student not in students:
                 continue

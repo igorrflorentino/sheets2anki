@@ -13,8 +13,10 @@ from collections.abc import Iterable
 from typing import Any
 
 from .config_manager import SECRET_SETTINGS
+from .config_manager import add_foreign_notes
 from .config_manager import add_knowledge
 from .config_manager import decks_by_tab
+from .config_manager import foreign_notes
 from .config_manager import local_deck_candidates
 from .config_manager import remove_local_decks
 from .config_manager import spreadsheet_of
@@ -175,13 +177,16 @@ def _association(
         # A note type that was not examined in one of them has to be examined.
         if all(i in notes for notes in having):
             unclear[i] = sorted({note for notes in having for note in notes[i]})
-    return {
+    association = {
         "local_deck_id": entries[0]["local_deck_id"],
         "other_deck_ids": entries[0]["other_deck_ids"],
         "note_types": names,
         "unclear_notes": unclear,
         "deletion_declined": any(entry.get("deletion_declined") for entry in entries),
     }
+    for entry in entries:
+        add_foreign_notes(association, foreign_notes(entry))
+    return association
 
 
 def _options_groups(

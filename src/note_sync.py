@@ -16,6 +16,9 @@ Version 3.0.3 used the same note types for two spreadsheets with the same title,
 those of two years. So each note type that is not from this version is examined once: which
 of its notes in other decks may be those of another spreadsheet (``NoteSync._elsewhere``) is
 remembered. They are only touched if they have the question of a row.
+
+A restored backup may also bring back notes of another spreadsheet into the area (see
+``backup_decks``). The same holds for them, and in other decks they are never touched.
 """
 
 from collections.abc import Callable
@@ -231,6 +234,7 @@ class NoteSync:
         if not wanted:
             self._report_unknown_students()
         self.synced_students = {note.student for note in wanted.values()}
+        self._recognize_restored_notes()
         self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
         existing, outdated = self._existing_notes(wanted)
         for done, note in enumerate(wanted.values(), 1):
@@ -348,8 +352,12 @@ class NoteSync:
 
     def _of_types(self, note_type_ids: Iterable[int]) -> set[int]:
         """Returns the notes in this deck with one of these note types."""
+        return self._anywhere_of_types(note_type_ids) & self._in_area
+
+    def _anywhere_of_types(self, note_type_ids: Iterable[int]) -> set[int]:
+        """Like ``_of_types``, but also returns those in other decks."""
         notes = anki_ops.note_ids_of_types(self.col, note_type_ids)
-        return self._in_area.intersection(notes)
+        return {*notes} - self.note_types.foreign_notes
 
     def _have_our_questions(self, note_ids: set[int]) -> bool:
         """
@@ -360,12 +368,26 @@ class NoteSync:
             return self._is_source_of(note_ids)
         return all(self._is_source_of([note_id]) for note_id in note_ids)
 
+    def _recognize_restored_notes(self) -> None:
+        """
+        Settles the ``foreign_notes`` that come from this spreadsheet after all. The restore
+        did not know what is in it. It could only compare them with those in the deck.
+        """
+        if not (foreign := self.note_types.foreign_notes):
+            return
+        for note_type_id in anki_ops.add_on_note_type_ids(self.col):
+            notes = foreign.intersection(
+                anki_ops.note_ids_of_types(self.col, [note_type_id])
+            )
+            if self._have_our_questions(notes):
+                self.note_types.settle(*notes)
+
     def _is_our_type(self, wanted: Mapping[str, WantedNote], note_type_id: int) -> bool:
         """
         Checks whether a note type that is not registered belongs to this spreadsheet. Its
         name only tells that it was made for one with this title.
         """
-        notes = set(anki_ops.note_ids_of_types(self.col, [note_type_id]))
+        notes = self._anywhere_of_types([note_type_id])
         here = notes & self._in_area
         if not here:
             # Those whose row was deleted prove nothing. The others may be those of a copy
@@ -571,8 +593,8 @@ class NoteSync:
         unexamined = types.unexamined
         if not wanted or not (unexamined or wanted.keys() - found.keys()):
             return set(), set()
-        notes = anki_ops.note_ids_of_types(self.col, types.exclusive)
-        elsewhere = [self.col.get_note(i) for i in sorted({*notes} - self._in_area)]
+        notes = self._anywhere_of_types(types.exclusive) - self._in_area
+        elsewhere = [self.col.get_note(note_id) for note_id in sorted(notes)]
         in_use = [note for notes in found.values() for note in notes]
         here = self._by_student([*in_use, *(note for _, note in outdated)])
         there = self._by_student(elsewhere)

@@ -128,6 +128,20 @@ def move_to_filtered_deck(col, search):
     return deck_id
 
 
+def made_card(tab, question="Q?", note_id=0, is_at_home=True, is_foreign=False):
+    """A card the add-on made from row 1, as a restore sees it."""
+    return backup_decks._Card(
+        origin=backup_decks._Origin(tab, "Ana_1", 0),
+        question=question,
+        note_id=note_id,
+        guid=f"guid {note_id}",
+        is_at_home=is_at_home,
+        is_foreign=is_foreign,
+        note_type_id=0,
+        deck_id=0,
+    )
+
+
 def edit_zip(path, **changes):
     """Rewrites members of a ZIP file. None removes one."""
     with zipfile.ZipFile(path) as archive:
@@ -1180,6 +1194,50 @@ class TestFullRestore:
         assert state(col) == [before[0], cloze]
         assert deck.sync(ROW, cloze_row).unchanged == 2
 
+    def test_a_note_type_that_anki_has_to_add(self, col, deck, add_basic, tmp_path):
+        """It has another field now, and cannot be merged because of the other note."""
+        path = tmp_path / "b.zip"
+        bs.create_backup(path, with_deck=True)
+        note_type = deck.notes()["Ana_1"].note_type()
+        col.models.add_field(note_type, col.models.new_field("Added later"))
+        col.models.update_dict(note_type)
+        col.set_deck(deck.notes()["Ana_2"].card_ids(), col.decks.id("Exam"))
+        rows = [
+            ("1", "Corrected?", "A!", "true", "Ana"),
+            ("2", "{{c1::Q2}}?", "A2!", "true", "Ana"),
+        ]
+        deck.sync(*rows)
+        add_basic(deck_name(col, deck))
+
+        assert bs.restore_backup(path).kept_cards == 1  # Everything was done twice.
+
+        # Regression: this was not registered. So the note seemed to be from another
+        # spreadsheet, and the row got a new one.
+        added = deck.notes()["Ana_1"].mid
+        assert added != note_type["id"]
+        assert deck.info["unclear_notes"][str(added)] == []
+        assert all(col.models.get(int(i)) for i in deck.info["note_types"])
+        assert deck.sync(*rows).updated == 1
+        [card] = deck.notes()["Ana_1"].cards()
+        assert (card.note()["QUESTION"], card.reps) == ("Corrected?", 7)
+
+    @pytest.mark.parametrize("is_foreign", [False, True])
+    def test_notes_that_may_be_from_another_spreadsheet(
+        self, col, deck, tmp_path, is_foreign
+    ):
+        """The settings in the backup know them, and the present ones do not any more."""
+        note = deck.notes()["Ana_2"]
+        examined = {str(note.mid): []}
+        unclear = {cm.ANY_NOTE_TYPE if is_foreign else str(note.mid): [note.id]}
+        cm.update_deck_info(deck.key, unclear_notes={**examined, **unclear})
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        cm.update_deck_info(deck.key, unclear_notes=examined)
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert deck.info["unclear_notes"] == {**examined, **unclear}
+        assert deck.sync(ROW).deleted == 0
+
     @pytest.mark.parametrize("deleted_since", [False, True])
     def test_cards_in_a_filtered_deck(self, col, deck, tmp_path, deleted_since):
         cram = move_to_filtered_deck(col, "deck:Sheets2Anki")
@@ -1403,8 +1461,7 @@ class TestLostCards:
 
     @staticmethod
     def card(tab="SHEET1#", question="Q?", is_at_home=True):
-        origin = backup_decks._Origin(tab, "Ana_1", 0)
-        return backup_decks._Card(origin, question, 0, "", is_at_home)
+        return made_card(tab, question, is_at_home=is_at_home)
 
     @pytest.fixture
     def note(self, deck):
@@ -1417,7 +1474,7 @@ class TestLostCards:
             others = set(col.db.list("select id from cards"))
             known = dict(enumerate(replaced, start=1))
             plan = dataclasses.replace(
-                backup_decks._plan(col, cm.get_meta(), created=None),
+                backup_decks._plan(col, cm.get_meta(), None, backup_decks._Kept()),
                 cards=known.keys(),
                 known=known,
                 later_cards={*later, *new},
@@ -1426,7 +1483,8 @@ class TestLostCards:
             if is_from_backup:
                 others -= {*note.card_ids()}
             in_package = {note.id} if is_from_backup else set()
-            return backup_decks._lost_cards(col, plan, others, in_package)
+            now = backup_decks._cards_by_id(col, plan.prefixes)
+            return backup_decks._lost_cards(col, plan, others, now, in_package)
 
         return find
 
@@ -1474,8 +1532,12 @@ class TestPlanning:
         connected = {"S1": entry(1, "A"), "S2": entry(None, "B")}
         others = {"S3": entry(3, ""), "S4": entry(4, "a"), "S5": entry(5, "C")}
         stored = cm.complete_meta({"decks": connected, "disconnected_decks": others})
+        tabs = cm.decks_by_tab(stored).keys()
 
-        assert backup_decks._names_in_backup(stored) == {"S1#": "A", "S5#": "C"}
+        names = backup_decks._names_in_backup(stored, tabs)
+        assert names == {"S1#": "A", "S5#": "C"}
+        names = backup_decks._names_in_backup(stored, tabs - {"S1#"})
+        assert names == {"S4#": "a", "S5#": "C"}
 
     @pytest.mark.parametrize(
         ("old", "new", "others", "is_alike"),
@@ -1498,8 +1560,7 @@ class TestPlanning:
 
         note = deck.notes()["Ana_1"]
         cm.save_meta(settings(new))
-        made = backup_decks._Origin(new, "Ana_1", 0)
-        cards = {1: backup_decks._Card(made, "Q?", note.id, note.guid, True)}
+        cards = {1: made_card(new, note_id=note.id)}
 
         found = backup_decks._look_alikes(
             col, {old: [5] if has_deck else []}, cards, settings(old, *others)
@@ -1527,8 +1588,9 @@ class TestPlanning:
         """That is the case if they have half of the questions of the smaller one."""
         students("Ana")
         deck = connect()
-        deck.sync(*((n, f"Q{n}", "", "true", "Ana") for n in restored))
-        content = {(f"Ana_{n}", f"Q{n}") for n in present}
+        deck.sync(*((n, f"Q{n} {{{{c1::x}}}}", "", "true", "Ana") for n in restored))
+        # Versions differ in how they write clozes and spaces.
+        content = {(f"Ana_{n}", f"Q{n}x") for n in present}
         plan = types.SimpleNamespace(look_alikes={("SHEET1#", "SHEET1#0"): content})
         found = {"SHEET1#": deck.deck_id}
 
@@ -1552,16 +1614,15 @@ class TestPlanning:
             assert {"ana_", "bia_", "caio_"} <= {*backup_decks._prefixes(*settings)}
 
     def test_notes_of_spreadsheets_the_backup_does_not_know(self):
-        def card(tab, note_id):
-            origin = backup_decks._Origin(tab, "Ana_1", 0)
-            return backup_decks._Card(origin, "Q?", note_id, f"guid {note_id}", True)
-
-        # Note 1 has a card in the deck of another one, and nobody knows whose note 3 is.
-        cards = [card("S1#", 1), card("S2#", 1), card("S2#", 2), card(None, 3)]
+        # Note 1 has a card in the deck of another one, and nobody knows whose note 3 is. Of
+        # note 4, only one spreadsheet is known that it is not from.
+        cards = [made_card(tab, note_id=i) for tab, i in (("S1#", 1), ("S2#", 1))]
+        cards += [made_card("S2#", note_id=2), made_card(None, note_id=3)]
+        cards += [made_card(None, note_id=4, is_foreign=True)]
 
         found = backup_decks._notes_of_other_tabs(dict(enumerate(cards)), {"S1#"})
 
-        assert found == {"guid 2": 2}
+        assert found == {"guid 2": 2, "guid 4": 4}
 
 
 def test_the_spreadsheet_of_a_card(col, deck, connect):
@@ -1590,6 +1651,23 @@ def test_the_spreadsheet_of_a_card(col, deck, connect):
         cm.update_deck_info(cm.get_deck_id(url), note_types={}, unclear_notes={})
     assert tabs() == [(first, False), ("S2#", False), ("S3#", False), (None, False)]
     assert backup_decks._cards_by_id(col, ("bia_",)) == {}
+
+
+def test_a_note_that_is_not_from_a_spreadsheet(col, deck, connect):
+    """Nothing else is known of it, unless it is in the deck of the one it is from."""
+    second = connect("S2", "Physics")
+    note = deck.notes()["Ana_1"]
+    cm.update_deck_info(second.key, unclear_notes={cm.ANY_NOTE_TYPE: [note.id]})
+    cm.register_note_types(second.url, deck.info["note_types"])
+
+    def found():
+        [card_id] = note.card_ids()
+        card = backup_decks._cards_by_id(col, ("ana_",))[card_id]
+        return card.origin.tab, card.is_foreign
+
+    assert found() == (f"{deck.key}#", False)
+    col.set_deck(note.card_ids(), second.deck_id)
+    assert found() == (None, True)
 
 
 class TestNamesInOldBackups:
