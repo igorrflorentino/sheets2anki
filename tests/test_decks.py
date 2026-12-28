@@ -743,9 +743,9 @@ class TestLocalDeck:
         old_id = deck.deck_id
         col.decks.remove([old_id])
 
-        new_id, name, recreated = ensure_local_deck(col, deck.key)
+        new_id, name, was_created = ensure_local_deck(col, deck.key)
 
-        assert (name, recreated) == ("Sheets2Anki::Biology", True)
+        assert (name, was_created) == ("Sheets2Anki::Biology", True)
         assert new_id == deck.deck_id != old_id
 
     def test_the_default_deck_is_replaced(self, col, connect):
@@ -771,7 +771,7 @@ class TestLocalDeck:
 
         deck_id, *found = ensure_local_deck(col, first.key, remote_deck(row))
 
-        assert found == [f"Sheets2Anki::{name}", True]
+        assert found == [f"Sheets2Anki::{name}", row != ROW]
         assert (deck_id == in_anki) == (row == ROW)
 
     def test_a_deck_that_was_imported_again(self, col, connect, remote_deck):
@@ -790,7 +790,7 @@ class TestLocalDeck:
 
         found = ensure_local_deck(col, deck.key, remote_deck(ROW))
 
-        assert found == (new_id, "Sheets2Anki::Biology", True)
+        assert found == (new_id, "Sheets2Anki::Biology", False)
 
     def test_the_name_a_deck_has_now(self, col, connect):
         deck = connect()

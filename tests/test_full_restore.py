@@ -673,7 +673,7 @@ class TestFullRestore:
             note_types[str(note_type_id)]["flds"][0]["size"] = 77
             db.execute("update col set models = ?", (json.dumps(note_types),))
 
-        def fail(*_):
+        def fail(*_, **__):
             assert font_size() == 77
             raise RuntimeError("something went wrong")
 
@@ -1431,6 +1431,16 @@ class TestCardsInOtherDecks:
         TestNamesInOldBackups.lose_everything(col)
         bs.restore_backup(tmp_path / "b.zip")
         assert [card[3][:5] for card in state(col)] == ["Ana_2"]
+
+    def test_what_is_known_now_of_those_that_stay(self, deck, moved, path):
+        """The backup has the same note, but they do not come from there."""
+        [note_type_id] = deck.info["note_types"]
+        unclear = {note_type_id: [moved.id, deck.notes()["Ana_2"].id]}
+        cm.update_deck_info(deck.key, unclear_notes=unclear)
+
+        bs.restore_backup(path)
+
+        assert deck.info["unclear_notes"] == {note_type_id: [moved.id]}
 
 
 class TestLostCards:

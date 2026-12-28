@@ -39,6 +39,7 @@ from .decks import deck_owners
 from .decks import existing_local_decks
 from .decks import local_deck_ids
 from .decks import relink_local_decks
+from .later_notes import LaterNotes
 from .note_sync import FEW_NOTES
 from .note_type_marks import Mark
 from .note_type_marks import remove_later_marks
@@ -503,6 +504,7 @@ class _Plan:
 
     present: dict[str, Any]  # the settings
     stored: dict[str, Any]  # those in the backup
+    created: float | None  # when the backup was made, in seconds
     tabs: set[str]  # whose notes and decks are replaced
     apart: set[int]  # the local decks of those tabs that are kept (see ``_Kept.tabs``)
     names: dict[str, str]  # of the local decks in the backup, by tab
@@ -739,6 +741,7 @@ def _plan(
     return _Plan(
         present=present,
         stored=stored,
+        created=created,
         tabs=tabs,
         apart={deck_id for tab in kept.tabs for deck_id in decks_of(tab)},
         names=names,
@@ -813,7 +816,8 @@ def _replace_everything(
     remove_later_marks(col, map(int, returned), marks)
     restore_meta(settings_to_restore(plan.present, stored, with_decks=True))
     _settle_notes(stored, returned)
-    relink_local_decks(col, found)
+    later_notes = LaterNotes(col, get_meta(), stored, plan.created)
+    relink_local_decks(col, found, is_replaced=later_notes.have_replaced)
     # Those that were renamed since the backup are empty now. So are those of the package
     # whose cards are somewhere else and stayed there.
     left = [i for i in plan.decks | new_decks if anki_ops.own_deck(col, i)]

@@ -362,8 +362,8 @@ class _SyncRun:
     def _sync_notes(self, deck: _Deck, bar_start: int) -> None:
         self._process_images(deck)
         remote_deck = self._download_deck(deck)
-        _, deck.name, was_recreated = ensure_local_deck(self.col, deck.key, remote_deck)
-        if was_recreated:
+        _, deck.name, was_created = ensure_local_deck(self.col, deck.key, remote_deck)
+        if was_created:
             self._log(f"♻️ Deck created again: '{deck.name}'")
 
         self._log(f"⚙️ {deck.name}: Processing data...")

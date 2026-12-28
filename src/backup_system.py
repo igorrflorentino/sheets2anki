@@ -39,6 +39,7 @@ from .compat import mw
 from .decks import apply_marks
 from .decks import local_deck
 from .decks import relink_local_decks
+from .later_notes import LaterNotes
 from .note_type_marks import Mark
 from .note_type_marks import Marks
 from .note_type_marks import read_marks
@@ -417,13 +418,12 @@ class Restored:
 
 
 def _prepare(
-    col: Any, stored: dict[str, Any], with_deck: bool
+    col: Any, contents: Contents, with_deck: bool
 ) -> tuple[dict[str, Any], str]:
     """
     Tells the present settings about all decks in a backup, and saves the present state.
 
     Args:
-        stored: The settings in the backup.
         with_deck: The decks are about to be replaced, too.
 
     Returns:
@@ -435,10 +435,14 @@ def _prepare(
     meta = get_meta_or_defaults()
     # Then, or if the add-on was installed again, only the backup knows which decks in
     # Anki are those of a spreadsheet.
-    stored = with_present_tabs(stored, meta)
-    learn_decks(meta, stored)
+    stored = with_present_tabs(contents.settings, meta)
     restore_meta(meta)
-    relink_local_decks(col, may_be_mixed=with_deck)
+    later_notes = LaterNotes(col, meta, stored, contents.created)
+    learn_decks(meta, later_notes.without_replaced())
+    restore_meta(meta)
+    relink_local_decks(
+        col, may_be_mixed=with_deck, is_replaced=later_notes.have_replaced
+    )
     try:
         path, _ = create_backup_in_folder(SAFETY, with_deck)
     except Exception as e:
@@ -482,11 +486,14 @@ def restore_settings(path: str | Path) -> Restored:
         Exception: Nothing was changed.
     """
     col = _collection()
-    settings = read_backup(path).settings
+    contents = read_backup(path)
+    settings = contents.settings
     with undone_on_failure():
-        stored, safety_backup = _prepare(col, settings, with_deck=False)
-        restore_meta(settings_to_restore(get_meta(), stored, with_decks=False))
-        relink_local_decks(col)
+        stored, safety_backup = _prepare(col, contents, with_deck=False)
+        meta = settings_to_restore(get_meta(), stored, with_decks=False)
+        restore_meta(meta)
+        later_notes = LaterNotes(col, meta, stored, contents.created)
+        relink_local_decks(col, is_replaced=later_notes.have_replaced)
         set_tabs(_tabs(settings))
     _log(f"Settings restored from {path}")
     return _apply_to_cards(col, settings, Restored(safety_backup))
@@ -511,7 +518,7 @@ def restore_backup(path: str | Path) -> Restored:
     with tempfile.TemporaryDirectory() as folder, undone_on_failure():
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
-        stored, safety_backup = _prepare(col, settings, with_deck=True)
+        stored, safety_backup = _prepare(col, contents, with_deck=True)
         replaced = replace_decks(
             col, stored, _tabs(settings), contents.marks, contents.created, package
         )

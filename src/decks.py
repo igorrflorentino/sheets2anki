@@ -3,6 +3,7 @@
 import re
 from collections import Counter
 from collections import defaultdict
+from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
@@ -232,6 +233,13 @@ def deck_owners(col: Any, in_use: bool = False) -> dict[int, str]:
     return {deck_id: tab for deck_id, name in names.items() if (tab := by_name[name])}
 
 
+def decks_for_notes(col: Any, deck: dict[str, Any]) -> list[int]:
+    """Returns those subdecks of a local deck that are where the add-on puts notes."""
+    tree = anki_ops.deck_tree_ids(col, deck["id"])
+    level = deck["name"].count("::") + _SUBDECK_LEVELS
+    return [i for i in tree if col.decks.name(i).count("::") == level]
+
+
 def _claimed_deck_ids(col: Any, deck_key: str) -> set[int]:
     """Returns the local decks of all other spreadsheets, connected or not."""
     return {did for key, did in local_deck_ids(col).items() if key != deck_key}
@@ -254,11 +262,7 @@ def _marks_allow(
     Returns:
         None if there are no such notes with a mark.
     """
-    tree = anki_ops.deck_tree_ids(col, deck["id"])
-    level = deck["name"].count("::") + _SUBDECK_LEVELS
-    in_place = anki_ops.note_counts(
-        col, [i for i in tree if col.decks.name(i).count("::") == level]
-    )
+    in_place = anki_ops.note_counts(col, decks_for_notes(col, deck))
     marks = Marks(col)
     ours = marks.of(tab).keys()
     certain = sum(in_place[i] for i in ours)
@@ -267,6 +271,7 @@ def _marks_allow(
         return None
     # Below a deck of the user's own, there may be nothing but some subdecks that were moved
     # there. Then it is not for the add-on to give it options, or to delete it.
+    tree = anki_ops.deck_tree_ids(col, deck["id"])
     types = {*anki_ops.note_type_ids_in_decks(col, tree)}
     is_mixed = bool(types - ours - anki_ops.add_on_note_type_ids(col))
     return certain > of_others and (has_known_name or not is_mixed)
@@ -647,20 +652,22 @@ def ensure_local_deck(
         remote_deck: See ``_can_adopt``.
 
     Returns:
-        ``(deck_id, deck_name, was_recreated)``
+        ``(deck_id, deck_name, was_created)``
     """
     if remote_deck and not local_deck(col, get_remote_decks()[deck_key]):
         _go_on_with_same_tab(col, deck_key, remote_deck)
     info = get_remote_decks()[deck_key]
-    if deck := local_deck(col, info):
-        deck_id, name = int(deck["id"]), deck["name"]
+    deck = local_deck(col, info)
+    if deck:
+        name = deck["name"]
     else:
-        name, existing = _choose_local_deck(
+        name, deck = _choose_local_deck(
             col, info["remote_deck_name"], deck_key, remote_deck
         )
-        deck_id = int(existing["id"] if existing else col.decks.id(name))
-        name = col.decks.name(deck_id)
-        add_debug_msg(f"Local deck recreated: '{name}' ({deck_id})")
+    deck_id = int(deck["id"] if deck else col.decks.id(name))
+    name = col.decks.name(deck_id)
+    if not deck:
+        add_debug_msg(f"Local deck created again: '{name}' ({deck_id})")
     link_local_deck(deck_key, deck_id, name)
     return deck_id, name, deck is None
 
@@ -692,10 +699,15 @@ def _go_on_with_same_tab(col: Any, deck_key: str, remote_deck: RemoteDeck) -> No
         return
 
 
+def _never(*_: Any) -> bool:
+    return False
+
+
 def relink_local_decks(
     col: Any,
     certain: Mapping[str, int] = MappingProxyType({}),
     may_be_mixed: bool = False,
+    is_replaced: Callable[[str, dict[str, Any]], bool] = _never,
 ) -> None:
     """
     Makes settings from a backup fit the collection: finds the local decks again, and
@@ -707,13 +719,15 @@ def relink_local_decks(
         certain: The ids of those that are known already, by tab (see ``tab_key``).
         may_be_mixed: See ``_can_adopt``. A sync knows the content of the spreadsheet, so
             this is only for what cannot wait for it.
+        is_replaced: Tells whether the name of a deck is no proof for a tab, because it has
+            other notes than when the backup was made (see ``LaterNotes.have_replaced``).
     """
     apply_marks(col)
     keys = keys_by_tab(get_meta())
     for tab, deck_id in certain.items():
         link_local_deck(keys.pop(tab), deck_id, col.decks.name(deck_id))
     # A deck that both a connected spreadsheet and another one could have is the first's.
-    for key in reversed(keys.values()):
+    for tab, key in reversed(keys.items()):
         # Read again, because each link may take a deck away from another one.
         info = get_known_decks()[key]
         deck = local_deck(col, info)
@@ -721,8 +735,10 @@ def relink_local_decks(
             # Another collection may have a deck of the user's own under this name.
             deck = col.decks.by_name(info["local_deck_name"])
             title = info["remote_deck_name"]
-            if not deck or not _can_adopt(
-                col, deck, key, title, may_be_mixed=may_be_mixed
+            if (
+                not deck
+                or is_replaced(tab, deck)
+                or not _can_adopt(col, deck, key, title, may_be_mixed=may_be_mixed)
             ):
                 continue
         link_local_deck(key, int(deck["id"]), deck["name"])

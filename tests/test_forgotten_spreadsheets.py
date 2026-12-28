@@ -14,7 +14,9 @@ import pytest
 from src import anki_ops
 from src import backup_system as bs
 from src import config_manager as cm
+from src import decks
 from src import naming
+from tests.backups import deck_name
 from tests.backups import old_backup
 from tests.conftest import ConnectedDeck
 
@@ -453,8 +455,8 @@ class TestDeckRenamedSince:
         self, col, connect, students, study, tmp_path, name, is_examined, is_in_backup
     ):
         """
-        Its notes are not in the backup, and nothing would create them again. They stay in
-        the old deck, which becomes the one of the second one again.
+        Its notes are not in the backup, and nothing would create them again. They stay as
+        they are in the old deck, although it was that of the second one at that time.
         """
         students("Ana")
         second = connect("SHEET2")
@@ -462,8 +464,8 @@ class TestDeckRenamedSince:
         [note_type_id] = second.info["note_types"]
         for note in second.notes().values():
             study(note, reviews=2)
-        if not is_in_backup:  # The note type
-            second.as_in_303(note_types={})
+        # Whether version 3.0.3 had registered the note type
+        second.as_in_303(**({} if is_in_backup else {"note_types": {}}))
         old_backup(col, tmp_path / "b.zip")
         second.forget()
         first = connect("SHEET1")
@@ -475,15 +477,16 @@ class TestDeckRenamedSince:
         if not is_examined:
             second.as_in_303()
 
-        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 5
+        kept = bs.restore_backup(tmp_path / "b.zip").kept_cards
 
+        assert kept == (5 if name.startswith("Sheets2Anki") else 0)
         # Regression: if no synchronization had examined the notes yet, the next one deleted
         # those of the first one.
         for _ in range(2):
-            assert notes_in(col) == studied(FIRST, 0) + studied(SECOND, 2)
+            assert notes_in(col) == studied(SECOND, 2)
+            assert notes_in(col, name) == studied(FIRST, 0)
             stats = second.sync(*SECOND)
             assert (stats.unchanged, stats.deleted, stats.warnings) == (5, 0, [])
-        assert col.decks.id_for_name(name) is None
 
 
 class TestItsDeckWasTakenOver:
@@ -574,6 +577,152 @@ class TestItsDeckWasTakenOver:
             assert (stats.created, stats.unchanged) == (0, unchanged)
             assert (stats.deleted, stats.warnings) == (0, [])
         assert col.card_count() == 10
+
+
+class TestOnlyTheBackupKnowsTheDeck:
+    """
+    The first one was still connected when the backup was made. Then the second one got its
+    deck and its note type, and replaced its notes. But the settings do not tell that any
+    more: it was disconnected, too, or it has another deck now, because the user had renamed
+    this one, and version 3.0.3 created all notes again.
+    """
+
+    @pytest.fixture
+    def path(self, col, sheet, tmp_path):
+        sheet.as_in_303()
+        old_backup(col, tmp_path / "b.zip")
+        return tmp_path / "b.zip"
+
+    @pytest.fixture
+    def synchronize(self, col, remote_deck):
+        def run(connected, *rows):
+            decks.ensure_local_deck(col, connected.key, remote_deck(*rows))
+            return connected.sync(*rows)
+
+        return run
+
+    @pytest.fixture
+    def replace(self, col, sheet, connect, study):
+        """Lets another one replace the notes of Ana. It has reviewed each card twice."""
+
+        def replace_notes(key, *rows):
+            note_type_id = sheet.notes()["Ana_1"].mid
+            col.remove_notes(col.find_notes("ID:Ana_*"))
+            sheet.forget()
+            second = connect(key)
+            register(second, note_type_id)
+            assert second.sync(*rows).created == len(rows)
+            for note_id in col.find_notes("ID:Ana_*"):
+                study(col.get_note(note_id), reviews=2)
+            second.as_in_303()
+            return second
+
+        return replace_notes
+
+    @pytest.fixture(params=["disconnected", "renamed"])
+    def second(self, request, col, path, replace, connect, remote_deck):
+        """The deck that was replaced, and a function that connects the second one again."""
+        second = replace("SHEET2", *SECOND)
+        deck_id = second.deck_id
+        if request.param == "disconnected":
+            second.forget()
+            return deck_id, lambda: connect("SHEET2", content=remote_deck(*SECOND))
+
+        [note_type_id] = second.info["note_types"]
+        # That version did not look into other decks.
+        col.db.execute("update notes set flds = 'hidden' || flds")
+        second = TestDeckRenamedSince.rename_deck(
+            col, connect, second, note_type_id, "Sheets2Anki::Bio"
+        )
+        col.db.execute("update notes set flds = replace(flds, 'hidden', '')")
+        second.as_in_303()
+        assert notes_in(col) == studied(SECOND, 0)
+        return deck_id, lambda: second
+
+    @pytest.mark.parametrize("restore", [bs.restore_settings, bs.restore_backup])
+    def test_both_go_on(self, col, sheet, path, second, synchronize, restore):
+        # Regression: the first one got the deck back. So its next synchronization replaced
+        # the notes of the second one, or the restore deleted them already.
+        deck_id, connect_again = second
+        reviews = 0 if restore is bs.restore_settings else 1
+
+        restore(path)
+
+        for _ in range(2):
+            assert notes_in(col, col.decks.name(deck_id)) == studied(SECOND, 2)
+            stats = synchronize(sheet, *FIRST)
+            assert (stats.updated, stats.deleted, stats.warnings) == (0, 0, [])
+        assert stats.unchanged == 5
+        stats = synchronize(connect_again(), *SECOND)
+        assert (stats.created, stats.deleted, stats.warnings) == (0, 0, [])
+        assert notes_in(col, col.decks.name(deck_id)) == studied(SECOND, 2)
+        assert notes_in(col, deck_name(col, sheet)) == studied(FIRST, reviews)
+
+    @pytest.mark.parametrize("restore", [bs.restore_settings, bs.restore_backup])
+    def test_an_older_note_is_left(
+        self, col, sheet, students, replace, synchronize, tmp_path, restore
+    ):
+        """
+        That proves that the deck and this note are those of the first one. The other notes
+        still are the second one's.
+        """
+        students("Ana", "Bia")
+        rows = [*FIRST, ("8", "First 8?", "A", "true", "Bia")]
+        assert sheet.sync(*rows).created == 1
+        sheet.as_in_303()
+        old_backup(col, tmp_path / "b.zip")
+        replace("SHEET2", *SECOND).forget()
+
+        restore(tmp_path / "b.zip")
+
+        for _ in range(2):
+            assert synchronize(sheet, *rows).deleted == 0
+        assert notes_in(col, "Sheets2Anki")[-5:] == studied(SECOND, 2)
+        reviews = 0 if restore is bs.restore_settings else 1
+        first = sorted([*studied(FIRST, reviews), ("First 8?", 0)])
+        assert notes_in(col, "Sheets2Anki")[:-5] == first
+
+    def test_the_backup_lacks_the_deck(
+        self, col, sheet, replace, synchronize, tmp_path
+    ):
+        """
+        The user had moved it, and version 3.0.3 only saved decks below the root deck. Then
+        that version created all notes again, and the user deleted the first ones.
+        """
+        col.decks.rename(sheet.deck_id, "Bio")
+        sheet.as_in_303()
+        old_backup(col, tmp_path / "b.zip")
+        col.decks.remove([sheet.deck_id])
+        assert synchronize(sheet, *FIRST).created == 5
+        assert deck_name(col, sheet) == DECK
+        replace("SHEET2", *SECOND).forget()
+
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 5
+
+        assert sheet.info["local_deck_id"] is None
+        for created in (5, 0):
+            stats = synchronize(sheet, *FIRST)
+            assert (stats.created, stats.updated, stats.deleted) == (created, 0, 0)
+            assert notes_in(col) == studied(SECOND, 2)
+        assert notes_in(col, deck_name(col, sheet)) == studied(FIRST, 0)
+
+    @pytest.mark.parametrize("has_marks", [False, True])
+    def test_its_own_notes(self, col, sheet, path, replace, synchronize, has_marks):
+        """Version 3.0.3 created them again when it was disconnected and connected again."""
+        again = replace("SHEET1", *FIRST)
+        deck_id = again.deck_id
+        if has_marks:
+            again.sync(*FIRST)
+            cm.forget_deck(cm.disconnect_deck(again.url))
+        else:
+            again.forget()
+
+        bs.restore_settings(path)
+
+        assert sheet.info["local_deck_id"] == (deck_id if has_marks else None)
+        assert synchronize(sheet, *FIRST).unchanged == 5
+        assert sheet.deck_id == deck_id
+        assert notes_in(col, "Sheets2Anki") == studied(FIRST, 2)
 
 
 @pytest.mark.parametrize("is_shared", [False, True])

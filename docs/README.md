@@ -166,6 +166,8 @@ Each module starts with a docstring that says what it does and which rules it fo
   dictionaries.
 - **`backup_decks.py`** — exports the decks for a backup, and replaces the present ones with
   them.
+- **`later_notes.py`** — finds out which decks and note types may be those of another
+  spreadsheet by now, although a backup says otherwise.
 - **`debug.py`** — the debug log.
 
 ### Cards and AI
@@ -423,6 +425,10 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   restored deck gets it.
 - Spreadsheets that were connected since then stay connected, also if only the settings are
   restored. No two of them ever share a deck.
+- What only the backup tells about a deck or a note type may not be true any more: version 3.0.3
+  gave those of a disconnected spreadsheet to the next one with the same title. If all notes
+  they have were created since the backup, the restore leaves it to the next sync to find out
+  whose they are, by their questions (`later_notes.py`).
 - The settings take effect in the cards at once. There is one exception: mobile support stays
   off if it would write a key into the cards that is not in them now.
 - Anki's "Undo" would only bring back the decks, but not the settings that belong to them. So
