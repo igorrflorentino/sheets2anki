@@ -71,9 +71,18 @@ def known_students(students: dict[str, Any] | None = None) -> list[str]:
     )
 
 
-def note_type_owners(deck_info: dict[str, Any]) -> dict[int, Owner]:
-    """Returns the student and kind of each note type registered for a deck."""
-    students = known_students()
+def note_type_owners(
+    deck_info: dict[str, Any], students: list[str] | None = None
+) -> dict[int, Owner]:
+    """
+    Returns the student and kind of each note type registered for a deck.
+
+    Args:
+        students: See ``known_students``. By default, they are read from the settings, which
+            takes too long in a loop over all decks.
+    """
+    if students is None:
+        students = known_students()
     deck = naming.nfc(deck_info.get("remote_deck_name") or "")
     owners = {}
     for note_type_id, name in deck_info["note_types"].items():
@@ -437,10 +446,11 @@ def rename_deck_in_note_types(col: Any, url: str, old: str, new: str) -> int:
 
 def _registered_kinds() -> dict[int, str]:
     """Returns the kind of every note type registered for any deck."""
+    students = known_students()
     return {
         note_type_id: kind
         for info in get_known_decks().values()
-        for note_type_id, (_, kind) in note_type_owners(info).items()
+        for note_type_id, (_, kind) in note_type_owners(info, students).items()
     }
 
 

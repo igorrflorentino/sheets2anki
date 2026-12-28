@@ -572,11 +572,12 @@ class _SameTab(Exception):
 
 def _prefixes(*settings: dict[str, Any]) -> tuple[str, ...]:
     """Returns how the keys of all students start that occur in these settings."""
+    known = known_students()
     students: set[str] = set()
     for meta in settings:
         students.update(known_students(meta["students"]))
         for info in decks_by_tab(meta).values():
-            owners = note_type_owners(info).values()
+            owners = note_type_owners(info, known).values()
             students.update(student for student, _ in owners if student)
     return tuple(map(naming.key_prefix, students))
 
@@ -658,8 +659,9 @@ def _new_cards(
         created: When the backup was made.
     """
     connected = {tab_of(key, info) for key, info in stored["decks"].items()}
+    known = known_students()
     owners = {
-        tab: note_type_owners(info)
+        tab: note_type_owners(info, known)
         for tab, info in decks_by_tab(present).items()
         if tab in connected and tab in names
     }
