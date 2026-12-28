@@ -142,6 +142,23 @@ def remove_notes_from_decks(
     col.remove_cards_and_orphaned_notes(cards)
 
 
+def force_one_way_sync_if_restored(col: Any) -> None:
+    """
+    Keeps AnkiWeb from merging the collection if it has cards or notes again that had been
+    deleted.
+
+    Anki remembers what was deleted, and does not tell AnkiWeb a second time. So once the
+    user deletes one of them again, the numbers of cards differ, and synchronizing fails
+    with an error, on each device. Only a one-way synchronization makes all of them forget.
+    """
+    again = col.db.scalar(
+        "select 1 from graves where type = 0 and oid in (select id from cards) "
+        "or type = 1 and oid in (select id from notes) limit 1"
+    )
+    if again:
+        col.set_schema_modified()
+
+
 def forget_undo_history(col: Any) -> None:
     """
     Makes sure that nothing that happened so far can be undone, or done again.

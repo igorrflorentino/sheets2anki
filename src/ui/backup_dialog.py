@@ -19,6 +19,7 @@ from typing import Any
 
 from .. import backup_system
 from ..ankiweb_sync import one_way_sync_notice
+from ..ankiweb_sync import one_way_sync_warning
 from ..background import wait_until_painted
 from ..compat import APPLICATION_MODAL
 from ..compat import QButtonGroup
@@ -804,6 +805,7 @@ class BackupDialog(QDialog):
     def _restore_full_backup(self):
         """Restores the settings and the decks of a backup."""
         path = self._get_open_filename()
+        warning = one_way_sync_warning("Restoring decks")
         if not path or not StyledMessageBox.question(
             self,
             "Confirm Restoration",
@@ -824,6 +826,7 @@ class BackupDialog(QDialog):
                 "other decks, stay as they are, too.\n\n"
                 "Anki's 'Undo' does not work here: changes and reviews made since the "
                 "backup are only in the safety backup afterwards."
+                + (f"\n\n{warning}" if warning else "")
             ),
             yes_text="Restore",
             no_text="Cancel",
@@ -844,7 +847,9 @@ class BackupDialog(QDialog):
                 parts.append(
                     f"{restored.kept_cards} card(s) that are not in the backup were kept."
                 )
-            parts.append(one_way_sync_notice(had_schema_changes))
+            parts.append(
+                one_way_sync_notice(had_schema_changes, "The decks were replaced")
+            )
             self._show_restored("\n\n".join(filter(None, parts)), restored)
 
     def _show_restored(self, text: str, restored: backup_system.Restored) -> None:

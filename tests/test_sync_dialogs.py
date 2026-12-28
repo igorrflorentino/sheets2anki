@@ -236,4 +236,4 @@ class TestDataRemovalQuestion:
 
         confirm_data_removal({"Bia": 1})
 
-        assert "synchronize with AnkiWeb first" in dialogs.text
+        assert "with AnkiWeb first, then this computer" in dialogs.text

@@ -270,6 +270,28 @@ class TestNotes:
         }
 
 
+@pytest.mark.parametrize(
+    ("kind", "is_forced"), [("card", True), ("note", True), ("deck", False)]
+)
+def test_what_ankiweb_cannot_merge(col, add_basic, kind, is_forced):
+    """Something that Anki remembers as deleted exists again."""
+    note = add_basic("Deck")
+    [card] = note.cards()
+    ids = {"card": card.id, "note": note.id, "deck": card.did}
+    col.db.execute("update col set scm = 0, ls = 1")  # It was synchronized before.
+
+    anki_ops.force_one_way_sync_if_restored(col)
+    assert not col.schema_changed()
+
+    col.db.execute(
+        "insert into graves (usn, oid, type) values (0, ?, ?)",
+        ids[kind],
+        [*ids].index(kind),
+    )
+    anki_ops.force_one_way_sync_if_restored(col)
+    assert col.schema_changed() == is_forced
+
+
 def test_note_types_of_the_add_on(col):
     created = note_types.create_model(col, "Sheets2Anki - X - Cloze", "Cloze")
     col.models.add_dict(

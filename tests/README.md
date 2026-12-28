@@ -60,6 +60,7 @@ These have to be asked for:
 | `col` | A real, empty collection, open in the main window. |
 | `connect` | A connected spreadsheet: `deck = connect()`, then `deck.sync([...])` and `deck.notes()`. |
 | `students` | Enables students: `students("Ana", "Bia")`. |
+| `folder` | An empty folder for backups. |
 | `add_basic` | Adds a note that belongs to the user, not to the add-on. |
 | `study` | Gives a card a review history. |
 | `card_page` | Shows cards in the web engine, on a computer or a phone, with or without a connection. |

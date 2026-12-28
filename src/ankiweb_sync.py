@@ -47,10 +47,13 @@ def execute_ankiweb_sync_if_configured() -> bool:
     return True
 
 
-def one_way_sync_warning() -> str:
+def one_way_sync_warning(change: str = "Deleting note types") -> str:
     """
-    Explains what deleting note types does to the next AnkiWeb sync. For questions that
-    are asked before it happens.
+    Explains what a change does to the next AnkiWeb sync. For questions that are asked
+    before it happens.
+
+    Args:
+        change: What the text begins with.
 
     Returns:
         The text, or "" if AnkiWeb is not used or that sync cannot merge anyway.
@@ -58,19 +61,22 @@ def one_way_sync_warning() -> str:
     if not can_sync_ankiweb() or mw.col.schema_changed():
         return ""
     return (
-        "Deleting note types keeps the next AnkiWeb sync from merging both sides: Anki "
-        "will ask which one to keep. If you also study on other devices, cancel and "
-        "synchronize with AnkiWeb first, so that no reviews are lost."
+        f"{change} keeps the next AnkiWeb sync from merging both sides: Anki will ask "
+        f"which one to keep. If you also study on other devices, cancel, and synchronize "
+        f"them with AnkiWeb first, then this computer, so that no reviews are lost."
     )
 
 
-def one_way_sync_notice(schema_changed_before: bool) -> str:
+def one_way_sync_notice(
+    schema_changed_before: bool, change: str = "The note types were changed"
+) -> str:
     """
     Explains the question Anki is going to ask, if it can no longer merge the collection
     with the one on AnkiWeb.
 
     Args:
         schema_changed_before: ``col.schema_changed()`` before the add-on's changes.
+        change: What the text begins with.
 
     Returns:
         The text, or "" if those changes made no difference, or AnkiWeb is not used.
@@ -78,10 +84,9 @@ def one_way_sync_notice(schema_changed_before: bool) -> str:
     if schema_changed_before or not can_sync_ankiweb() or not mw.col.schema_changed():
         return ""
     return (
-        "The note types were changed, so the next AnkiWeb sync cannot merge both sides: "
-        "Anki will ask which one to keep. 'Upload to AnkiWeb' keeps what is on this "
-        "computer. Reviews made on other devices since the last AnkiWeb sync are lost "
-        "with it."
+        f"{change}, so the next AnkiWeb sync cannot merge both sides: Anki will ask which "
+        f"one to keep. 'Upload to AnkiWeb' keeps what is on this computer. Reviews made on "
+        f"other devices since the last AnkiWeb sync are lost with it."
     )
 
 

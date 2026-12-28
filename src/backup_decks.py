@@ -741,6 +741,7 @@ def _replace_everything(
     anki_ops.remove_empty_decks(col, left, keep=local_deck_ids(col).values())
     _find_foreign_notes(col, plan, stored, others)
     _check_what_is_missing(col, plan, others, in_package, kept)
+    anki_ops.force_one_way_sync_if_restored(col)
     set_tabs(tabs)
 
 

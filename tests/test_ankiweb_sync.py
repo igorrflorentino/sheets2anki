@@ -43,7 +43,7 @@ class TestOneWayNotice:
         assert col.schema_changed()
 
     def test_warning_beforehand(self, col, mw):
-        assert "synchronize with AnkiWeb first" in ankiweb_sync.one_way_sync_warning()
+        assert "with AnkiWeb first, then this" in ankiweb_sync.one_way_sync_warning()
 
         mw.pm.sync_auth.return_value = None
         assert ankiweb_sync.one_way_sync_warning() == ""

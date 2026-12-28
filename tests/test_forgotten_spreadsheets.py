@@ -15,8 +15,8 @@ from src import anki_ops
 from src import backup_system as bs
 from src import config_manager as cm
 from src import naming
+from tests.backups import old_backup
 from tests.conftest import ConnectedDeck
-from tests.test_backup_system import old_backup
 
 pytestmark = pytest.mark.integration
 

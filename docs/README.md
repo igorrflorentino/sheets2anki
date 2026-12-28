@@ -324,7 +324,9 @@ history:
 > adding fields to a note type force Anki into a one-way sync, in which one side is lost.
 > Creating and renaming note types, and changing templates, do not. If a change of yours can
 > cause this, tell the user (`ankiweb_sync.one_way_sync_warning()` before it, or
-> `one_way_sync_notice()` after it).
+> `one_way_sync_notice()` after it). A full restore causes it on purpose, like Anki itself
+> when it opens a backup: Anki does not tell AnkiWeb twice that a card was deleted, so merging
+> would fail once a restored card is deleted again.
 
 ## Card-side features & the AI layer
 

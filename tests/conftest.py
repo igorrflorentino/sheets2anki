@@ -593,6 +593,16 @@ def add_by_hand(col, deck):
 
 
 @pytest.fixture
+def folder(tmp_path, addon_dir):
+    """The backup folder."""
+    from src.config_manager import set_auto_backup_config
+
+    path = tmp_path / "backups"
+    set_auto_backup_config(directory=str(path))
+    return path
+
+
+@pytest.fixture
 def add_basic(col):
     """Adds a note of the user's own: ``add_basic("Deck", "front")``."""
 

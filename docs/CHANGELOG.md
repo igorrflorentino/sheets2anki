@@ -168,6 +168,9 @@ In these cases, notes were deleted and created again, and all their cards were n
   backup. It deletes the cards the add-on created since the backup, and the next sync creates
   them again. "Undo" cannot take a restore back, but the safety backup that is created before
   it can.
+- After a full restore, Anki asks which side to keep in the next AnkiWeb sync, like after
+  restoring a backup of Anki itself. Before, synchronizing failed on all devices once you
+  deleted a restored card. The window tells you what to do first, so that no reviews are lost.
 - Spreadsheets that you connected after a backup stay connected when you restore it. The
   restored settings take effect in your cards at once. If one of your own decks has the name of
   a restored one by now, the restored one gets a number.

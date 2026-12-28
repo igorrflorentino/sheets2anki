@@ -235,7 +235,7 @@ class TestDisconnectDialog:
 
         click(dialog, "Disconnect Selected")
 
-        assert ("synchronize with AnkiWeb first" in dialogs.text) == delete
+        assert ("with AnkiWeb first, then this computer" in dialogs.text) == delete
 
     def test_declining_the_question_goes_back(self, decks, dialogs):
         dialog = DisconnectDialog()

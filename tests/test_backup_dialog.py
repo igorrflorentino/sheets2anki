@@ -26,14 +26,6 @@ ROW = ("1", "Q?", "A!", "true", "Ana")
 
 
 @pytest.fixture
-def folder(tmp_path):
-    """The backup folder."""
-    path = tmp_path / "backups"
-    cm.set_auto_backup_config(directory=str(path))
-    return path
-
-
-@pytest.fixture
 def deck(connect, students, folder):
     """A synchronized deck."""
     students("Ana")
@@ -272,20 +264,23 @@ class TestRestoring:
         assert deck.notes().keys() == {"Ana_1"}
 
     @pytest.mark.parametrize("is_logged_in", [False, True])
-    def test_ankiweb_may_have_to_choose_a_side(
-        self, mw, col, deck, dialogs, choose, tmp_path, monkeypatch, is_logged_in
+    def test_ankiweb_has_to_choose_a_side(
+        self, mw, col, deck, dialogs, choose, tmp_path, is_logged_in
     ):
         backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
         choose(tmp_path / "b.zip")
         mw.pm.sync_auth.return_value = object() if is_logged_in else None
-        states = iter([False, True])
-        monkeypatch.setattr(col, "schema_changed", lambda: next(states))
+        col.db.execute("update col set scm = 0, ls = 1")  # It was synchronized before.
         dialogs.answer(True)
 
         execute(BackupDialog(), "Full Restore")
 
-        assert "Restore Complete" in dialogs.text
-        assert ("Upload to AnkiWeb" in dialogs.text) == is_logged_in
+        question, result = dialogs.texts
+        warning = "Restoring decks keeps the next AnkiWeb sync from merging"
+        assert (warning in question) == is_logged_in
+        assert "Restore Complete" in result
+        notice = "The decks were replaced, so the next AnkiWeb sync cannot merge"
+        assert (notice in result) == is_logged_in
 
     def test_damaged_settings_can_be_repaired(
         self, deck, dialogs, choose, damage_settings, tmp_path
