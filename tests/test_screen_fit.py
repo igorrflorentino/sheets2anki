@@ -202,10 +202,11 @@ def test_lists_get_smaller_before_everything_scrolls(name, show, screen):
     lists = [a for a in area.findChildren(QAbstractScrollArea) if a.isVisible()]
     height = lists[0].height()
 
-    window.resize(window.width(), window.height() - 25)
+    # Not much: with high letters, a list has little more than its smallest height.
+    window.resize(window.width(), window.height() - 10)
     QApplication.processEvents()
 
-    assert lists[0].height() == height - 25
+    assert lists[0].height() == height - 10
     assert scroll_range(window) == (0, 0)
 
     window.resize(window.width(), 1)

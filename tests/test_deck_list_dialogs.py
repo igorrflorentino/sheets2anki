@@ -104,8 +104,10 @@ class TestDeckList:
 
         boxes = dialog.deck_list.checkboxes
         for key, box in boxes.items():
-            assert box.text().startswith("Mathematics && Physics")
-            assert "…" in box.text() and box.text().endswith(f"part {key}")
+            # How much of the name fits in depends on the fonts of the computer.
+            start, end = box.text().split("…")
+            assert start and title.replace("&", "&&").startswith(start)
+            assert end.endswith(f"part {key}")
             assert tooltip(box)[0] == f"Remote deck: {title * 2}part {key}"
         short = boxes["S1"].text()
         copy_button = next(
@@ -114,7 +116,7 @@ class TestDeckList:
         assert copy_button.visibleRegion().boundingRect() == copy_button.rect()
 
         dialog.resize(dialog.width() + 300, dialog.height())
-        assert len(boxes["S1"].text()) > len(short) + 20
+        assert len(boxes["S1"].text()) > len(short)
         dialog.close()
 
     def test_the_selection_buttons(self, decks):
