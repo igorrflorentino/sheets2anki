@@ -169,19 +169,17 @@ def remove_unused_note_types(col: Any, note_type_ids: Iterable[Any]) -> list[int
     Anki asks for a one-way AnkiWeb sync after a note type was removed.
 
     Returns:
-        Ids that no longer exist afterwards (removed now, or already missing).
+        The ids of those that were removed. One that does not exist here is not among
+        them, because it may be in the collection of another profile.
     """
-    gone = []
+    removed = []
     for raw_id in note_type_ids:
         note_type = col.models.get(int(raw_id))
-        if note_type is None:
-            gone.append(int(raw_id))
-        elif note_type["name"].startswith(PREFIX) and not col.models.use_count(
-            note_type
-        ):
+        is_ours = note_type and note_type["name"].startswith(PREFIX)
+        if is_ours and not col.models.use_count(note_type):
             col.models.remove(note_type["id"])
-            gone.append(int(raw_id))
-    return gone
+            removed.append(int(raw_id))
+    return removed
 
 
 def remove_empty_decks(
@@ -238,11 +236,18 @@ def note_counts(col: Any, deck_ids: Iterable[int] | None = None) -> Counter[int]
     return Counter(_ids_from_cards(col, query, deck_ids))
 
 
-def hold_all_notes_of(
-    col: Any, deck_ids: Iterable[int], note_type_ids: Iterable[int]
-) -> bool:
-    """Checks whether no note of these note types is only in other decks."""
-    notes = note_ids_of_types(col, note_type_ids)
+def card_counts(col: Any, note_type_ids: Iterable[int]) -> Counter[int]:
+    """Returns the number of cards of these note types in each deck."""
+    query = (
+        "select case odid when 0 then did else odid end, count() from cards "
+        "where nid in (select id from notes where mid in ({})) group by 1"
+    )
+    return Counter(dict(col.db.all(query.format(_placeholders(note_type_ids)))))
+
+
+def hold_all_notes_of(col: Any, deck_ids: Iterable[int], note_type_id: int) -> bool:
+    """Checks whether no note of this note type is only in other decks."""
+    notes = note_ids_of_types(col, [note_type_id])
     return set(notes) <= set(note_ids_in_decks(col, deck_ids))
 
 

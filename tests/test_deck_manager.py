@@ -340,7 +340,7 @@ class TestDisconnecting:
         assert "Local Data Not Deleted" in dialogs.texts[-1]
         assert "Sheets2Anki::Biology: division by zero" in dialogs.texts[-1]
         # Whatever is left goes on if the spreadsheet is connected again.
-        assert "S1" in cm.get_disconnected_decks()
+        assert "S1#" in cm.get_disconnected_decks()
 
     def test_the_names_the_decks_have_now(self, col, connect, disconnect, dialogs):
         # Regression: a deck renamed in Anki had its old name until the next sync.

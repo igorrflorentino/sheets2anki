@@ -276,7 +276,7 @@ class TestDecks:
     ):
         other, deck = connect("SHEET1", "Biology"), connect("SHEET2", "Physics")
         other.sync(("1", "other", "a"))
-        cm.disconnect_deck(other.url, remember=False)
+        other.forget()
         col.decks.remove([deck.deck_id])
         publish("SHEET2", ("1", "q", "a"), title="Biology")
 
@@ -337,7 +337,7 @@ class TestDecks:
         publish("SHEET1", *[(str(n), f"q{n}", "a") for n in range(5)])
         syncDecks()
         cards = [study(note).id for note in first.notes().values()]
-        cm.disconnect_deck(first.url, remember=False)
+        first.forget()
 
         second = connect("SHEET2", "Biology")
         assert second.info["local_deck_name"] == "Sheets2Anki::Biology"
@@ -461,6 +461,33 @@ class TestAnotherCollection:
         other.close()
         assert decks == ["Sheets2Anki::Biology"]
 
+    def test_a_student_disabled_in_two_profiles(
+        self, col, mw, connect, publish, students, asked, tmp_path
+    ):
+        # Regression: after the first one had removed Bia's notes, the second one did not
+        # know them any more. If only a few were left, and their row was gone, they stayed.
+        students("Ana", "Bia", auto_remove_disabled_students=True)
+        deck = connect("SHEET1", "Biology")
+        other = Collection(str(tmp_path / "other.anki2"))
+        publish("SHEET1", ("1", "q", "a", "true", "Ana, Bia"), title="Biology")
+        for mw.col in (col, other):
+            syncDecks()
+        students("Ana")
+        publish("SHEET1", ("2", "q", "a", "true", "Ana, Bia"), title="Biology")
+
+        for mw.col in (col, other):
+            asked.reply(True)
+            assert syncDecks().is_complete
+
+            assert "• Bia (1 note)" in asked[-1]
+            keys = [mw.col.get_note(i)["ID"] for i in mw.col.find_notes("")]
+            assert keys == ["Ana_2"]
+        assert len(asked) == 2
+        assert set(deck.info["note_types"].values()) == {
+            "Sheets2Anki - Biology - Ana - Basic"
+        }
+        other.close()
+
     def test_a_backup_of_anki_was_opened(self, col, mw, connect, publish, tmp_path):
         """The settings know note types and names that the collection does not have."""
         deck = connect("SHEET1", "Biology")
@@ -580,7 +607,7 @@ class TestDisabledStudents:
         publish("SHEET1", *rows, title="Biology")
         syncDecks()
         notes = {note.id: note["QUESTION"] for note in first.notes().values()}
-        cm.disconnect_deck(first.url, remember=False)  # as version 3.0.3 did
+        first.forget()
 
         connect("SHEET2", "Biology")
         rows = [(str(n), f"other {n}", "a", "true", "Ana, Bia") for n in range(3)]

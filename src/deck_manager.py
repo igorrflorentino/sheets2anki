@@ -13,6 +13,7 @@ from .background import run_off_thread
 from .compat import QInputDialog
 from .compat import mw
 from .config_manager import disconnect_deck
+from .config_manager import forget_deck
 from .config_manager import get_deck_id
 from .config_manager import get_deck_info
 from .config_manager import get_remote_decks
@@ -160,23 +161,24 @@ def _disconnect(url: str, delete_local_data: bool) -> None:
     note_types = DeckNoteTypes(mw.col, url, area)
     note_types.adopt_by_name(partial(anki_ops.hold_all_notes_of, mw.col, area))
     # Comes first: if the settings cannot be written, nothing must be deleted either.
-    disconnect_deck(url)
+    deck_key = disconnect_deck(url)
     try:
-        _delete_local_data(url, area, note_types.exclusive)
+        _delete_local_data(deck_key, area, note_types.exclusive)
     except Exception as e:
         add_debug_message(traceback.format_exc(), "DECK_MANAGER")
         raise _IncompleteDeletionError(str(e)) from e
 
 
-def _delete_local_data(url: str, area: list[int], note_type_ids: set[int]) -> None:
+def _delete_local_data(deck_key: str, area: list[int], note_type_ids: set[int]) -> None:
     """Deletes the local data of a deck that was just disconnected, and forgets it."""
     notes = anki_ops.remove_decks(mw.col, area)
     gone = anki_ops.remove_unused_note_types(mw.col, note_type_ids)
     # What is remembered of the deck still tells which options group was its own.
     cleanup_orphaned_deck_option_groups()
-    disconnect_deck(url, remember=False)
+    forget_deck(deck_key)
     add_debug_message(
-        f"Deleted {notes} notes and {len(gone)} note types of {url}", "DECK_MANAGER"
+        f"Deleted {notes} notes and {len(gone)} note types of {deck_key}",
+        "DECK_MANAGER",
     )
 
 

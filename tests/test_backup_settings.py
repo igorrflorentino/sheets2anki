@@ -1,0 +1,370 @@
+"""What a restore makes of the settings in a backup and the present ones."""
+
+import copy
+
+import pytest
+
+from src import config_manager as cm
+from src.backup_settings import learn_decks
+from src.backup_settings import settings_to_restore
+from src.backup_settings import unite_tabs
+from src.backup_settings import with_present_tabs
+
+pytestmark = pytest.mark.unit
+
+
+def entry(deck=None, *note_types, gid=None, others=(), unclear=None, **fields):
+    """What is known of a spreadsheet whose local deck has the id ``deck``."""
+    return {
+        "remote_deck_name": "Biology",
+        "local_deck_id": deck,
+        "local_deck_name": "Sheets2Anki::Biology",
+        "other_deck_ids": list(others),
+        "note_types": {str(i): f"name of {i}" for i in note_types},
+        "unclear_notes": {str(i): [] for i in note_types} | (unclear or {}),
+        "sheet_gid": gid,
+        "deletion_declined": False,
+        **fields,
+    }
+
+
+def settings(connected=None, disconnected=None, **sections):
+    """Settings with some decks, connected ones by spreadsheet and others by tab."""
+    decks = {"decks": connected or {}, "disconnected_decks": disconnected or {}}
+    return cm.complete_meta({**decks, **sections})
+
+
+def known(meta):
+    """The local deck and note types of each spreadsheet."""
+    return {
+        key: (info["local_deck_id"], info["other_deck_ids"], [*info["note_types"]])
+        for key, info in cm.known_decks(meta).items()
+    }
+
+
+class TestTheSameTabUnderAnotherLink:
+    """A link that names no tab leads to the first one."""
+
+    def test_it_is_connected_with_another_link_now(self):
+        stored = settings({"S1": entry(10, 1)})
+        before = copy.deepcopy(stored)
+        current = settings({"S1": entry(10, 1, 2, gid="0")})
+
+        result = with_present_tabs(stored, current)
+
+        assert result["decks"]["S1"]["sheet_gid"] == "0"
+        assert stored == before
+
+    @pytest.mark.parametrize("gid", [None, "0"])
+    def test_it_was_disconnected_then(self, gid):
+        now = "0" if gid is None else None
+        stored = settings({}, {"S1": entry(10, 1, gid=gid), "S2": entry(20, 2)})
+        current = settings({}, {"S1": entry(None, 1, gid=now, others=[10])})
+
+        result = with_present_tabs(stored, current)
+
+        decks = result["disconnected_decks"]
+        assert {tab: info["sheet_gid"] for tab, info in decks.items()} == {
+            f"S1#{now or ''}": now,
+            "S2#": None,
+        }
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            {"S1": entry(11, 1, gid="0")},
+            {"S1": entry(10, 2, gid="0")},
+            {"S2": entry(10, 1, gid="0")},
+        ],
+    )
+    def test_it_is_not_the_same(self, other):
+        stored = settings({"S1": entry(10, 1)})
+
+        assert with_present_tabs(stored, settings(other)) == stored
+
+    def test_both_links_are_known(self):
+        """Then they lead to two tabs, even if they have something in common."""
+        one = settings({"S1": entry(10, 1)})
+        both = settings({"S1": entry(10, 1, gid="0")}, {"S1": entry(10, 1)})
+
+        assert with_present_tabs(one, both) == one
+        assert with_present_tabs(both, one) == both
+
+    def test_the_connected_one_comes_first(self):
+        """And each tab of today only stands for one of then."""
+        stored = settings({"S1": entry(10, 1)}, {"S1": entry(10, 1, gid="5")})
+        now = {f"S1#{gid}": entry(10, 1, gid=gid) for gid in "78"}
+        current = settings({"S1": entry(10, 1, gid="0")}, now)
+
+        result = with_present_tabs(stored, current)
+
+        assert list(cm.decks_by_tab(result)) == ["S1#8", "S1#0"]
+
+    @pytest.mark.parametrize("connected", ["old", "new", "none"])
+    def test_it_was_found_out_later(self, connected):
+        decks = {
+            "old": entry(None, 1, others=[9]),
+            "new": entry(10, 2, gid="0", unclear={"2": [5]}),
+        }
+        is_connected = {"S1": decks.pop(connected)} if connected in decks else {}
+        meta = settings(is_connected, {f"S1#{k}": v for k, v in decks.items()})
+
+        unite_tabs(meta, "S1#", "S1#0")
+
+        key = "S1" if connected in ("old", "new") else "S1#0"
+        assert known(meta) == {key: (10, [9], ["2", "1"])}
+        info = cm.known_decks(meta)[key]
+        assert (info["sheet_gid"], info["unclear_notes"]) == ("0", {"2": [5], "1": []})
+
+
+class TestLearning:
+    """The present settings may not know what the backup does."""
+
+    def test_an_unknown_deck(self):
+        """It is only added, not connected."""
+        stored = settings({"S1": entry(10, 1, last_sync=5)}, {"S1": entry(11, gid="7")})
+        meta = settings({"S2": entry(20, 2)})
+
+        learn_decks(meta, stored)
+
+        assert known(meta) == {
+            "S1#": (10, [], ["1"]),
+            "S1#7": (11, [], []),
+            "S2": (20, [], ["2"]),
+        }
+        learned = meta["disconnected_decks"]["S1#"]
+        assert "last_sync" not in learned
+        learned["unclear_notes"]["1"].append(5)
+        assert stored["decks"]["S1"]["unclear_notes"] == {"1": []}
+
+    @pytest.mark.parametrize("is_connected", [True, False])
+    def test_a_known_deck(self, is_connected):
+        """What it has now comes first."""
+        now = entry(12, 2, unclear={"2": [7]})
+        meta = settings({"S1": now}) if is_connected else settings({}, {"S1": now})
+
+        learn_decks(meta, settings({"S1": entry(10, 1, 2, others=[9])}))
+
+        key = "S1" if is_connected else "S1#"
+        assert known(meta) == {key: (12, [9, 10], ["2", "1"])}
+        unclear = cm.known_decks(meta)[key]["unclear_notes"]
+        assert unclear == {"2": [7], "1": []}
+
+    @pytest.mark.parametrize("is_known", [True, False])
+    def test_the_deck_of_another_spreadsheet(self, is_known):
+        """
+        In version 3.0.3, a new spreadsheet with the same title got the deck and the note
+        types of the one before.
+        """
+        # Regression: both had this deck. Each of them overwrote the notes of the other.
+        others = {"S1": entry(None, 3)} if is_known else {}
+        meta = settings({"S2": entry(10, 1, 2)}, others)
+
+        learn_decks(meta, settings({"S1": entry(10, 1, 4, others=[9])}))
+
+        assert known(meta)["S2"] == (10, [], ["1", "2"])
+        types = ["3", "4"] if is_known else ["4"]
+        assert known(meta)["S1#"] == (None, [9], types)
+
+    def test_two_with_the_same_deck(self):
+        """In settings of version 3.0.3, the connected one is right."""
+        meta = settings()
+
+        learn_decks(meta, settings({"S1": entry(10, 1)}, {"S2": entry(10, 1, 2)}))
+
+        assert known(meta) == {"S1#": (10, [], ["1"]), "S2#": (None, [], ["2"])}
+
+    def test_a_note_type_of_another_spreadsheet(self):
+        """Version 3.0.3 used one for two decks. So the notes elsewhere may be of both."""
+        meta = settings({"S2": entry(20, 1)})
+
+        learn_decks(meta, settings({"S1": entry(10, 1, 2)}))
+
+        assert known(meta)["S1#"] == (10, [], ["1", "2"])
+        assert meta["disconnected_decks"]["S1#"]["unclear_notes"] == {"2": []}
+
+
+class TestDecks:
+    """The notes stay, or those of the backup come back."""
+
+    def test_what_the_notes_have_now_stays(self):
+        stored = settings({"S1": entry(10, 1, remote_deck_name="Bio", is_sync=False)})
+        now = entry(12, 1, 2, others=[10], unclear={"1": [5]})
+        current = settings({"S1": {**now, "deletion_declined": True}})
+
+        info = settings_to_restore(current, stored, with_decks=False)["decks"]["S1"]
+
+        assert info["remote_deck_name"] == "Bio"
+        assert info["is_sync"] is False
+        assert (info["local_deck_id"], info["other_deck_ids"]) == (12, [10])
+        assert list(info["note_types"]) == ["1", "2"]
+        assert info["unclear_notes"] == {"1": [5], "2": []}
+        # Regression: a refused deletion was forgotten, and the notes deleted.
+        assert info["deletion_declined"] is True
+
+    def test_the_names_are_those_of_the_backup(self):
+        stored = settings({"S1": entry(10, 1)})
+        current = settings({"S1": entry(10, 1, 2)})
+        current["decks"]["S1"]["note_types"]["1"] = "renamed since"
+
+        info = settings_to_restore(current, stored, with_decks=False)["decks"]["S1"]
+
+        assert info["note_types"] == {"1": "name of 1", "2": "name of 2"}
+
+    def test_the_notes_come_back(self):
+        """Those of both may be there, so all that is known of them counts."""
+        stored = entry(10, 1, 3, 4, unclear={"1": [5, 6], "4": [8]}, others=[9])
+        del stored["unclear_notes"]["3"]
+        now = entry(12, 1, 2, 3, unclear={"1": [6, 7]}, others=[11])
+
+        result = settings_to_restore(
+            settings({"S1": now}), settings({"S1": stored}), with_decks=True
+        )
+
+        info = result["decks"]["S1"]
+        assert {*info["note_types"]} == {"1", "2", "3", "4"}
+        assert info["unclear_notes"] == {"1": [5, 6, 7], "2": [], "4": [8]}
+        # The decks are replaced later. Until then, these are right.
+        assert (info["local_deck_id"], info["other_deck_ids"]) == (12, [11])
+
+    @pytest.mark.parametrize(
+        ("now", "then"), [(True, False), (False, True), (False, False)]
+    )
+    def test_a_refused_deletion(self, now, then):
+        current, stored = (
+            settings({"S1": entry(10, 1, deletion_declined=is_declined)})
+            for is_declined in (now, then)
+        )
+
+        result = settings_to_restore(current, stored, with_decks=True)
+
+        assert result["decks"]["S1"]["deletion_declined"] is (now or then)
+
+    @pytest.mark.parametrize("with_decks", [True, False])
+    def test_a_note_type_that_belongs_to_another_spreadsheet_now(self, with_decks):
+        """The notes with it only come back in a full restore."""
+        stored = settings({"S1": entry(10, 1, 2)})
+        current = settings({"S2": entry(10, 1), "S1": entry(12, 2)})
+        learn_decks(current, stored)
+
+        decks = settings_to_restore(current, stored, with_decks)["decks"]
+
+        assert {*decks["S1"]["note_types"]} == ({"1", "2"} if with_decks else {"2"})
+        assert {*decks["S2"]["note_types"]} == {"1"}
+
+    @pytest.mark.parametrize("with_decks", [True, False])
+    def test_which_ones_are_connected(self, with_decks):
+        """
+        Those of the backup and those of today. If they are two tabs of a spreadsheet, that
+        of the backup.
+        """
+        stored = settings({"S2": entry(20), "S1": entry(10)}, {"S3": entry(30)})
+        current = settings(
+            {"S1": entry(17, gid="7"), "S3": entry(30), "S4": entry(40)},
+            {"S1": entry(10), "S2": entry(20), "S5": entry(50, last_sync=5)},
+        )
+
+        result = settings_to_restore(current, stored, with_decks)
+
+        # In the order of the backup, on which the names depend if some titles are equal
+        assert [*result["decks"]] == ["S2", "S1", "S3", "S4"]
+        assert result["decks"]["S1"]["local_deck_id"] == 10
+        assert {*result["disconnected_decks"]} == {"S1#7", "S5#"}
+        assert "last_sync" not in result["disconnected_decks"]["S5#"]
+
+    def test_nothing_is_shared(self):
+        """A change of the result must not change what it was made of."""
+        stored = settings({"S1": entry(10, 1)}, options_groups={"S1": [5]})
+        current = settings({"S1": entry(10, 1)}, options_groups={"S2": [6]})
+        before = copy.deepcopy((current, stored))
+
+        result = settings_to_restore(current, stored, with_decks=True)
+        result["decks"]["S1"]["note_types"].clear()
+        result["config"]["ai_assistance_api_keys"]["claude"] = "x"
+        for ids in result["options_groups"].values():
+            ids.clear()
+
+        assert (current, stored) == before
+
+    def test_options_groups(self):
+        """The last one that exists is in use: that of the backup."""
+        stored = settings(options_groups={"S1": [5, 6], "S2": [7]})
+        current = settings(options_groups={"S1": [6, 8], "S3": [9]})
+
+        result = settings_to_restore(current, stored, with_decks=True)
+
+        assert result["options_groups"] == {"S1": [8, 5, 6], "S2": [7], "S3": [9]}
+
+
+class TestSecrets:
+    """The present ones win. A backup must not show one of them to others."""
+
+    @staticmethod
+    def restored(current, stored):
+        result = settings_to_restore(
+            settings(config=current), settings(config=stored), with_decks=False
+        )
+        return result["config"]
+
+    def test_present_keys_win(self):
+        config = self.restored(
+            {"ai_assistance_api_keys": {"gemini": "new", "openai": "new"}},
+            {"ai_assistance_api_keys": {"gemini": "old", "claude": "old"}},
+        )
+
+        keys = {"gemini": "new", "claude": "old", "openai": "new"}
+        assert config["ai_assistance_api_keys"] == keys
+
+    @pytest.mark.parametrize(("current", "restored"), [("new", "new"), ("", "old")])
+    def test_the_present_imgbb_key_wins(self, current, restored):
+        config = self.restored(
+            {"image_processor_imgbb_key": current},
+            {"image_processor_imgbb_key": "old"},
+        )
+
+        assert config["image_processor_imgbb_key"] == restored
+
+    @pytest.mark.parametrize(
+        ("key", "url", "restored"),
+        [("new", "new", "new"), ("new", "", "old"), ("", "new", "old")],
+    )
+    def test_the_address_goes_with_the_imgbb_key(self, key, url, restored):
+        # Regression: the present key was used with the address of an older script.
+        config = self.restored(
+            {"image_processor_imgbb_key": key, "image_processor_webapp_url": url},
+            {"image_processor_webapp_url": "old"},
+        )
+
+        assert config["image_processor_webapp_url"] == restored
+
+    @pytest.mark.parametrize(
+        ("keys", "is_enabled", "is_mobile", "service", "is_restored"),
+        [
+            ({"claude": "k"}, True, True, "claude", True),
+            ({"claude": "k"}, True, False, "claude", False),
+            ({"claude": "k"}, False, True, "claude", False),
+            # Regression: the key of Claude was written into the cards, although it had
+            # never been there. The user has another one in use on the phone.
+            ({"claude": "k", "gemini": "k"}, True, True, "gemini", False),
+            ({}, False, False, "gemini", True),
+        ],
+    )
+    def test_a_key_does_not_get_into_the_cards(
+        self, keys, is_enabled, is_mobile, service, is_restored
+    ):
+        config = self.restored(
+            {
+                "ai_assistance_api_keys": keys,
+                "ai_assistance_enabled": is_enabled,
+                "ai_assistance_mobile_enabled": is_mobile,
+                "ai_assistance_service": service,
+            },
+            {
+                "ai_assistance_enabled": True,
+                "ai_assistance_mobile_enabled": True,
+                "ai_assistance_service": "claude",
+            },
+        )
+
+        assert config["ai_assistance_mobile_enabled"] is is_restored
+        assert config["ai_assistance_enabled"] is True

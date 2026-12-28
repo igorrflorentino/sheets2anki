@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 
 import pytest
 
@@ -52,6 +53,33 @@ class TestNames:
     def test_unclear_names(self, name, deck, students, expected):
         assert parse_note_type_name(name, deck, students) == expected
 
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("Biology - Ana - Basic", ("Sheets2Anki - Biology", False)),
+            ("Biology - Bia - Silva - Cloze", ("Sheets2Anki - Biology", False)),
+            ("Biology - Reverse", ("Sheets2Anki - Biology", False)),
+            ("Biology - Ana - Basic-0a1b2", ("Sheets2Anki - Biology", True)),
+            ("Biology - Ana - Basic+", ("Sheets2Anki - Biology", True)),
+            (
+                "Biology #conflict1 - Ana - Basic",
+                ("Sheets2Anki - Biology #conflict1", False),
+            ),
+            ("Biology 2 - Ana - Basic", ("", False)),
+            ("Biology - Ana - Basic copy", ("", False)),
+        ],
+    )
+    def test_what_those_of_one_spreadsheet_have_in_common(self, name, expected):
+        assert naming.series_of(f"Sheets2Anki - {name}", "Biology") == expected
+
+    @pytest.mark.parametrize("name", ["José", " JOSÉ ", "Jose\u0301"])
+    def test_spellings_of_the_same_name(self, name):
+        """For Anki, these are the same."""
+        assert naming.folded(name) == "josé"
+        assert naming.folded(naming.note_key("José", "7", "Basic")).startswith(
+            naming.key_prefix(name)
+        )
+
 
 @pytest.mark.integration
 class TestDeckNoteTypes:
@@ -62,13 +90,17 @@ class TestDeckNoteTypes:
 
     def test_types_are_created_once_and_registered(self, col, connect):
         deck = connect()
+        found = self.types(col, deck)
 
-        created = self.types(col, deck).get("Ana", "Cloze")
+        created = found.get("Ana", "Cloze")
 
         assert created["name"] == "Sheets2Anki - Biology - Ana - Cloze"
         assert created["type"] == 1
         assert [field["name"] for field in created["flds"]] == cols.NOTE_FIELDS
         assert deck.info["note_types"] == {str(created["id"]): created["name"]}
+        # There cannot be notes of another spreadsheet.
+        assert deck.info["unclear_notes"] == {str(created["id"]): []}
+        assert found.unexamined == set()
         assert self.types(col, deck).get("Ana", "Cloze")["id"] == created["id"]
 
     def test_a_deleted_type_is_created_again(self, col, connect):
@@ -104,7 +136,6 @@ class TestDeckNoteTypes:
     def test_of_several_types_the_one_with_most_notes_is_used(
         self, col, connect, add_notes
     ):
-        # All others get it, too, which forces a one-way synchronization with AnkiWeb.
         deck = connect()
         name = naming.note_type_name(DECK, "Ana", "Basic")
         ids = [note_types.create_model(col, name, "Basic")["id"] for _ in range(4)]
@@ -122,6 +153,12 @@ class TestDeckNoteTypes:
         add_notes(ids[3], 2, subdeck)
         assert self.types(col, deck).get("Ana", "Basic")["id"] == ids[3]
 
+        # Regression: the notes of the others got it, too, which forces a one-way
+        # synchronization with AnkiWeb, and removes card types the user added.
+        assert self.types(col, deck).get("Ana", "Basic", ids[1])["id"] == ids[1]
+        assert self.types(col, deck).get("Bia", "Basic", ids[1])["id"] not in ids
+        assert self.types(col, deck).get("Ana", "Cloze", ids[1])["id"] not in ids
+
     def test_a_registered_type_without_notes_gives_way(
         self, col, connect, students, add_notes
     ):
@@ -131,13 +168,11 @@ class TestDeckNoteTypes:
         name = naming.note_type_name(DECK, "Ana", "Basic")
         used, empty = (note_types.create_model(col, name, "Basic")["id"] for _ in "12")
         cm.register_note_types(deck.url, {empty: name})
-        unused = self.types(col, deck)
-        unused.adopt_by_name(lambda _: pytest.fail("they are both empty"))
-        assert unused.get("Ana", "Basic")["id"] == empty
+        assert self.types(col, deck).get("Ana", "Basic")["id"] == empty
         add_notes(used, 1)
 
         types = self.types(col, deck)
-        types.adopt_by_name(lambda ids: ids == [used])
+        types.adopt_by_name(lambda note_type_id: note_type_id == used)
 
         assert types.get("Ana", "Basic")["id"] == used
         assert deck.info["note_types"] == {str(empty): name, str(used): name}
@@ -162,12 +197,11 @@ class TestDeckNoteTypes:
         asked = []
 
         found = self.types(col, deck)
-        found.adopt_by_name(lambda ids: asked.append(sorted(ids)) or True)
+        found.adopt_by_name(lambda note_type_id: asked.append(note_type_id) or True)
 
-        # Those of a student are judged together. Nobody has heard of Bia.
-        ids = sorted([lost["Ana", "Basic"], lost["Ana", "Cloze"]])
-        assert asked == [ids]
-        assert found.registered == set(ids)
+        # Nobody has heard of Bia.
+        assert asked == [lost["Ana", "Basic"], lost["Ana", "Cloze"]]
+        assert found.registered == set(asked)
         assert found.owners[lost["Ana", "Cloze"]] == ("Ana", "Cloze")
         assert deck.info["note_types"] == {
             str(lost["Ana", kind]): f"Sheets2Anki - Biology - Ana - {kind}"
@@ -176,18 +210,88 @@ class TestDeckNoteTypes:
         assert found.get("Ana", "Basic")["id"] == lost["Ana", "Basic"]
         self.types(col, deck).adopt_by_name(lambda _: pytest.fail("nothing is lost"))
 
-    def test_every_student_is_judged_alone(self, col, connect, students, lost):
+    def test_every_note_type_is_judged_alone(self, col, connect, students, lost):
         deck = connect()
         students("Ana", "Bia")
-        ids = {lost["Bia", "Basic"], lost["Bia", "Cloze"]}
+        ids = {lost["Ana", "Cloze"], lost["Bia", "Basic"]}
 
         found = self.types(col, deck)
-        found.adopt_by_name(lambda note_type_ids: ids.issuperset(note_type_ids))
+        found.adopt_by_name(ids.__contains__)
 
         assert found.registered == ids
 
-    def test_types_of_another_spreadsheet_are_not(self, col, connect, lost):
+    def test_whatever_anki_and_the_add_on_added_to_their_names(
+        self, col, connect, students
+    ):
+        # Regression: on another computer, the notes of the second of two spreadsheets with
+        # the same title were not found. Its note types had another name than expected.
+        students("Ana")
+        first, second = connect("S1", DECK), connect("S2", f"{DECK} #conflict1")
+        names = [
+            "Sheets2Anki - Biology #conflict1 - Ana - Basic",
+            "Sheets2Anki - Biology #conflict3 - Ana - Cloze-bd618",
+            "Sheets2Anki - BIOLOGY - ANA - Reverse+",
+        ]
+        ids = {
+            note_types.create_model(col, name, "Basic")["id"]: name.split(" - ")[-1][:5]
+            for name in names
+        }
+        others = [
+            "Sheets2Anki - Biology 2 - Ana - Basic",
+            "Sheets2Anki - Biology #conflict - Ana - Basic",
+            "Sheets2Anki - Biology - Ana - Basic copy",
+            "Sheets2Anki - Biology - Eva - Basic",
+            "Sheets2Anki - Biology - Basic",
+        ]
+        for name in others:
+            note_types.create_model(col, name, "Basic")
+
+        for deck in (first, second):
+            found = self.types(col, deck)
+            found.adopt_by_name(lambda _: True)
+            registered = {
+                int(note_type_id): name
+                for note_type_id, name in deck.info["note_types"].items()
+            }
+            title = deck.info["remote_deck_name"]
+            assert registered == {
+                i: f"Sheets2Anki - {title} - Ana - {kind}"
+                for i in ids
+                for kind in naming.KINDS
+                if kind.startswith(ids[i])
+            }
+            deck.forget()
+
+    def test_spellings_of_the_title_and_the_students(self, col):
+        """Anki stores names in one Unicode form, and ignores case when it compares them."""
+        name = "Sheets2Anki - Química - ana - Basic"
+        created = note_types.create_model(col, name, "Basic")["id"]
+        title = unicodedata.normalize("NFD", "Química")
+
+        # The first ones are those who are enabled.
+        found = note_types.note_types_by_title(col, title, ["Ana", "ANA"])
+
+        assert found == {created: ("Ana", "Basic")}
+
+    def test_those_made_for_the_same_spreadsheet(self, col, connect):
+        """Others with this title have note types that go with each other as well."""
+        title = "Química #conflict1"
+        deck = connect("S1", unicodedata.normalize("NFD", title))
+        one, two = (
+            {
+                note_types.create_model(col, f"Sheets2Anki - {name}", "Basic")["id"]
+                for name in (f"{prefix} - Ana - Basic", f"{prefix} - Eva - Cloze")
+            }
+            for prefix in ("Química", title)
+        )
+
+        found = self.types(col, deck)
+
+        assert [found.series_of(i) for i in sorted(one | two)] == [one, one, two, two]
+
+    def test_types_of_another_spreadsheet_are_not(self, col, connect, lost, add_notes):
         deck = connect()
+        add_notes(lost["Ana", "Basic"], 1)
 
         found = self.types(col, deck)
         found.adopt_by_name(lambda _: False)
@@ -199,6 +303,13 @@ class TestDeckNoteTypes:
         name = "Sheets2Anki - Biology - Ana - Basic"
         assert created["name"].startswith(name) and created["name"] != name
         assert deck.info["note_types"] == {str(created["id"]): name}
+
+        # One without notes can be used, whoever had it.
+        assert found.get("Ana", "Cloze")["id"] == lost["Ana", "Cloze"]
+        assert self.types(col, connect("S2", DECK)).get("Ana", "Cloze")["id"] not in (
+            created["id"],
+            lost["Ana", "Cloze"],
+        )
 
     def test_types_of_the_user_are_not_registered(self, col, connect):
         # Older versions registered every note type with a card in the local deck.

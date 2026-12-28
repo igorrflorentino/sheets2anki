@@ -128,6 +128,8 @@ def _data_of(col: Any, students: set[str]) -> Iterator[StudentNoteType]:
         # Notes the user moved out of the deck stay, as they do in every sync.
         area = own_area(col, deck_key)
         in_area = set(anki_ops.note_ids_in_decks(col, area))
+        # So do those that may come from another spreadsheet.
+        in_area.difference_update(*deck_info["unclear_notes"].values())
         for note_type_id, (student, _) in note_type_owners(deck_info).items():
             if student is None or student not in students:
                 continue
@@ -161,6 +163,7 @@ def remove_student_data(col: Any, students: set[str]) -> int:
         anki_ops.remove_notes_from_decks(col, data.note_ids, data.deck_ids)
     removed = sum(len(data.note_ids) for data in found)
     gone = anki_ops.remove_unused_note_types(col, [data.note_type_id for data in found])
+    # Those of other profiles stay registered, or a sync there would not know the notes.
     unregister_note_types(gone)
     remove_students_from_sync_history(students)
     add_debug_message(

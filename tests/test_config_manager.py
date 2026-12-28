@@ -72,7 +72,9 @@ class TestOldFiles:
                 "local_deck_id": None,
                 "local_deck_name": "Sheets2Anki::Bio",
                 "other_deck_ids": [],
+                "sheet_gid": None,
                 "note_types": {},
+                "unclear_notes": {},
                 "is_sync": True,
             }
         }
@@ -153,10 +155,12 @@ class TestOldFiles:
         assert cm.get_deck_local_id(URL) == 5
         assert list(cm.get_deck_note_type_ids(URL)) == ["7"]
         assert meta["disconnected_decks"] == {
-            "SHEET4": {
+            "SHEET4#": {
                 "note_types": {},
+                "unclear_notes": {},
                 "local_deck_id": None,
                 "other_deck_ids": [],
+                "sheet_gid": None,
                 "remote_deck_name": "",
                 "local_deck_name": "",
             }
@@ -298,74 +302,160 @@ class TestConnectedDecks:
     def test_disconnecting_remembers_what_reconnecting_needs(self, deck):
         cm.register_note_types(URL, {5: "Sheets2Anki - Bio - Ana - Basic"})
 
-        cm.disconnect_deck(URL)
+        key = cm.disconnect_deck(URL)
 
         assert cm.get_remote_decks() == {}
         assert cm.get_disconnected_decks() == {
-            deck: {
+            key: {
                 "local_deck_id": 10,
                 "local_deck_name": "Sheets2Anki::Bio",
                 "other_deck_ids": [],
                 "sheet_gid": None,
                 "remote_deck_name": "Bio",
                 "note_types": {"5": "Sheets2Anki - Bio - Ana - Basic"},
+                "unclear_notes": {},
                 "deletion_declined": False,
             }
         }
         cm.add_remote_deck(URL, cm.create_deck_info(URL, 10, "x", "Bio"))
         assert cm.get_disconnected_decks() == {}
 
-    def test_a_connected_deck_comes_before_a_disconnected_one(self):
-        meta = {"decks": {"a": 1}, "disconnected_decks": {"a": 2, "b": 3}}
-
-        assert cm.known_decks(meta) == {"a": 1, "b": 3}
-
-    def test_disconnecting_can_forget_everything(self, deck):
+    def test_each_tab_is_remembered(self, deck):
+        # Regression: only the last one was. Going back to the first one created a new
+        # deck, with new notes.
         cm.save_options_groups({deck: [5], "shared": [6]})
-        cm.disconnect_deck(URL, remember=False)
+        for gid in (None, "0", "7"):
+            info = cm.create_deck_info(URL, 10, "x", "Bio")
+            cm.add_remote_deck(URL, {**info, "sheet_gid": gid})
+            key = cm.disconnect_deck(URL)
+            assert key == cm.tab_key(deck, gid)
+            assert cm.spreadsheet_of(key) == deck
+        assert list(cm.get_known_decks()) == ["SHEET1#", "SHEET1#0", "SHEET1#7"]
+
+        cm.forget_deck("SHEET1#0")
+        assert list(cm.get_known_decks()) == ["SHEET1#", "SHEET1#7"]
+        assert cm.get_options_groups() == {deck: [5], "shared": [6]}
+
+        cm.add_remote_deck(URL, cm.create_deck_info(URL, 10, "x", "Bio"), "SHEET1#7")
+        assert list(cm.get_known_decks()) == [deck]
+
+    def test_a_disconnected_deck_can_be_forgotten(self, deck):
+        cm.save_options_groups({deck: [5], "shared": [6]})
+        key = cm.disconnect_deck(URL)
+        assert cm.disconnect_deck(URL) == key
+        assert list(cm.get_disconnected_decks()) == [key]
+
+        cm.forget_deck(key)
 
         assert cm.get_disconnected_decks() == {}
         assert cm.get_options_groups() == {"shared": [6]}
 
-    def test_a_disconnected_deck_can_be_forgotten(self, deck):
+    @pytest.mark.parametrize(
+        "gid, key", [(None, "SHEET1#"), ("0", "SHEET1#0"), ("x", "SHEET1#")]
+    )
+    def test_the_tab_decides_about_the_key(self, meta_file, gid, key):
+        """Whatever the settings say, for example those of a test version."""
+        meta_file({"disconnected_decks": {"SHEET1": {"sheet_gid": gid}}})
+
+        assert list(cm.get_disconnected_decks()) == [key]
+
+    def test_a_connected_tab_is_not_disconnected_too(self, meta_file):
+        """If the settings say both, only one of the entries would be kept up to date."""
+        meta_file(
+            {
+                "decks": {"SHEET1": {"sheet_gid": "7", "local_deck_id": 10}},
+                "disconnected_decks": {
+                    f"SHEET1#{gid}": {"sheet_gid": gid} for gid in ("6", "7")
+                },
+            }
+        )
+
+        assert list(cm.get_disconnected_decks()) == ["SHEET1#6"]
+        assert cm.get_deck_info(URL)["local_deck_id"] == 10
+
+    def test_a_deck_belongs_to_one_spreadsheet(self, deck):
+        # Regression: a restore gave the deck of a spreadsheet to another one, too. Each
+        # of them overwrote and deleted the notes of the other.
+        cm.link_local_deck(deck, 11, "x")
         cm.disconnect_deck(URL)
+        for sheet_id, deck_id in (("SHEET2", 12), ("SHEET3", 13)):
+            url = URL.replace("SHEET1", sheet_id)
+            cm.add_remote_deck(url, cm.create_deck_info(url, deck_id, "y", "Chem"))
+
+        def known():
+            return {
+                key: (info["local_deck_id"], info["other_deck_ids"])
+                for key, info in cm.get_known_decks().items()
+            }
+
+        assert known() == {
+            "SHEET1#": (11, [10]),
+            "SHEET2": (12, []),
+            "SHEET3": (13, []),
+        }
+        cm.link_local_deck("SHEET2", 10, "y")
+        assert known() == {
+            "SHEET1#": (11, []),
+            "SHEET2": (10, [12]),
+            "SHEET3": (13, []),
+        }
+        cm.link_local_deck("SHEET1#", 13, "x")
+        assert known() == {
+            "SHEET1#": (13, [11]),
+            "SHEET2": (10, [12]),
+            "SHEET3": (None, []),
+        }
+
+    def test_decks_by_tab(self, deck):
+        """The key of a connected deck does not tell which tab it is."""
         cm.disconnect_deck(URL)
-        assert list(cm.get_disconnected_decks()) == [deck]
-
-        cm.disconnect_deck(URL, remember=False)
-
-        assert cm.get_disconnected_decks() == {}
-
-    def test_decks_the_settings_do_not_know(self, deck):
-        """Those of a backup are added to other settings, but not connected."""
-        known = cm.known_decks(cm.get_meta())
-        other = cm.create_deck_info(URL.replace("SHEET1", "SHEET2"), 11, "x", "Chem")
-        meta = cm.complete_meta({"decks": {}})
-
-        cm.remember_unknown_decks(meta, {**known, "SHEET2": other})
-
-        assert meta["decks"] == {}
-        assert meta["disconnected_decks"][deck]["local_deck_id"] == 10
-        assert meta["disconnected_decks"]["SHEET2"]["local_deck_name"] == "x"
-        # What is known already does not change, whether it is connected or not.
-        before = json.loads(json.dumps(meta))
-        cm.remember_unknown_decks(meta, {deck: other})
-        assert meta == before
+        info = cm.create_deck_info(URL, 10, "x", "Bio", sheet_gid="7")
+        cm.add_remote_deck(URL, info)
         meta = cm.get_meta()
-        cm.remember_unknown_decks(meta, {deck: other})
-        assert meta == cm.get_meta()
+
+        assert list(cm.keys_by_tab(meta).items()) == [
+            ("SHEET1#", "SHEET1#"),
+            ("SHEET1#7", deck),
+        ]
+        assert cm.decks_by_tab(meta) == {
+            "SHEET1#": meta["disconnected_decks"]["SHEET1#"],
+            "SHEET1#7": meta["decks"][deck],
+        }
+
+    def test_changing_the_tabs(self, deck):
+        other = URL.replace("SHEET1", "SHEET2")
+        cm.add_remote_deck(other, cm.create_deck_info(other, 11, "x", "Chem"))
+        before = cm.get_remote_decks()
+
+        cm.set_tabs({deck: "7"})
+        assert [i["sheet_gid"] for i in cm.get_remote_decks().values()] == ["7", None]
+        cm.set_tabs({deck: None, "SHEET2": "8"})
+        assert [i["sheet_gid"] for i in cm.get_remote_decks().values()] == [None, "8"]
+
+        cm.set_tabs({"SHEET2": None})
+        assert cm.get_remote_decks() == before
 
     def test_note_types_are_forgotten_everywhere(self, deck):
         other = URL.replace("SHEET1", "SHEET2")
         cm.add_remote_deck(other, cm.create_deck_info(other, 11, "x", "Chem"))
         for url in (URL, other):
-            cm.register_note_types(url, {5: "a", 6: "b"})
+            cm.register_note_types(url, {5: "a", 6: "b"}, are_new=True)
         cm.disconnect_deck(other)
 
         cm.unregister_note_types([5, 7])
 
-        assert cm.get_deck_note_type_ids(URL) == {"6": "b"}
-        assert cm.get_disconnected_decks()["SHEET2"]["note_types"] == {"6": "b"}
+        for info in (cm.get_deck_info(URL), cm.get_disconnected_decks()["SHEET2#"]):
+            assert info["note_types"] == {"6": "b"}
+            assert info["unclear_notes"] == {"6": []}
+
+    def test_unclear_notes(self, deck):
+        cm.register_note_types(URL, {5: "a", 6: "b"})
+        assert cm.get_deck_info(URL)["unclear_notes"] == {}
+
+        damaged = {"5": [3, "x", True, 1], "6": None, "7": [8]}
+        cm.update_deck_info(deck, unclear_notes=damaged)
+
+        assert cm.get_deck_info(URL)["unclear_notes"] == {"5": [3, 1], "6": []}
 
 
 class TestStudents:

@@ -21,6 +21,10 @@ def ana(students):
     students("Ana")
 
 
+def rows(text, count=5):
+    return [(str(n), f"{text} {n}", "a", "true", "Ana") for n in range(count)]
+
+
 def deck_name(col, deck):
     return col.decks.name(deck.deck_id)
 
@@ -144,16 +148,20 @@ class TestReconnecting:
 
         other = connect("S2")
 
-        assert other.deck_id != deck_id_of(cm.get_disconnected_decks()["S1"])
+        assert other.deck_id != deck_id_of(cm.get_disconnected_decks()["S1#"])
         assert deck_name(col, other) == "Sheets2Anki::Biology_2"
         assert connect("S1").deck_id != other.deck_id
 
-    def test_another_spreadsheet_has_the_deck_now(self, col, connect):
+    @pytest.mark.parametrize("is_known_to_both", [False, True])
+    def test_another_spreadsheet_has_the_deck_now(self, col, connect, is_known_to_both):
         """Version 3.0.3 put two spreadsheets with the same title into one deck."""
         first, second = connect("S1"), connect("S2", "Physics")
         shared = first.deck_id
         cm.disconnect_deck(first.url)
-        cm.link_local_deck(second.key, shared, "Sheets2Anki::Biology")
+        if is_known_to_both:
+            cm.update_deck_info(second.key, local_deck_id=shared)
+        else:
+            cm.link_local_deck(second.key, shared, "Sheets2Anki::Biology")
 
         again = connect("S1")
 
@@ -166,7 +174,7 @@ class TestReconnecting:
         deck.sync(ROW)
         deck_id = deck.deck_id
         study(deck.notes()["Ana_1"])
-        cm.disconnect_deck(deck.url, remember=False)
+        deck.forget()
 
         again = connect()
 
@@ -181,7 +189,7 @@ class TestReconnecting:
         # spreadsheet with the same title got it, and deleted the notes in it.
         first = connect("S1")
         first.sync(ROW)
-        cm.disconnect_deck(first.url, remember=False)
+        first.forget()
         url, content = web.url("S2"), remote_deck(row)
         expected = f"Sheets2Anki::{name}"
 
@@ -200,7 +208,7 @@ class TestReconnecting:
         study(note)
         cm.disconnect_deck(deck.url)
         col.set_deck([card.id for card in note.cards()], col.decks.id("Mine"))
-        col.decks.remove([deck_id_of(cm.get_disconnected_decks()["SHEET1"])])
+        col.decks.remove([deck_id_of(cm.get_disconnected_decks()["SHEET1#"])])
 
         again = connect(name="Biology 2")
 
@@ -264,6 +272,258 @@ class TestReconnecting:
 
         assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, gid)
 
+    @pytest.mark.parametrize("count", [2, 5])
+    def test_two_tabs_in_turns(self, col, connect, remote_deck, count):
+        # Regression: only the last one was remembered, so the other one started from zero.
+        tabs = {"7": rows("DNA", count), "8": rows("acid", count)}
+        found = []
+        for gid, content in 2 * [*tabs.items()]:
+            deck = connect("S1", gid=gid, content=remote_deck(*content))
+            stats = deck.sync(*content)
+            found.append((deck_name(col, deck), stats.created, stats.unchanged))
+            cm.disconnect_deck(deck.url)
+
+        first, second = "Sheets2Anki::Biology", "Sheets2Anki::Biology_2"
+        assert found[:2] == [(first, count, 0), (second, count, 0)]
+        assert found[2:] == [(first, 0, count), (second, 0, count)]
+
+    def test_the_other_link_of_the_first_tab(self, connect, remote_deck):
+        """One names it, the other one does not. Only what is in the tabs tells."""
+        links = {}
+        for gid in ("7", None):
+            deck = connect("S1", gid=gid, content=remote_deck(*rows(f"tab {gid}")))
+            deck.sync(*rows(f"tab {gid}"))
+            cm.disconnect_deck(deck.url)
+            links[gid] = deck.url
+
+        assert decks.tabs_in_doubt(links["7"]) == {}
+        assert decks.tabs_in_doubt(links[None]) == {}
+        assert decks.tabs_in_doubt(f"{links[None]}#gid=0") == {"S1#": None}
+        assert decks.tabs_in_doubt(links[None].replace("S1", "S2")) == {}
+        cm.forget_deck("S1#")
+        assert decks.tabs_in_doubt(links[None]) == {"S1#7": "7"}
+
+    def test_two_tabs_that_were_put_together(self, connect, remote_deck):
+        """The new one goes on with the one that has most of its notes."""
+        small, large = rows("DNA", 5)[3:], rows("DNA", 5)[:3]
+        ids = []
+        for gid, content in (("7", small), ("8", large)):
+            deck = connect("S1", gid=gid, content=remote_deck(*content))
+            deck.sync(*content)
+            ids.append(deck.deck_id)
+            cm.disconnect_deck(deck.url)
+
+        both = connect("S1", gid="9", content=remote_deck(*small, *large))
+
+        assert both.deck_id == ids[1]
+        assert cm.get_disconnected_decks().keys() == {"S1#7"}
+
+    @pytest.mark.parametrize("gid", ["7", "8"])
+    def test_notes_that_may_be_of_another_spreadsheet(
+        self, connect, remote_deck, biology, gid
+    ):
+        """They say nothing about the one that had their note type at last."""
+        old = [(f"old {n}", "?", "a", "true", "Ana") for n in range(3)]
+        biology.sync(*self.TAB_7, *old)
+        notes = biology.notes()
+        [note_type_id] = {note.mid for note in notes.values()}
+        unclear = {str(note_type_id): [notes[f"Ana_{row[0]}"].id for row in old]}
+        cm.update_deck_info("S1", unclear_notes=unclear)
+        deck_id = biology.deck_id
+        cm.disconnect_deck(biology.url)
+
+        again = connect("S1", gid=gid, content=remote_deck(*self.TAB_7))
+
+        assert again.deck_id == deck_id
+        assert again.info["unclear_notes"] == unclear
+
+    def test_a_title_that_cannot_be_read(self, connect, remote_deck):
+        """It gets the one it had when it was connected the last time."""
+        first = connect("S1", "Physics", gid="7")
+        first.sync(ROW)
+        cm.disconnect_deck(first.url)
+        connected = [
+            connect("S2", "Biology"),
+            connect("S1", "Biology", gid="8", content=remote_deck(OTHER_ROW)),
+            connect("S3", "Chemistry"),
+        ]
+        assert connected[1].info["remote_deck_name"] == "Biology #conflict1"
+        for deck in connected:
+            cm.disconnect_deck(deck.url)
+
+        assert decks.known_title(first.url, None) == "Biology"
+        assert decks.known_title(first.url, "New") == "New"
+        assert decks.known_title(first.url.replace("S1", "S4"), None) == (
+            "Spreadsheet S4"
+        )
+
+    def test_notes_of_another_one_in_a_deck_with_its_name(self, col, connect):
+        """The names of their note types say that they are of a "Biology". It is another."""
+        first = connect("S1")
+        first.sync(ROW, ("2", "q2", "a", "true", "Ana"))
+        col.decks.rename(first.deck_id, "Mine")
+        card = first.notes()["Ana_1"].cards()[0]
+        col.set_deck([card.id], col.decks.id("Sheets2Anki::Biology::Ana"))
+        cm.disconnect_deck(first.url)
+
+        assert deck_name(col, connect("S2")) == "Sheets2Anki::Biology_2"
+
+
+class TestNewComputer:
+    """AnkiWeb has the collection, but not the settings of the add-on."""
+
+    @pytest.fixture
+    def use(self, connect, remote_deck):
+        """Connects a tab with these rows and synchronizes it."""
+
+        def connect_and_sync(sheet_id, gid, content):
+            deck = connect(sheet_id, gid=gid, content=remote_deck(*content))
+            deck.sync(*content)
+            return deck
+
+        return connect_and_sync
+
+    @pytest.fixture
+    def forget_settings(self, students):
+        def forget():
+            cm.save_meta(cm.complete_meta({}))
+            students("Ana")
+
+        return forget
+
+    @staticmethod
+    def notes(col):
+        """Returns what a new note would change."""
+        found = map(col.get_note, col.db.list("select id from notes"))
+        return {
+            note.id: (note.fields[:2], note.mid, note.cards()[0].did) for note in found
+        }
+
+    @pytest.mark.parametrize("on_the_new_one", [(0, 1), (1, 0), (1,)])
+    @pytest.mark.parametrize(
+        ("tabs", "at_once"),
+        [
+            ([("S1", None), ("S2", None)], True),
+            ([("S1", None), ("S2", None)], False),
+            ([("S1", "0"), ("S1", "7")], False),
+        ],
+        ids=["two at once", "last year and this year", "two tabs"],
+    )
+    def test_two_with_the_same_title(
+        self, col, use, forget_settings, tabs, at_once, on_the_new_one
+    ):
+        # Regression: the note types of the second one have another name than expected. Its
+        # notes were not found, and made again.
+        contents = [rows("old"), rows("new")]
+
+        def use_all(numbers):
+            for number in numbers:
+                deck = use(*tabs[number], contents[number])
+                if not at_once:
+                    cm.disconnect_deck(deck.url)
+
+        use_all((0, 1))
+        before = self.notes(col)
+        assert len(before) == 10
+        forget_settings()
+        col.db.execute("update col set scm = 0, ls = 1")
+
+        use_all(on_the_new_one)
+
+        assert self.notes(col) == before
+        assert not col.schema_changed()
+
+    @pytest.mark.parametrize("change", ["renamed", "own card"])
+    @pytest.mark.parametrize("corrected", [0, 2, 4])
+    def test_a_deck_the_user_changed(
+        self, col, use, forget_settings, add_basic, change, corrected
+    ):
+        # Regression: another deck was made. The notes went on where they were, until most
+        # of their questions were corrected.
+        content = rows("question")
+        deck_id = use("S1", None, content).deck_id
+        if change == "renamed":
+            col.decks.rename(deck_id, "Medicine::My biology")
+        else:
+            add_basic("Sheets2Anki::Biology::Ana")
+        before = self.notes(col)
+        forget_settings()
+
+        deck = use("S1", None, content)
+        assert (deck.deck_id, self.notes(col)) == (deck_id, before)
+
+        content[:corrected] = rows("corrected", corrected)
+        assert deck.sync(*content).updated == corrected
+        assert self.notes(col).keys() == before.keys()
+
+    @pytest.mark.parametrize(
+        ("name", "is_its_own"),
+        [
+            ("Sheets2Anki::Biology_2", True),
+            ("Sheets2Anki::biology+", True),
+            ("Sheets2Anki::Biology #conflict1", True),
+            ("Sheets2Anki::Biology 2", False),
+            ("Biology", False),
+        ],
+    )
+    def test_a_deck_with_cards_of_the_user(
+        self, col, use, forget_settings, add_basic, name, is_its_own
+    ):
+        """If the add-on did not name it, the notes go on there, but it stays the user's."""
+        content = rows("question")
+        deck_id = use("S1", None, content).deck_id
+        col.decks.rename(deck_id, name)
+        add_basic(f"{name}::Mine")
+        before = self.notes(col)
+        forget_settings()
+
+        deck = use("S1", None, content)
+
+        assert deck_name(col, deck) == (name if is_its_own else "Sheets2Anki::Biology")
+        assert self.notes(col) == before
+
+    @pytest.mark.parametrize(
+        ("names", "expected"),
+        [
+            (("Sheets2Anki::Biology", "Mine"), 0),
+            (("Mine", "Sheets2Anki::Biology"), 1),
+            (("Mine", "Other"), 1),
+            (("Other", "Mine"), 1),
+        ],
+    )
+    def test_the_user_made_two_decks_of_it(
+        self, col, use, forget_settings, names, expected
+    ):
+        """
+        The first one has 2, the other one 3 of the notes. The one with the name the add-on
+        gave it counts, then the one with most of them.
+        """
+        content = rows("question")
+        first = use("S1", None, content)
+        notes, sub = first.notes(), "::Ana::A::B::C::D"
+        col.decks.rename(first.deck_id, "Old")
+        for number in range(5):
+            ids = [card.id for card in notes[f"Ana_{number}"].cards()]
+            col.set_deck(ids, col.decks.id(names[number > 1] + sub))
+        col.decks.remove([first.deck_id])
+        forget_settings()
+
+        assert deck_name(col, use("S1", None, content)) == names[expected]
+
+    def test_decks_that_only_look_like_it(self, col, use, forget_settings):
+        """The user moved the notes: the levels are not those of the add-on."""
+        content = rows("question", 1)
+        [note] = use("S1", None, content).notes().values()
+        col.set_deck([c.id for c in note.cards()], col.decks.id("Mine::1::2::3::4::5"))
+        col.decks.remove([col.decks.id("Sheets2Anki::Biology")])
+        before = self.notes(col)
+        forget_settings()
+
+        deck = use("S1", None, content)
+
+        assert deck_name(col, deck) == "Sheets2Anki::Biology"
+        assert self.notes(col) == before
+
 
 def deck_id_of(info):
     return info["local_deck_id"]
@@ -305,7 +565,7 @@ class TestLocalDeck:
         first, second = connect("S1", "Physics"), connect("S2", "Biology")
         second.sync(ROW)
         in_anki = second.deck_id
-        cm.disconnect_deck(second.url, remember=False)
+        second.forget()
         col.decks.remove([first.deck_id])
         cm.update_deck_info(first.key, remote_deck_name="Biology")
 
@@ -313,6 +573,24 @@ class TestLocalDeck:
 
         assert found == [f"Sheets2Anki::{name}", True]
         assert (deck_id == in_anki) == (row == ROW)
+
+    def test_a_deck_that_was_imported_again(self, col, connect, remote_deck):
+        """It has another id then. The user may have renamed its note types."""
+        deck = connect()
+        deck.sync(ROW)
+        [note] = deck.notes().values()
+        note_type = note.note_type()
+        note_type["name"] = "Mine"
+        col.models.update_dict(note_type)
+        old_id = deck.deck_id
+        col.decks.rename(old_id, "Exported")
+        new_id = col.decks.id("Sheets2Anki::Biology")
+        col.set_deck([card.id for card in note.cards()], new_id)
+        col.decks.remove([old_id])
+
+        found = ensure_local_deck(col, deck.key, remote_deck(ROW))
+
+        assert found == (new_id, "Sheets2Anki::Biology", True)
 
     def test_the_name_a_deck_has_now(self, col, connect):
         deck = connect()
@@ -323,21 +601,167 @@ class TestLocalDeck:
         assert decks.current_name(col, deck.info) == "Sheets2Anki::Biology"
 
 
-def test_connected_spreadsheets_find_their_decks_first(col, connect):
-    """A restored backup may have two that lead to the same one."""
-    first = connect("S1")
-    deck_id = first.deck_id
-    cm.disconnect_deck(first.url)
-    second = connect("S2", "Physics")
-    meta = cm.get_meta()
-    for info in cm.known_decks(meta).values():
-        info.update(local_deck_id=77, local_deck_name="Sheets2Anki::Biology")
-    cm.save_meta(meta)
+class TestTheSameTabWithAnotherLink:
+    """
+    A backup was restored in which the link of a spreadsheet does not name the tab. The user
+    had added it again since, with a link that does.
+    """
 
-    decks.relink_local_decks(col)
+    @pytest.fixture
+    def restore(self, connect):
+        def disconnect_and_restore(before, now, title="Biology 2"):
+            deck = connect("S1", gid=before)
+            deck.sync(ROW)
+            deck_id = deck.deck_id
+            cm.disconnect_deck(deck.url)
+            url = deck.url.partition("#")[0] + (f"#gid={now}" if now else "")
+            name = f"Sheets2Anki::{title}"
+            info = cm.create_deck_info(url, None, name, title, sheet_gid=now)
+            info["note_types"] = {"5": "of the present one"}
+            cm.add_remote_deck(url, info)
+            return deck, deck_id
 
-    assert second.deck_id == deck_id
-    assert deck_id_of(cm.get_disconnected_decks()["S1"]) == 77
+        return disconnect_and_restore
+
+    @pytest.mark.parametrize("before, now", [(None, "0"), ("0", None)])
+    @pytest.mark.parametrize("title", ["Biology", "Biology 2"])
+    def test_it_goes_on(self, col, restore, remote_deck, study, before, now, title):
+        # Regression: it started from zero, next to the notes it had.
+        deck, deck_id = restore(before, now, title)
+        [note_id] = col.find_notes("")
+        study(col.get_note(note_id))
+
+        found = ensure_local_deck(col, deck.key, remote_deck(ROW))
+
+        assert found == (deck_id, f"Sheets2Anki::{title}", False)
+        assert cm.get_disconnected_decks() == {}
+        assert deck.info["sheet_gid"] == now
+        assert deck.info["remote_deck_name"] == title
+        name = f"Sheets2Anki - {title} - Ana - Basic"
+        assert {name, "of the present one"} == {*deck.info["note_types"].values()}
+        assert deck.sync(ROW).unchanged == 1
+        assert col.get_note(note_id).cards()[0].ivl == 30
+
+    @pytest.mark.parametrize(
+        "before, now", [(True, False), (False, True), (False, False)]
+    )
+    def test_a_refused_deletion(self, col, restore, remote_deck, before, now):
+        deck, _ = restore(None, "0")
+        meta = cm.get_meta()
+        meta["disconnected_decks"]["S1#"]["deletion_declined"] = before
+        meta["decks"]["S1"]["deletion_declined"] = now
+        cm.save_meta(meta)
+
+        ensure_local_deck(col, deck.key, remote_deck(ROW))
+
+        assert deck.info["deletion_declined"] is (before or now)
+
+    def test_it_has_a_deck_already(self, col, restore, remote_deck):
+        deck, _ = restore(None, "0")
+        deck_id = col.decks.id("Mine")
+        cm.update_deck_info(deck.key, local_deck_id=deck_id)
+        remembered = cm.get_disconnected_decks()
+
+        found = ensure_local_deck(col, deck.key, remote_deck(ROW))
+
+        assert found == (deck_id, "Mine", False)
+        assert cm.get_disconnected_decks() == remembered
+
+    @pytest.mark.parametrize(
+        "before, now, row", [(None, "0", OTHER_ROW), ("7", "8", ROW)]
+    )
+    def test_it_is_another_tab(self, col, restore, remote_deck, before, now, row):
+        deck, deck_id = restore(before, now)
+        remembered = cm.get_disconnected_decks()
+
+        found_id, _, was_created = ensure_local_deck(col, deck.key, remote_deck(row))
+
+        assert found_id != deck_id
+        assert was_created
+        assert cm.get_disconnected_decks() == remembered
+
+    def test_nothing_is_left_of_it(self, col, restore, remote_deck):
+        deck, deck_id = restore(None, "0")
+        col.decks.remove([deck_id])
+        remembered = cm.get_disconnected_decks()
+
+        assert ensure_local_deck(col, deck.key, remote_deck(ROW))[2]
+        assert cm.get_disconnected_decks() == remembered
+
+
+class TestLinksOfARestoredBackup:
+    @pytest.fixture
+    def two(self, connect):
+        """A spreadsheet that was disconnected, and one that is connected."""
+        first = connect("S1")
+        first.sync(ROW)
+        first_id = first.deck_id
+        cm.disconnect_deck(first.url)
+        return first_id, connect("S2", "Physics")
+
+    @staticmethod
+    def change_all(**fields):
+        meta = cm.get_meta()
+        for info in cm.known_decks(meta).values():
+            info.update(fields)
+        cm.save_meta(meta)
+
+    @staticmethod
+    def candidates():
+        known = cm.get_known_decks().items()
+        return {key: cm.local_deck_candidates(info) for key, info in known}
+
+    def test_two_with_the_same_name(self, col, connect):
+        """The deck is for the one that is connected."""
+        first = connect("S1")
+        deck_id = first.deck_id
+        cm.disconnect_deck(first.url)
+        connect("S2", "Physics")
+        self.change_all(local_deck_id=77, local_deck_name="Sheets2Anki::Biology")
+
+        decks.relink_local_decks(col)
+
+        assert self.candidates() == {"S1#": [77], "S2": [deck_id, 77]}
+
+    def test_two_with_the_same_deck(self, col, two):
+        # Regression: both kept it. Each of them overwrote the notes of the other.
+        first_id, second = two
+        self.change_all(local_deck_id=first_id)
+
+        decks.relink_local_decks(col)
+
+        assert self.candidates() == {"S1#": [], "S2": [first_id]}
+
+    def test_what_is_certain(self, col, two):
+        """The other one does not get the deck, although its settings say so."""
+        first_id, second = two
+        second_id = second.deck_id
+        self.change_all(local_deck_id=second_id)
+
+        decks.relink_local_decks(col, {"S1#": second_id})
+
+        assert self.candidates() == {"S1#": [second_id], "S2": []}
+        info = cm.get_disconnected_decks()["S1#"]
+        assert info["local_deck_name"] == "Sheets2Anki::Physics"
+
+    @pytest.mark.parametrize("may_be_mixed", [False, True])
+    def test_a_deck_with_cards_of_the_user(self, col, two, add_basic, may_be_mixed):
+        first_id, _ = two
+        add_basic("Sheets2Anki::Biology")
+        self.change_all(local_deck_id=77)
+
+        decks.relink_local_decks(col, may_be_mixed=may_be_mixed)
+
+        assert (first_id in self.candidates()["S1#"]) is may_be_mixed
+
+    def test_a_deck_with_nothing_else_is_not_mixed(self, col, two, add_basic):
+        first_id, _ = two
+        col.decks.remove([first_id])
+        add_basic("Sheets2Anki::Biology")
+
+        decks.relink_local_decks(col, may_be_mixed=True)
+
+        assert self.candidates()["S1#"] == [first_id]
 
 
 class TestProfiles:
@@ -385,6 +809,18 @@ class TestProfiles:
 
         assert (again.deck_id, again.info["other_deck_ids"]) == (deck_id, [77])
 
+    def test_another_tab_there(self, col, connect, remote_deck):
+        """What the settings know about it says nothing about a tab in this profile."""
+        deck = connect("S1", gid="7")
+        cm.disconnect_deck(deck.url)
+        remembered = cm.get_disconnected_decks()
+        col.decks.remove([remembered["S1#7"]["local_deck_id"]])
+
+        other = connect("S1", gid="8", content=remote_deck(ROW))
+
+        assert cm.get_disconnected_decks() == remembered
+        assert other.info["other_deck_ids"] == []
+
     def test_another_spreadsheet_does_not_get_the_deck(self, col, connect, moved):
         deck, deck_id = moved
         col.decks.rename(deck_id, "Sheets2Anki::Physics")
@@ -410,6 +846,41 @@ class TestArea:
 
         assert decks.own_area(col, "S1") == [outer.deck_id, sub]
         assert decks.own_area(col, "S2") == [inner.deck_id, deep]
+        assert decks.deck_owners(col) == {
+            outer.deck_id: "S1#",
+            sub: "S1#",
+            inner.deck_id: "S2#",
+            deep: "S2#",
+        }
+
+    def test_the_owners_of_all_decks(self, col, connect):
+        """Every deck a tab ever had is its own, unless it is the one of another tab now."""
+        first = connect("S1", "Biology", gid="7")
+        first_id = first.deck_id
+        cm.disconnect_deck(first.url)
+        names = ("Old", "Old::Sub", "Old::Sub::Deep", "Default::Sub", "Mine::Old", "X")
+        ids = {name: col.decks.id(name) for name in names}
+        # Another device may write the name of the parent in another way.
+        name = "OLD\x1fsub\x1fDeep"
+        col.db.execute("update decks set name = ? where id = ?", name, ids[names[2]])
+        second = connect("S2", "Physics", gid="8")
+        third = connect("S3", "Chemistry")
+        col.decks.reparent([1], second.deck_id)
+        meta = cm.get_meta()
+        meta["disconnected_decks"]["S1#7"].update(
+            local_deck_id=99, other_deck_ids=[third.deck_id, ids["Old"], first_id]
+        )
+        meta["decks"]["S2"]["other_deck_ids"] = [first_id]
+        cm.save_meta(meta)
+
+        assert decks.deck_owners(col) == {
+            first_id: "S1#7",
+            ids["Old"]: "S1#7",
+            ids["Old::Sub"]: "S1#7",
+            ids["Old::Sub::Deep"]: "S1#7",
+            second.deck_id: "S2#8",
+            third.deck_id: "S3#",
+        }
 
     def test_decks_of_disconnected_spreadsheets_are_left_out(self, col, connect):
         # Regression: they were deleted together with the deck above them, although the

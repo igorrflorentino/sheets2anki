@@ -14,6 +14,7 @@ import contextlib
 import copy
 import os
 import time
+from collections.abc import Container
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -85,8 +86,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "sync_history": {},
     },
     "decks": {},
-    # Decks disconnected without deleting their notes. Connecting the spreadsheet again
-    # continues with the same local deck and note types.
+    # Decks disconnected without deleting their notes, by tab (see ``tab_key``). Connecting
+    # the tab again continues with the same local deck and note types.
     "disconnected_decks": {},
     # {purpose: [ids]} of the options groups the add-on created (see ``options_groups``).
     # Each profile of Anki has its own.
@@ -103,6 +104,7 @@ _REMEMBERED = (
     "sheet_gid",
     "remote_deck_name",
     "note_types",
+    "unclear_notes",
     "deletion_declined",
 )
 
@@ -136,6 +138,30 @@ def add_debug_msg(message: str, category: str = "CONFIG") -> None:
 def get_deck_id(url: str) -> str:
     """Returns the spreadsheet id, which keys a deck in ``meta["decks"]``."""
     return get_spreadsheet_id_from_url(url)
+
+
+def tab_key(deck_key: str, gid: str | None) -> str:
+    """
+    Returns the key of a tab in ``meta["disconnected_decks"]``.
+
+    Only one tab of a spreadsheet can be connected, but each that ever was has a deck of its
+    own. A link that names no tab leads to the first one, and does not tell which one that
+    is. So this counts as another tab.
+
+    Args:
+        deck_key: The key of any deck of the spreadsheet, connected or not.
+    """
+    return f"{spreadsheet_of(deck_key)}#{gid or ''}"
+
+
+def tab_of(deck_key: str, deck_info: dict[str, Any]) -> str:
+    """Returns the ``tab_key`` of a deck, connected or not."""
+    return tab_key(deck_key, deck_info.get("sheet_gid"))
+
+
+def spreadsheet_of(deck_key: str) -> str:
+    """Returns the spreadsheet id of a deck, connected or not."""
+    return deck_key.partition("#")[0]
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -173,9 +199,18 @@ def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
             for note_type_id, name in _as_dict(deck_info.get("note_types")).items()
             if note_type_id.isdecimal() and _is_id(int(note_type_id))
         }
+        deck_info["unclear_notes"] = {
+            note_type_id: _ids(note_ids)
+            for note_type_id, note_ids in _as_dict(
+                deck_info.get("unclear_notes")
+            ).items()
+            if note_type_id in deck_info["note_types"]
+        }
         if not _is_id(deck_info.get("local_deck_id")):
             deck_info["local_deck_id"] = None
         deck_info["other_deck_ids"] = _ids(deck_info.get("other_deck_ids"))
+        if not str(deck_info.get("sheet_gid")).isdecimal():
+            deck_info["sheet_gid"] = None
         if type(deck_info.get("sync_count", 0)) is not int:
             deck_info["sync_count"] = 0
         for name in ("remote_deck_name", "local_deck_name"):
@@ -202,6 +237,12 @@ def _complete_decks(stored: Any) -> dict[str, dict[str, Any]]:
         deck_info.setdefault("is_sync", True)
         decks[key] = deck_info
     return decks
+
+
+def _complete_disconnected_decks(stored: Any) -> dict[str, dict[str, Any]]:
+    """Returns what is remembered of disconnected decks, each under the key of its tab."""
+    entries = _deck_entries(stored)
+    return {tab_of(key, deck_info): deck_info for key, deck_info in entries.items()}
 
 
 def _complete_students(stored: Any) -> dict[str, Any]:
@@ -255,7 +296,10 @@ def complete_meta(meta: dict[str, Any]) -> dict[str, Any]:
     legacy_decks = meta.pop("remote_decks", None)
     meta.pop("user_preferencies", None)
     meta["decks"] = _complete_decks(meta.get("decks") or legacy_decks)
-    meta["disconnected_decks"] = _deck_entries(meta.get("disconnected_decks"))
+    disconnected = _complete_disconnected_decks(meta.get("disconnected_decks"))
+    for deck_key, deck_info in meta["decks"].items():
+        disconnected.pop(tab_of(deck_key, deck_info), None)
+    meta["disconnected_decks"] = disconnected
     meta["students"] = _complete_students(meta.get("students"))
     meta["config"] = _complete_config(meta.get("config"))
     meta["options_groups"] = _complete_options_groups(meta.get("options_groups"))
@@ -390,6 +434,14 @@ def update_deck_info(deck_key: str, **fields: Any) -> bool:
     return True
 
 
+def set_tabs(gids: dict[str, str | None]) -> None:
+    """Changes which tab of some connected spreadsheets is synchronized, by deck key."""
+    meta = get_meta()
+    for deck_key, gid in gids.items():
+        meta["decks"][deck_key]["sheet_gid"] = gid
+    save_meta(meta)
+
+
 def set_local_deck(
     deck_info: dict[str, Any], deck_id: int | None, deck_name: str
 ) -> None:
@@ -406,10 +458,50 @@ def set_local_deck(
 
 
 def link_local_deck(deck_key: str, deck_id: int, deck_name: str) -> None:
-    """Stores which deck in Anki is the local deck of a spreadsheet, connected or not."""
+    """
+    Stores which deck in Anki is the local deck of a spreadsheet, connected or not (see
+    ``known_decks`` for the key).
+
+    It cannot be the one of another spreadsheet any more: each of them would overwrite the
+    notes of the other.
+    """
     meta = get_meta()
-    set_local_deck(known_decks(meta)[deck_key], deck_id, deck_name)
+    decks = known_decks(meta)
+    own = decks.pop(deck_key)
+    set_local_deck(own, deck_id, deck_name)
+    for deck_info in decks.values():
+        remove_local_decks(deck_info, {deck_id})
     save_meta(meta)
+
+
+def remove_local_decks(deck_info: dict[str, Any], deck_ids: Container[int]) -> None:
+    """Forgets that some decks are the local deck of a spreadsheet."""
+    if deck_info["local_deck_id"] in deck_ids:
+        deck_info["local_deck_id"] = None
+    others = deck_info["other_deck_ids"]
+    deck_info["other_deck_ids"] = [i for i in others if i not in deck_ids]
+
+
+def local_deck_candidates(deck_info: dict[str, Any]) -> list[int]:
+    """
+    Returns the ids a local deck may have. The first one that exists in a collection is in
+    use there (see ``set_local_deck``).
+    """
+    ids = (deck_info["local_deck_id"], *reversed(deck_info["other_deck_ids"]))
+    return [deck_id for deck_id in ids if deck_id]
+
+
+def add_knowledge(deck_info: dict[str, Any], other: dict[str, Any]) -> None:
+    """
+    Adds the local decks and note types of another entry to those known of a spreadsheet.
+    What it has itself comes first.
+    """
+    ids = {*local_deck_candidates(deck_info), *local_deck_candidates(other)}
+    deck_info["other_deck_ids"] = sorted(ids - {deck_info["local_deck_id"]})
+    added = other["note_types"].keys() - deck_info["note_types"].keys()
+    for name in ("note_types", "unclear_notes"):
+        new = {i: value for i, value in other[name].items() if i in added}
+        deck_info[name] = {**deck_info[name], **new}
 
 
 def save_sync_selection(deck_keys: Iterable[str]) -> None:
@@ -421,12 +513,17 @@ def save_sync_selection(deck_keys: Iterable[str]) -> None:
     save_meta(meta)
 
 
-def add_remote_deck(url: str, deck_info: dict[str, Any]) -> None:
-    """Connects a deck."""
+def add_remote_deck(url: str, deck_info: dict[str, Any], before: str = "") -> None:
+    """
+    Connects a deck.
+
+    Args:
+        before: The key of the disconnected deck it continues, if that was another tab.
+            What is remembered of the same tab goes anyway (see ``complete_meta``).
+    """
     meta = get_meta()
-    deck_key = get_deck_id(url)
-    meta["decks"][deck_key] = deck_info
-    meta["disconnected_decks"].pop(deck_key, None)
+    meta["decks"][get_deck_id(url)] = deck_info
+    meta["disconnected_decks"].pop(before, None)
     save_meta(meta)
 
 
@@ -445,6 +542,9 @@ def create_deck_info(
         "other_deck_ids": [],  # see ``set_local_deck``
         "remote_deck_name": remote_deck_name,
         "note_types": {},
+        # Notes with these note types that may come from another spreadsheet, by note type.
+        # One that is missing here was not examined yet (see ``note_sync``).
+        "unclear_notes": {},
         # The user refused to delete notes that are not in the spreadsheet any more.
         "deletion_declined": False,
         "is_test_deck": False,
@@ -498,53 +598,72 @@ def get_deck_local_id(url: str) -> int | None:
     return (get_deck_info(url) or {}).get("local_deck_id")
 
 
-def disconnect_deck(url: str, remember: bool = True) -> None:
+def disconnect_deck(url: str) -> str:
     """
     Disconnects a deck. Local notes are not touched.
 
-    Args:
-        remember: Keep track of which local deck and note types belong to the
-            spreadsheet, so that connecting it again does not start from zero. False
-            also forgets them if the deck was disconnected before.
+    Which local deck and note types belong to the tab is remembered, so that connecting it
+    again does not start from zero.
+
+    Returns:
+        The key of the disconnected deck.
     """
     meta = get_meta()
     deck_key = get_deck_id(url)
-    deck_info = meta["decks"].pop(deck_key, None)
-    if not remember:
-        meta["disconnected_decks"].pop(deck_key, None)
-        meta["options_groups"].pop(deck_key, None)
-    elif deck_info:
-        _remember(meta, deck_key, deck_info)
+    deck_info = meta["decks"].pop(deck_key, {})
+    tab = tab_of(deck_key, deck_info)
+    if deck_info:
+        meta["disconnected_decks"][tab] = what_is_remembered(deck_info)
+        save_meta(meta)
+    return tab
+
+
+def forget_deck(deck_key: str) -> None:
+    """Forgets a disconnected deck, for example because its notes were deleted."""
+    meta = get_meta()
+    meta["disconnected_decks"].pop(deck_key, None)
+    spreadsheet = spreadsheet_of(deck_key)
+    if spreadsheet not in map(spreadsheet_of, known_decks(meta)):
+        meta["options_groups"].pop(spreadsheet, None)
     save_meta(meta)
 
 
-def _remember(meta: dict[str, Any], deck_key: str, deck_info: dict[str, Any]) -> None:
-    remembered = {key: deck_info.get(key) for key in _REMEMBERED}
-    meta["disconnected_decks"][deck_key] = remembered
-
-
-def remember_unknown_decks(
-    meta: dict[str, Any], decks: dict[str, dict[str, Any]]
-) -> None:
-    """Adds decks to settings that do not know them, as if they had been disconnected."""
-    for deck_key in decks.keys() - known_decks(meta).keys():
-        _remember(meta, deck_key, decks[deck_key])
+def what_is_remembered(deck_info: dict[str, Any]) -> dict[str, Any]:
+    """Returns what is kept of a deck when it is disconnected."""
+    return {name: deck_info.get(name) for name in _REMEMBERED}
 
 
 def get_disconnected_decks() -> dict[str, dict[str, Any]]:
-    """Returns what is remembered of disconnected decks, by spreadsheet id."""
+    """Returns what is remembered of disconnected decks, by tab (see ``tab_key``)."""
     decks: dict[str, dict[str, Any]] = get_meta()["disconnected_decks"]
     return decks
 
 
 def known_decks(meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Returns the decks of all spreadsheets in these settings, connected or not."""
+    """
+    Returns the decks of all spreadsheets in these settings: the connected ones by
+    spreadsheet id, the others by tab.
+    """
     return {**meta["disconnected_decks"], **meta["decks"]}
 
 
 def get_known_decks() -> dict[str, dict[str, Any]]:
     """Returns the decks of all spreadsheets, connected or not."""
     return known_decks(get_meta())
+
+
+def keys_by_tab(meta: dict[str, Any]) -> dict[str, str]:
+    """
+    Returns the keys of ``known_decks`` by tab (see ``tab_key``), those of connected decks
+    last. The key of a connected deck does not tell which tab it is.
+    """
+    return {tab_of(key, info): key for key, info in known_decks(meta).items()}
+
+
+def decks_by_tab(meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Returns the decks of all spreadsheets like ``known_decks``, but all by tab."""
+    decks = known_decks(meta)
+    return {tab: decks[key] for tab, key in keys_by_tab(meta).items()}
 
 
 def is_deck_disconnected(url: str) -> bool:
@@ -568,13 +687,23 @@ def get_deck_note_type_ids(url: str) -> dict[str, str]:
     return note_types
 
 
-def register_note_types(url: str, note_types: dict[Any, str]) -> None:
-    """Adds or renames note types registered for a deck."""
+def register_note_types(
+    url: str, note_types: dict[Any, str], are_new: bool = False
+) -> None:
+    """
+    Adds or renames note types registered for a deck.
+
+    Args:
+        are_new: The add-on has just created them for this deck, so there cannot be notes
+            of another spreadsheet.
+    """
     meta = get_meta()
     deck_info = meta["decks"].get(get_deck_id(url))
     if deck_info is None:
         return
     deck_info["note_types"].update({str(i): name for i, name in note_types.items()})
+    if are_new:
+        deck_info["unclear_notes"].update({str(i): [] for i in note_types})
     save_meta(meta)
 
 

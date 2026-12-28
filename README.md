@@ -83,7 +83,7 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 
 The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay. Cards that you moved out of the deck of their spreadsheet stay where they are, and still get the changes of their rows. If you moved a card to another subdeck of it, it goes back as soon as its row changes.
 
-To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck. A copy of a spreadsheet, for example for the next year, gets a deck of its own, even if both have the same title.
+To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck. Another tab with other rows gets a deck of its own. So does a copy of a spreadsheet, for example for the next year, even if both have the same title.
 
 ## Spreadsheet schema
 

@@ -143,11 +143,12 @@ class TestRemoval:
         col.add_note(note, 1)
         users = col.models.by_name("Basic")["id"]
 
-        gone = anki_ops.remove_unused_note_types(
-            col, [unused["id"], str(used["id"]), users, 999]
+        # The last one is not in this collection. It may be in that of another profile.
+        removed = anki_ops.remove_unused_note_types(
+            col, [str(unused["id"]), used["id"], users, 999]
         )
 
-        assert gone == [unused["id"], 999]
+        assert removed == [unused["id"]]
         assert col.models.get(unused["id"]) is None
         assert col.models.get(used["id"])
         assert col.models.get(users)
@@ -241,9 +242,19 @@ class TestNotes:
         a, b = col.decks.id("A"), col.decks.id("B")
         unused = col.models.by_name("Cloze")["id"]
 
-        assert anki_ops.hold_all_notes_of(col, [a, b], [note.mid, unused])
-        assert not anki_ops.hold_all_notes_of(col, [b], [note.mid, unused])
-        assert anki_ops.hold_all_notes_of(col, [b], [unused])
+        assert anki_ops.hold_all_notes_of(col, [a, b], note.mid)
+        assert not anki_ops.hold_all_notes_of(col, [b], note.mid)
+        assert anki_ops.hold_all_notes_of(col, [b], unused)
+
+    def test_the_decks_of_a_note_type(self, col, add_basic, filtered):
+        note_type_id = [add_basic(name) for name in "AAB"][0].mid
+        filtered("Cram", "deck:A")
+        unused = col.models.by_name("Cloze")["id"]
+
+        counts = {col.decks.id("A"): 2, col.decks.id("B"): 1}
+        assert anki_ops.card_counts(col, [note_type_id, unused]) == counts
+        assert anki_ops.card_counts(col, [unused]) == {}
+        assert anki_ops.card_counts(col, []) == {}
 
 
 def test_note_types_of_the_add_on(col):

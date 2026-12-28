@@ -44,6 +44,8 @@ review history, and introduces automatic checks for every change to the code.
 - Removing the data of a disabled student also deleted notes outside of the add-on's decks, if
   a deck there had the same name.
 - Disconnecting "Bio" could delete the notes of "Bio - Advanced".
+- Notes that you had made by hand with a note type of the add-on were deleted by the next sync,
+  or overwritten if their ID was that of a row.
 - A damaged `meta.json` was treated like an empty one, and overwritten: all connected decks and
   settings were lost. Writing it is atomic now, there is a copy of the last good version, and a
   damaged file is never overwritten.
@@ -60,6 +62,9 @@ In these cases, notes were deleted and created again, and all their cards were n
 - Moving the deck to another place in Anki.
 - Disconnecting a deck and adding it again: from then on, in every sync. The add-on finds the
   note types of these decks again, so your notes go on with the history they have now.
+- Two rows whose notes get the same ID in Anki, in every sync: such as row `1` of "Ana_B" and
+  row `B_1` of "Ana", or the reverse card of row `1` and a row `1_REV`. Only one of them can be
+  synchronized. The add-on tells you so now, and the note of the other one stays as it is.
 
 ### 🐛 Other corrections
 **Cards and AI buttons**
@@ -129,7 +134,7 @@ In these cases, notes were deleted and created again, and all their cards were n
   not only in the next sync, and also from copies you made of their note types.
 - Backups no longer contain API keys, and debug logs no longer contain complete links of
   spreadsheets. There is one exception: while mobile support is on, your AI key is a part of
-  your cards, and so of complete backups. The add-on tells you so when it creates one.
+  your cards, and so of complete backups. The add-on tells you so when you create one.
 - The script of the Image Processor only accepts requests with your own ImgBB key.
 - The text sent to the AI no longer contains the timer and the labels of the buttons.
 
@@ -137,7 +142,8 @@ In these cases, notes were deleted and created again, and all their cards were n
 - Only for users who never saved the matching window: rows without a student are synchronized,
   and there is an automatic backup before each sync.
 - "Delete local data" is not selected any more when you disconnect a deck. If you connect the
-  spreadsheet again, it continues with the same deck and its history.
+  spreadsheet again, it continues with the same deck and its history. If you connect another
+  tab with other rows, it gets a deck of its own, and you can go back to the first one.
 - Two spreadsheets with the same title, such as those of two years, no longer share anything:
   each has its own deck and note types, and in the mode "individual" its own options.
 - If the automatic backup fails, the add-on asks whether to go on. If you decline to delete the
@@ -150,7 +156,8 @@ In these cases, notes were deleted and created again, and all their cards were n
   them again. "Undo" cannot take a restore back, but the safety backup that is created before
   it can.
 - Spreadsheets that you connected after a backup stay connected when you restore it. The
-  restored settings take effect in your cards at once.
+  restored settings take effect in your cards at once. If one of your own decks has the name of
+  a restored one by now, the restored one gets a number.
 - A new deck is synchronized right after it was added. Its name is the title of the spreadsheet,
   and links that end with `/view` are accepted, too.
 - "Synchronize Decks" remembers your selection when you start the sync, not with every click.

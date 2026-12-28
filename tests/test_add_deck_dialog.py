@@ -169,6 +169,85 @@ class TestPreview:
         assert dialog.name_label.text() == "Continues with your existing deck:"
         assert dialog.name_preview.text() == "My biology"
 
+    @pytest.fixture
+    def disconnected(self, col, connect):
+        """Connects a tab, disconnects it, and returns the id of its deck."""
+
+        def connect_for_a_while(gid):
+            deck = connect("S1", "Biology", gid)
+            deck.sync(*ROWS[:2])
+            deck_id = deck.deck_id
+            cm.disconnect_deck(deck.url)
+            return deck_id
+
+        return connect_for_a_while
+
+    CORRECTED = (["1", "x", "a", "true", ""], ["2", "y", "a", "true", ""])
+
+    @pytest.mark.parametrize(
+        ("gid", "link"), [(None, "/edit?gid=0#gid=0"), ("0", "/edit?usp=sharing")]
+    )
+    def test_the_other_link_of_the_first_tab(
+        self, dialog, web, disconnected, gid, link
+    ):
+        # Regression: the button "Share" gives a link without the tab, the address line one
+        # with it. After most questions were corrected, the deck started from zero.
+        deck_id = disconnected(gid)
+        url = web.sheet("S1", [HEADERS, *self.CORRECTED], title="Biology")
+
+        enter(dialog, url.replace("/edit?usp=sharing", link))
+
+        assert dialog.name_label.text() == "Continues with your existing deck:"
+        dialog.add_button.click()
+        assert cm.get_remote_decks()["S1"]["local_deck_id"] == deck_id
+        assert cm.get_disconnected_decks() == {}
+
+    @pytest.mark.parametrize("is_deleted", [False, True])
+    def test_a_link_of_another_tab(self, dialog, web, disconnected, is_deleted):
+        disconnected("0")
+        if not is_deleted:
+            web.sheet("S1", [HEADERS, *ROWS], gid="0")
+        url = web.sheet("S1", [HEADERS, *self.CORRECTED], title="Biology", gid="7")
+
+        enter(dialog, url.replace("?usp=sharing", "#gid=7"))
+        assert dialog.name_preview.text() == "Sheets2Anki::Biology_2"
+        assert len(web.requests) == 2  # Both links name a tab.
+
+        content = web.sheet("S1", [HEADERS, *self.CORRECTED])
+        if is_deleted:
+            tsv = "\n".join("\t".join(row) for row in (HEADERS, *self.CORRECTED))
+            web.respond(web.response(tsv, "text/tab-separated-values"))
+            web.respond(web.response("<html>Error</html>", "text/html"))
+        enter(dialog, content)
+        assert "validated" in dialog.status_label.text()
+        assert dialog.name_preview.text() == "Sheets2Anki::Biology_2"
+
+    def test_the_other_link_without_any_row(self, dialog, web, disconnected):
+        """Two empty tabs do not have the same content."""
+        disconnected("7")
+
+        enter(dialog, web.sheet("S1", [HEADERS], title="Biology"))
+
+        assert dialog.name_preview.text() == "Sheets2Anki::Biology_2"
+        assert len(web.requests) == 2
+
+    def test_the_title_cannot_be_read_any_more(self, col, dialog, web, connect):
+        # Regression: it got a made-up name, and so did its deck and note types.
+        for title in ("Physics", "Biology"):
+            deck = connect("S1", title)
+            deck.sync(*ROWS[:2])
+            cm.disconnect_deck(deck.url)
+
+        enter(dialog, web.sheet("S1", [HEADERS, *ROWS]))
+        assert dialog.name_preview.text() == "Sheets2Anki::Biology"
+        dialog.add_button.click()
+
+        info = cm.get_remote_decks()["S1"]
+        assert info["remote_deck_name"] == "Biology"
+        assert [*info["note_types"].values()] == [
+            "Sheets2Anki - Biology - [MISSING_STUDENT] - Basic"
+        ]
+
     @pytest.mark.parametrize("same", [True, False])
     def test_a_deck_of_an_older_version(self, dialog, connect, web, same):
         # Regression: version 3.0.3 did not remember a disconnected deck. Another
@@ -176,7 +255,7 @@ class TestPreview:
         first = connect("S1", "Biology")
         first.sync(["1", "q1", "a", "true", ""])
         old_id = first.deck_id
-        cm.disconnect_deck(first.url, remember=False)
+        first.forget()
         question = "q1" if same else "something else"
         rows = [["1", question, "a", "true", ""], ["2", "new", "a", "true", ""]]
 

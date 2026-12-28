@@ -30,8 +30,10 @@ from ..config_manager import get_download_settings
 from ..debug import add_debug_message
 from ..decks import connect_deck
 from ..decks import current_name
+from ..decks import known_title
 from ..decks import preview_local_deck
 from ..decks import resolve_remote_name_conflict
+from ..decks import tabs_in_doubt
 from ..remote_deck import NotADeckError
 from ..remote_deck import RemoteDeck
 from ..remote_deck import getRemoteDeck
@@ -41,7 +43,6 @@ from ..screen_fit import resize_to_contents
 from ..sheet_url import RemoteDeckError
 from ..sheet_url import extract_gid
 from ..sheet_url import extract_spreadsheet_id_from_url
-from ..sheet_url import fallback_deck_name
 from ..sheet_url import fetch_spreadsheet_title
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
@@ -58,11 +59,26 @@ _OTHER_TAB = (
 
 
 def _download(
-    url: str, timeout: int, attempts: int, gid: str | None
-) -> tuple[RemoteDeck, str]:
-    """Returns a spreadsheet and a name for it. Runs on a worker thread."""
+    url: str,
+    timeout: int,
+    attempts: int,
+    gid: str | None,
+    in_doubt: dict[str, str | None],
+) -> tuple[RemoteDeck, str | None, str]:
+    """
+    Returns a spreadsheet, its title, and the one of the ``tabs_in_doubt`` that has the same
+    content. Runs on a worker thread.
+    """
     remote_deck = getRemoteDeck(url, timeout, attempts, gid)
-    return remote_deck, fetch_spreadsheet_title(url) or fallback_deck_name(url)
+    same_tab = ""
+    for key, other_gid in in_doubt.items() if remote_deck.notes else ():
+        try:
+            other = getRemoteDeck(url, timeout, attempts, other_gid)
+        except RemoteDeckError:
+            continue  # For example, it was deleted.
+        if other.notes == remote_deck.notes:
+            same_tab = key
+    return remote_deck, fetch_spreadsheet_title(url), same_tab
 
 
 class AddDeckDialog(QDialog):
@@ -75,6 +91,7 @@ class AddDeckDialog(QDialog):
 
         self.title = ""
         self.remote_deck: RemoteDeck | None = None
+        self.same_tab = ""  # see ``_download``
         self._edits = 0  # how often the link was changed
         self.validation_timer = QTimer(self)
         self.validation_timer.setSingleShot(True)
@@ -452,15 +469,17 @@ class AddDeckDialog(QDialog):
         self._show_progress(True)
         try:
             timeout, attempts = get_download_settings()
-            self.remote_deck, self.title = run_off_thread(
+            self.remote_deck, title, self.same_tab = run_off_thread(
                 _download,
                 url,
                 timeout,
                 attempts,
                 gid,
+                tabs_in_doubt(url),
                 # The link may be the same again. Then, another check follows.
                 is_cancelled=lambda: self._edits != edits or not self.isVisible(),
             )
+            self.title = known_title(url, title)
             self._show_deck_preview(self.remote_deck)
             self._show_status("URL validated successfully!", "success")
             self.add_button.setEnabled(True)
@@ -525,7 +544,7 @@ class AddDeckDialog(QDialog):
 
     def _show_deck_name(self) -> None:
         local_name, exists = preview_local_deck(
-            mw.col, self._url(), self.title, self.remote_deck
+            mw.col, self._url(), self.title, self.remote_deck, self.same_tab
         )
         remote_name = resolve_remote_name_conflict(self._url(), self.title)
         has_conflict = remote_name != self.title and not exists
@@ -547,7 +566,7 @@ class AddDeckDialog(QDialog):
         """Connects the spreadsheet and closes the dialog."""
         url = self._url()
         try:
-            connect_deck(mw.col, url, self.title, self.remote_deck)
+            connect_deck(mw.col, url, self.title, self.remote_deck, self.same_tab)
         except Exception as e:
             add_debug_message(f"Error adding {url}: {e!r}", "ADD_DECK")
             StyledMessageBox.critical(

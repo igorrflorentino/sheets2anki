@@ -8,10 +8,14 @@ What a sync may touch, for one deck:
 
 - its *area*, the local deck and its subdecks without those of other spreadsheets;
 - notes of its own note types that the user moved elsewhere: they are updated where they
-  are, and never moved back or deleted. One in the area comes first, and those of another
-  spreadsheet that shared the note types are left alone (``NoteSync._moved_notes``);
+  are, and never moved back or deleted. One in the area comes first;
 - nothing else. Notes of other note types belong to the user or to another spreadsheet,
   and so do those the user made by hand with a note type of the add-on.
+
+Version 3.0.3 used the same note types for two spreadsheets with the same title, for example
+those of two years. So each note type that is not from this version is examined once: which
+of its notes in other decks may be those of another spreadsheet (``NoteSync._elsewhere``) is
+remembered. They are only touched if they have the question of a row.
 """
 
 from collections.abc import Callable
@@ -42,7 +46,6 @@ from .naming import KeyParts
 from .naming import split_key
 from .note_types import DeckNoteTypes
 from .note_types import add_fields_of
-from .note_types import group_by_student
 from .note_types import known_students
 from .remote_deck import RemoteDeck
 from .remote_deck import has_reverse
@@ -57,8 +60,8 @@ from .templates_and_definitions import DEFAULT_STUDENT
 MASS_DELETION_MIN = 10
 MASS_DELETION_SHARE = 0.3
 
-# If a student has fewer notes than this, and the spreadsheet does not have the question
-# of any, that proves nothing: somebody may have corrected it.
+# Whether notes come from a spreadsheet is decided by the questions of most of them. That
+# takes at least this many.
 FEW_NOTES = 3
 
 # Why no row asks for a note that exists
@@ -66,6 +69,7 @@ OBSOLETE = "obsolete"  # The row was deleted.
 DISABLED_STUDENT = "disabled_student"
 NOT_LISTED = "not_listed"  # The row lost the name of the student, or its REVERSE.
 SYNC_DISABLED = "sync_disabled"
+ID_TAKEN = "id_taken"  # Another row leads to the same ID.
 
 _STUDENT_SETTINGS = "Tools → Sheets2Anki → Configure Students Globally"
 
@@ -75,6 +79,8 @@ ConfirmDeletion = Callable[[str, int, int, list[str]], bool]
 Progress = Callable[[int, int], None]
 # By the student their note type is registered for: the ids of notes, and the key of each
 NotesByStudent = dict[str | None, dict[int, str]]
+# The key of a note, and the note
+KeyedNote = tuple[str, Any]
 
 
 # =============================================================================
@@ -112,6 +118,11 @@ class WantedNote:
     def key(self) -> str:
         """Value of the note's ID field."""
         return naming.note_key(self.student, row_id(self.row), self.kind)
+
+    @property
+    def parts(self) -> KeyParts:
+        """What the ID field is made of. The key alone may be ambiguous."""
+        return KeyParts(self.student, row_id(self.row), self.kind == naming.REVERSE)
 
     def field_values(self) -> dict[str, str]:
         """Returns the content of every note field."""
@@ -185,6 +196,8 @@ class NoteSync:
         for row in remote_deck.notes:
             if row_id(row):
                 self._rows.setdefault(row_id(row), []).append(row)
+        # What is not synchronized because another row leads to the same key
+        self._displaced: set[KeyParts] = set()
 
         self._deck_key = get_deck_id(deck_url)
         deck = local_deck(col, get_remote_decks()[self._deck_key])
@@ -194,7 +207,7 @@ class NoteSync:
         self._area = set(own_area(col, self._deck_key))
         self._in_area = set(anki_ops.note_ids_in_decks(col, self._area))
         self.note_types = DeckNoteTypes(col, deck_url, self._area)
-        self._known_prefixes = tuple(map(_key_prefix, known_students()))
+        self._known_prefixes = tuple(map(naming.key_prefix, known_students()))
         self._subdeck_ids: dict[str, int] = {}
         self._scratch: Any = None
 
@@ -218,12 +231,13 @@ class NoteSync:
         if not wanted:
             self._report_unknown_students()
         self.synced_students = {note.student for note in wanted.values()}
-        self.note_types.adopt_by_name(self._are_ours)
-        existing = self._existing_notes(wanted)
+        self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
+        existing, outdated = self._existing_notes(wanted)
         for done, note in enumerate(wanted.values(), 1):
             self._apply(note, next(iter(existing.get(note.key, ())), None))
             self.progress(done, len(wanted))
-        self._remove_outdated(existing, set(wanted))
+        total = len(outdated) + sum(map(len, existing.values()))
+        self._remove_outdated(outdated, total)
         return self.stats
 
     # -- reading the spreadsheet ----------------------------------------------
@@ -279,6 +293,7 @@ class NoteSync:
                     before = wanted.get(note.key)
                     wanted[note.key] = note
                     if before and row_id(before.row) != row_id(row):
+                        self._displaced.add(before.parts)
                         self.stats.add_error(
                             f"Rows '{row_id(before.row)}' ({before.student}) and "
                             f"'{row_id(row)}' ({note.student}) lead to the same note "
@@ -336,67 +351,140 @@ class NoteSync:
         notes = anki_ops.note_ids_of_types(self.col, note_type_ids)
         return self._in_area.intersection(notes)
 
-    def _are_ours(self, note_type_ids: list[int]) -> bool:
+    def _have_our_questions(self, note_ids: set[int]) -> bool:
         """
-        Checks whether note types of one student belong to this spreadsheet, although they
-        are not registered.
+        Checks whether notes that belong together come from this spreadsheet: all of them,
+        if there are only a few, or else most. Some rows may have been corrected since.
         """
-        notes = set(anki_ops.note_ids_of_types(self.col, note_type_ids))
-        # The user may have kept the deck of last year's spreadsheet. If both have the same
-        # title, version 3.0.3 used the same note types for them.
-        parts = (notes & self._in_area, notes - self._in_area)
-        return self._is_source_of(notes) and all(
-            len(part) < FEW_NOTES or self._is_source_of(part) for part in parts
-        )
+        if len(note_ids) >= FEW_NOTES:
+            return self._is_source_of(note_ids)
+        return all(self._is_source_of([note_id]) for note_id in note_ids)
 
-    def _unregistered_notes(self, own: set[int]) -> tuple[set[int], set[int], set[int]]:
+    def _is_our_type(self, wanted: Mapping[str, WantedNote], note_type_id: int) -> bool:
+        """
+        Checks whether a note type that is not registered belongs to this spreadsheet. Its
+        name only tells that it was made for one with this title.
+        """
+        notes = set(anki_ops.note_ids_of_types(self.col, [note_type_id]))
+        here = notes & self._in_area
+        if not here:
+            # Those whose row was deleted prove nothing. The others may be those of a copy
+            # of this spreadsheet, which has a deck of its own.
+            notes = {note_id for note_id in notes if self._has_row(note_id)}
+            return (
+                bool(notes)
+                and self._have_our_questions(notes)
+                and not self._have_counterparts(notes)
+            )
+        if self._is_source_of(here):
+            return True
+        are_few = len(here) < FEW_NOTES and 2 * len(here) >= len(notes)
+        if are_few and (corrected := self._corrected_notes(wanted, note_type_id, here)):
+            # That says nothing about those that are in another deck.
+            self.note_types.examined({note_type_id: notes - corrected})
+            return True
+        return False
+
+    def _corrected_notes(
+        self, wanted: Mapping[str, WantedNote], note_type_id: int, note_ids: set[int]
+    ) -> set[int]:
+        """
+        Returns those of a few notes that belong to rows, although all of these have other
+        questions now. The rest of the deck tells, if its note types have names that go
+        with the one of these notes.
+
+        It only does so before the first synchronization with these settings. From then on,
+        it also has the notes that were made for the rows. They would vouch for those of
+        another spreadsheet, which were in the deck before.
+        """
+        if self.note_types.knows_deck:
+            return set()
+        in_area = self._types_in_area()
+        series = self.note_types.series_of(note_type_id) & in_area
+        if not self._is_source_of(self._of_types(series)):
+            return set()
+        others = self._of_types(in_area - {note_type_id})
+        missing = wanted.keys() - self._keys_of(others)
+        return {i for i in note_ids if self._key_of(self.col.get_note(i)) in missing}
+
+    def _has_row(self, note_id: int) -> bool:
+        return bool(split_key(self._key_of(self.col.get_note(note_id)), self._rows))
+
+    def _have_counterparts(self, note_ids: set[int]) -> bool:
+        """Checks whether most of these notes have one with the same key in this deck."""
+        keys = self._keys_of(note_ids)
+        in_deck = self._keys_of(self._of_types(self._types_in_area()))
+        return 2 * len(keys & in_deck) > len(keys)
+
+    def _keys_of(self, note_ids: Iterable[int]) -> set[str]:
+        return {self._key_of(self.col.get_note(note_id)) for note_id in note_ids}
+
+    def _types_in_area(self) -> set[int]:
+        """Returns the note types of the add-on in this deck, without those of others."""
+        in_deck = set(anki_ops.note_type_ids_in_decks(self.col, self._area))
+        own = in_deck & anki_ops.add_on_note_type_ids(self.col)
+        return own - self.note_types.foreign
+
+    def _unregistered_notes(self) -> tuple[set[int], set[int]]:
         """
         Judges the notes in this deck whose note type is not registered for it. Version
         3.0.3 lost track of some note types, and used others for two spreadsheets.
 
-        Args:
-            own: The notes in this deck whose note type is registered.
-
         Returns:
-            Those that come from this spreadsheet, those that most likely do, because the
-            rest of the deck does, and those that seem to come from another one.
+            Those that come from this spreadsheet, and all others.
         """
-        types = self.note_types
-        in_deck = set(anki_ops.note_type_ids_in_decks(self.col, self._area))
-        unregistered = in_deck & anki_ops.add_on_note_type_ids(self.col)
-        unregistered -= types.registered
         ours: set[int] = set()
-        likely: set[int] = set()
-        others: set[int] = set()
-        for group in group_by_student(self.col, unregistered - types.foreign):
-            notes = self._of_types(group)
-            if self._is_source_of(notes):
+        others = self._of_types(self.note_types.foreign)
+        for note_type_id in self._types_in_area() - self.note_types.registered:
+            notes = self._of_types([note_type_id])
+            if self._have_our_questions(notes):
                 ours |= notes
-            elif len(notes) < FEW_NOTES:
-                likely |= notes
             else:
                 others |= notes
-        if likely and not self._is_source_of(own | ours | likely | others):
-            others |= likely
-            likely = set()
-        return ours, likely, others | self._of_types(unregistered & types.foreign)
+        return ours, others
 
-    def _existing_notes(self, wanted: Mapping[str, WantedNote]) -> dict[str, list[Any]]:
+    def _existing_notes(
+        self, wanted: Mapping[str, WantedNote]
+    ) -> tuple[dict[str, list[Any]], list[KeyedNote]]:
         """
-        Returns the notes this sync may touch, by key. If several notes have the same key,
-        the one to synchronize comes first.
+        Returns the notes this sync may touch: those of the rows, by key, and those no row
+        asks for. If a row has several notes, the one to synchronize comes first.
         """
-        own = self._of_types(self.note_types.registered)
-        ours, likely, others = self._unregistered_notes(own)
+        unclear = self.note_types.unclear_notes
+        own = self._of_types(self.note_types.registered) - unclear
+        ours, others = self._unregistered_notes()
         found: dict[str, list[Any]] = {}
+        outdated: list[KeyedNote] = []
+        bare: set[int] = set()
         for note_id in sorted(own) + sorted(ours):
             note = self.col.get_note(note_id)
             key = self._key_of(note)
-            # A note no row asks for may be deleted, so it has to look like one of ours.
-            if key in wanted or (note_id in own and self._is_ours(note)):
+            if key in wanted and key != _id_of(note):
+                bare.add(note_id)
+            elif key in wanted and self._may_be_of(wanted[key], note):
                 found.setdefault(key, []).append(note)
-        self._add_missing_notes(found, wanted, likely, others)
-        self._add_missing_notes(found, wanted, *self._moved_notes(found))
+            elif note_id in own and self._is_ours(note):
+                # It may be deleted, so it has to look like one of ours.
+                outdated.append((key, note))
+
+        left_alone = self._add_missing_notes(
+            found, wanted, others | (unclear & self._in_area)
+        )
+        # The user may have made one of these by hand, with a note type of the add-on.
+        are_ours = self._have_our_questions(bare)
+        left_alone |= self._add_missing_notes(found, wanted, bare, are_ours)
+        moved, doubtful = self._elsewhere(found, outdated, wanted)
+        left_alone |= self._add_missing_notes(found, wanted, moved, are_ours=True)
+        left_alone |= self._add_missing_notes(found, wanted, doubtful)
+        self.note_types.save_unclear_notes()
+        if left_alone := left_alone - found.keys():
+            self.stats.warnings.append(
+                f"{len(left_alone)} note(s) in Anki have the '{cols.identifier}' of a "
+                f"row, but another question: {_listed(left_alone)}. They may come from "
+                f"another spreadsheet, so they stay as they are, and the rows get notes "
+                f"of their own. Delete the old ones in the Browser if you do not need "
+                f"them."
+            )
 
         copies = [key for key in wanted if len(found.get(key, ())) > 1]
         for key in copies:
@@ -408,76 +496,115 @@ class NoteSync:
                 f"spreadsheet best is synchronized, or else the one with most reviews. "
                 f"Delete the others in the Browser if you do not need them."
             )
-        return found
+        return found, outdated
+
+    def _may_be_of(self, wanted: WantedNote, note: Any) -> bool:
+        """
+        Checks whether a note with the ID of a wanted one may be the one of this row. Row 1
+        of Ana_B and row B_1 of Ana lead to the same ID.
+        """
+        return wanted.parts in self._readings(wanted.key, note)
+
+    def _readings(self, key: str, note: Any) -> list[KeyParts]:
+        """Returns the rows a note may belong to, given its key."""
+        readings = split_key(key, self._rows)
+        student, kind = self.note_types.owners.get(note.mid, (None, ""))
+        if student and key.startswith(f"{student}_"):
+            # The note type tells which of them is right. Only version 3.0.3 took that of
+            # some reverse notes for a basic one.
+            readings = [parts for parts in readings if parts.student == student]
+            is_reverse = kind == naming.REVERSE
+            same_kind = [parts for parts in readings if parts.is_reverse == is_reverse]
+            if same_kind or kind != naming.BASIC:
+                return same_kind
+        return readings
 
     def _add_missing_notes(
         self,
         found: dict[str, list[Any]],
         wanted: Mapping[str, WantedNote],
-        likely: set[int],
-        others: set[int],
-    ) -> None:
+        note_ids: set[int],
+        are_ours: bool = False,
+    ) -> set[str]:
         """
-        Adds notes for the rows that have none yet.
+        Looks for notes for the rows that have none yet.
 
         Args:
-            likely: Notes that most likely come from this spreadsheet.
-            others: Notes that need the question of the row.
+            are_ours: The notes come from this spreadsheet, whatever their questions are.
+
+        Returns:
+            The keys of notes that have another question than the row.
         """
         missing = wanted.keys() - found.keys()
         left_alone = set()
-        for note_id in sorted(likely | others):
+        for note_id in sorted(note_ids) if missing else ():
             note = self.col.get_note(note_id)
             key = self._key_of(note)
-            if key not in missing:
+            if key not in missing or not self._may_be_of(wanted[key], note):
                 continue
             # The names of the note types of "Bio - Ana" for Silva, and of those of "Bio"
             # for "Ana - Silva", are the same. Older versions confused them.
             owner = self.note_types.owners.get(note.mid)
-            is_likely = note_id in likely and (
-                owner is None or owner[0] == wanted[key].student
-            )
-            if is_likely or self._is_source_of([note_id]):
+            is_certain = are_ours and (owner is None or owner[0] == wanted[key].student)
+            if is_certain or self._is_source_of([note_id]):
                 found.setdefault(key, []).append(note)
+                self.note_types.settle(note_id)
             else:
                 left_alone.add(key)
-        if left_alone := left_alone - found.keys():
-            self.stats.warnings.append(
-                f"{len(left_alone)} note(s) in Anki have the '{cols.identifier}' of a "
-                f"row, but another question: {_listed(left_alone)}. They may come from "
-                f"another spreadsheet, so they stay as they are, and the rows get notes "
-                f"of their own. Delete the old ones in the Browser if you do not need "
-                f"them."
-            )
+        return left_alone
 
-    def _moved_notes(self, found: Mapping[str, list[Any]]) -> tuple[set[int], set[int]]:
+    def _elsewhere(
+        self,
+        found: Mapping[str, list[Any]],
+        outdated: Iterable[KeyedNote],
+        wanted: Mapping[str, WantedNote],
+    ) -> tuple[set[int], set[int]]:
         """
-        Returns the notes the user moved to other decks, as ``_add_missing_notes`` needs
-        them.
+        Returns the notes the user moved to other decks, and those there that only belong to
+        a row if they have its question.
 
-        Version 3.0.3 used the same note types for another spreadsheet with the same title,
-        for example the one of last year. If the user keeps its deck, its notes must not
-        get the content of this one. They have counterparts in this deck, which a note
-        that was moved has not. If most have one, the others are left out as well. If only
-        some have, or there are too few to tell, the questions decide.
+        The latter are what was there when the note types were examined, and did not come
+        from this spreadsheet for certain. If the user keeps the deck of last year, most
+        notes in this deck have a counterpart there, which one that was moved has not.
         """
-        note_ids = anki_ops.note_ids_of_types(self.col, self.note_types.exclusive)
-        elsewhere = map(self.col.get_note, sorted({*note_ids} - self._in_area))
-        here = self._by_student(note for notes in found.values() for note in notes)
+        types = self.note_types
+        unexamined = types.unexamined
+        if not wanted or not (unexamined or wanted.keys() - found.keys()):
+            return set(), set()
+        notes = anki_ops.note_ids_of_types(self.col, types.exclusive)
+        elsewhere = [self.col.get_note(i) for i in sorted({*notes} - self._in_area)]
+        in_use = [note for notes in found.values() for note in notes]
+        here = self._by_student([*in_use, *(note for _, note in outdated)])
         there = self._by_student(elsewhere)
+        keys_here = {key for keys in here.values() for key in keys.values()}
 
-        likely: set[int] = set()
-        others: set[int] = set()
-        for student, notes in there.items():
+        new = {note.id: note.mid for note in elsewhere if note.mid in unexamined}
+        doubtful: set[int] = set()
+        for student, keys in there.items():
             in_deck, counterparts = _count_counterparts(student, here, there)
-            if 2 * counterparts > in_deck:
-                continue
-            is_clear = in_deck >= FEW_NOTES or len(notes) < FEW_NOTES
-            if (is_clear and not counterparts) or self._is_source_of(notes):
-                likely.update(notes)
-            else:
-                others.update(notes)
-        return likely, others
+            if 2 * counterparts <= in_deck:
+                doubtful |= keys.keys()
+                # Rows that were deleted, and notes the user made by hand, prove nothing.
+                candidates = {
+                    note_id
+                    for note_id, key in keys.items()
+                    if note_id in new
+                    and key not in keys_here
+                    and split_key(key, self._rows)
+                }
+                for note_id in self._ours_among(candidates):
+                    del new[note_id]
+        types.examined(
+            {i: {note for note, mid in new.items() if mid == i} for i in unexamined}
+        )
+        unclear = types.unclear_notes
+        return {note.id for note in elsewhere} - unclear, doubtful & unclear
+
+    def _ours_among(self, note_ids: set[int]) -> set[int]:
+        """Returns those notes that come from this spreadsheet for certain."""
+        if self._have_our_questions(note_ids):
+            return note_ids
+        return {note_id for note_id in note_ids if self._is_source_of([note_id])}
 
     def _by_student(self, notes: Iterable[Any]) -> NotesByStudent:
         found: NotesByStudent = {}
@@ -508,8 +635,8 @@ class NoteSync:
         # that of any other student will do, too.
         prefixes = self._known_prefixes
         if student:
-            prefixes += (_key_prefix(student),)
-        return _normalized(_id_of(note)).casefold().startswith(prefixes)
+            prefixes += (naming.key_prefix(student),)
+        return naming.folded(_id_of(note)).startswith(prefixes)
 
     # -- creating and updating ------------------------------------------------
 
@@ -547,7 +674,7 @@ class NoteSync:
     def _update(self, wanted: WantedNote, note: Any) -> list[str]:
         """Brings a note up to date and returns a description of each change."""
         changes = []
-        note_type = self.note_types.get(wanted.student, wanted.kind)
+        note_type = self.note_types.get(wanted.student, wanted.kind, note.mid)
         if note.mid != note_type["id"]:
             changes.append(
                 f"Note type: '{note.note_type()['name']}' → '{note_type['name']}'"
@@ -638,19 +765,17 @@ class NoteSync:
 
     # -- removing -------------------------------------------------------------
 
-    def _remove_outdated(
-        self, existing: dict[str, list[Any]], wanted: set[str]
-    ) -> None:
-        leftover = [
-            (key, note)
-            for key, notes in existing.items()
-            if key not in wanted
-            for note in notes
-        ]
-        if leftover and self.remote.valid_note_lines == 0:
+    def _remove_outdated(self, outdated: list[KeyedNote], total: int) -> None:
+        """
+        Deletes notes no row asks for, depending on the reason.
+
+        Args:
+            total: The number of notes this sync may touch.
+        """
+        if outdated and self.remote.valid_note_lines == 0:
             self.stats.add_error(
                 f"Sync safety: the spreadsheet returned no valid rows (every row had "
-                f"an empty '{cols.identifier}'). Skipped deletion of {len(leftover)} "
+                f"an empty '{cols.identifier}'). Skipped deletion of {len(outdated)} "
                 f"existing note(s) to prevent accidental data loss. Verify the "
                 f"sheet/tab is correct and not empty, then sync again."
             )
@@ -661,7 +786,7 @@ class NoteSync:
             deletable |= {DISABLED_STUDENT, NOT_LISTED}
         doomed = []
         disabled = set()
-        for key, note in leftover:
+        for key, note in outdated:
             reason, parts = self._why_outdated(key, note)
             if reason not in deletable:
                 add_debug_message(f"Note {key} is kept: {reason}", "NOTE_SYNC")
@@ -669,7 +794,6 @@ class NoteSync:
             doomed.append((key, note, reason, parts))
             if parts and reason == DISABLED_STUDENT:
                 disabled.add(parts.student)
-        total = sum(map(len, existing.values()))
         if self._may_delete(len(doomed), total, sorted(disabled)):
             anki_ops.remove_notes_from_decks(
                 self.col, [note.id for _, note, _, _ in doomed], self._area
@@ -679,21 +803,11 @@ class NoteSync:
 
     def _why_outdated(self, key: str, note: Any) -> tuple[str, KeyParts | None]:
         """Finds out why no row asks for a note."""
-        candidates = split_key(key, self._rows)
-        student, kind = self.note_types.owners.get(note.mid, (None, ""))
-        if student and key.startswith(f"{student}_"):
-            # The note type tells which of the possible readings is right.
-            candidates = [parts for parts in candidates if parts.student == student]
-            same_kind = [
-                parts
-                for parts in candidates
-                if parts.is_reverse == (kind == naming.REVERSE)
-            ]
-            candidates = same_kind or candidates
-        reasons = {self._why_unwanted(parts): parts for parts in candidates}
+        readings = self._readings(key, note)
+        reasons = {self._why_unwanted(parts): parts for parts in readings}
         # Whenever it is not clear which row a note belongs to, the reading that keeps
         # the note wins.
-        for reason in (SYNC_DISABLED, DISABLED_STUDENT, NOT_LISTED):
+        for reason in (ID_TAKEN, SYNC_DISABLED, DISABLED_STUDENT, NOT_LISTED):
             if reason in reasons:
                 return reason, reasons[reason]
         return OBSOLETE, None
@@ -703,6 +817,9 @@ class NoteSync:
             # Whatever the row says now: the removal before the sync (see
             # ``student_manager``) does not look at it either.
             return DISABLED_STUDENT
+        if parts in self._displaced:
+            # The row is still there. An error tells the user to rename one of the two.
+            return ID_TAKEN
         if not any(map(is_marked_for_sync, self._rows[parts.row_id])):
             # The user switched the row off; its notes stay as they are.
             return SYNC_DISABLED
@@ -821,11 +938,6 @@ def _normalized(text: str) -> str:
     return naming.nfc(text).strip()
 
 
-def _key_prefix(student: str) -> str:
-    """Returns how the IDs of a student's notes start, without regard to case."""
-    return f"{_normalized(student).casefold()}_"
-
-
 def _id_of(note: Any) -> str:
     return note[cols.identifier].strip() if cols.identifier in note else ""
 
@@ -850,8 +962,8 @@ def is_managed_tag(tag: str) -> bool:
 
 def _update_tags(note: Any, new_tags: list[str]) -> list[str]:
     """Replaces the add-on's own tags and describes what changed."""
-    managed = {_normalized(t).casefold(): t for t in note.tags if is_managed_tag(t)}
-    wanted = {_normalized(t).casefold(): t for t in new_tags}
+    managed = {naming.folded(t): t for t in note.tags if is_managed_tag(t)}
+    wanted = {naming.folded(t): t for t in new_tags}
     added = sorted(wanted[tag] for tag in wanted.keys() - managed.keys())
     removed = sorted(managed[tag] for tag in managed.keys() - wanted.keys())
     if not added and not removed:

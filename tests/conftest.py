@@ -24,6 +24,7 @@ import sys
 import threading
 import types
 import urllib.error
+import urllib.parse
 import urllib.request
 import weakref
 from email.message import Message
@@ -217,20 +218,23 @@ class FakeWeb:
 
     def __init__(self) -> None:
         self.requests: list[urllib.request.Request] = []
-        self._sheets: dict[str, str] = {}
+        self._sheets: dict[tuple[str, str | None], str] = {}
         self._titles: dict[str, str] = {}
         self._custom: list = []
 
-    def sheet(self, sheet_id: str, rows, title: str | None = None) -> str:
+    def sheet(
+        self, sheet_id: str, rows, title: str | None = None, gid: str | None = None
+    ) -> str:
         """
         Publishes a spreadsheet and returns its link.
 
         Args:
             rows: TSV text, or a list of rows whose first one is the header.
+            gid: The tab with these rows. Without it, they are in all others.
         """
         if not isinstance(rows, str):
             rows = "\r\n".join("\t".join(row) for row in rows)
-        self._sheets[sheet_id] = rows
+        self._sheets[sheet_id, gid] = rows
         if title is not None:
             self._titles[sheet_id] = title
         return self.url(sheet_id)
@@ -265,12 +269,17 @@ class FakeWeb:
             return reply
 
         url = request.full_url
-        for sheet_id, tsv in self._sheets.items():
-            if f"/d/{sheet_id}/export" in url:
-                return self.response(tsv, "text/tab-separated-values", url)
-            if f"/d/{sheet_id}/edit" in url and sheet_id in self._titles:
-                page = f"<title>{self._titles[sheet_id]} - Google Sheets</title>"
-                return self.response(page, "text/html", url)
+        parts = urllib.parse.urlsplit(url)
+        sheet_id, page = parts.path.split("/")[-2:]
+        if page == "edit" and sheet_id in self._titles:
+            title = f"<title>{self._titles[sheet_id]} - Google Sheets</title>"
+            return self.response(title, "text/html", url)
+        if page == "export":
+            [gid] = urllib.parse.parse_qs(parts.query).get("gid", [None])
+            for tab in ((sheet_id, gid), (sheet_id, None)):
+                if tab in self._sheets:
+                    tsv = self._sheets[tab]
+                    return self.response(tsv, "text/tab-separated-values", url)
         raise urllib.error.HTTPError(url, 404, "Not Found", Message(), None)
 
 
@@ -446,6 +455,13 @@ class ConnectedDeck:
 
         remote = _read(rows, headers, self.url)
         return create_or_update_notes(self._col, remote, self.url, **options)
+
+    def forget(self) -> None:
+        """Disconnects it like version 3.0.3, which remembered nothing."""
+        from src.config_manager import disconnect_deck
+        from src.config_manager import forget_deck
+
+        forget_deck(disconnect_deck(self.url))
 
     def notes(self) -> dict:
         """Returns the notes of the local deck by their ID field."""

@@ -159,7 +159,11 @@ Each module starts with a docstring that says what it does and which rules it fo
 - **`config_manager.py`** — all settings and connected decks (`get_meta()` / `save_meta()`).
 - **`meta_store.py`** — reads and writes `meta.json` safely; only for `config_manager.py`.
 - **`paths.py`** — where the files of the add-on are.
-- **`backup_system.py`** — creates and restores backups.
+- **`backup_system.py`** — creates, lists and restores backups.
+- **`backup_settings.py`** — which settings a restore leads to; only calculations with
+  dictionaries.
+- **`backup_decks.py`** — exports the decks for a backup, and replaces the present ones with
+  them.
 - **`debug.py`** — the debug log.
 
 ### Cards and AI
@@ -247,7 +251,9 @@ history:
 - **A note in the deck comes before one elsewhere** with the same ID. If most notes of a
   student are in both places, the user did not move them. They are most likely from another
   spreadsheet with the same title, such as the one of last year: older versions used the same
-  note types for both. So they are left alone (`NoteSync._moved_notes()`).
+  note types for both. So they are left alone, unless one has the question of its row
+  (`NoteSync._elsewhere()`). This is only examined once for each note type, and stored as
+  `unclear_notes`: all other notes stay ours, wherever the user moves them.
 - **If a question gets its first cloze**, or loses its last one, the existing note changes
   its type. It is not created again.
 - **A name is no proof.** A deck or note type that has the right name, but is not registered,
@@ -329,7 +335,12 @@ if they contain none of the commands in `UNSAFE_TEX`, which could set links or s
 - **`meta.json`** (gitignored, auto-created by Anki in the add-on dir) — **the source of
   truth** for user settings and all connected remote decks. Anki keeps data of its own in
   this file, too. The sections of the add-on are `config` and `students` (settings), `decks`
-  and `disconnected_decks` (with their note types), and `options_groups`.
+  and `disconnected_decks` (with their local decks and note types), and `options_groups`.
+
+A spreadsheet is connected with one of its tabs. So the keys of `decks` are the ids of the
+spreadsheets, while `disconnected_decks` remembers every other tab that was ever connected
+(`config_manager.tab_key()`), and what belongs to it in Anki. If the user connects it again,
+it goes on with that.
 
 Both are managed *exclusively* through `config_manager.py` (`get_meta()` /
 `save_meta()`). Never read or write these files directly from other modules.
@@ -351,7 +362,7 @@ spreadsheet, and `max_sync_retries` how often it tries to download it.
 
 ## Backups
 
-`backup_system.py` writes ZIP files. A simple backup has the settings and the list of
+A backup is a ZIP file (`backup_system.py`). A simple one has the settings and the list of
 connected decks. A complete one also has all cards below the deck "Sheets2Anki", and those in
 the decks of all known spreadsheets, wherever these decks are, and even if they were
 disconnected. No backup contains the `SECRET_SETTINGS`. But while mobile support is turned on,
@@ -366,8 +377,15 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   of an older version left out. The user is told how many there are.
 - Notes that are only in other decks of the user keep their content, tags and history, even if
   the backup has them. Anki would replace their content, too.
+- Anki can only tell what is in a package by importing it. So a full restore imports it, looks
+  for cards that would be lost, and starts again without touching those
+  (`backup_decks.replace_decks()`).
+- Anki imports into the decks that have the names in the package. So the local decks get these
+  names first, and others with such a name get another one for the time being. After that, a
+  name that two decks want stays with the deck of the user. If both belong to spreadsheets, the
+  restored deck gets it.
 - Spreadsheets that were connected since then stay connected, also if only the settings are
-  restored. If a deck of theirs has the name of one in the backup, it gets another name.
+  restored. No two of them ever share a deck.
 - The settings take effect in the cards at once. There is one exception: mobile support stays
   off if it would write a key into the cards that is not in them now.
 - Anki's "Undo" would only bring back the decks, but not the settings that belong to them. So

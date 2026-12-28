@@ -1,10 +1,12 @@
 """Backups must contain everything they claim, and a restore must never lose data."""
 
 import contextlib
+import dataclasses
 import json
 import os
 import sqlite3
 import time
+import types
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +16,7 @@ from anki.collection import Collection
 from anki.exporting import AnkiPackageExporter
 
 from src import anki_ops
+from src import backup_decks
 from src import backup_system as bs
 from src import config_manager as cm
 from src import decks
@@ -26,6 +29,8 @@ from src.note_types import update_existing_note_type_templates
 pytestmark = pytest.mark.integration
 
 ROW = ("1", "Q?", "A!", "true", "Ana")
+ROW_2 = ("2", "Q2?", "A2!", "true", "Ana")
+ROW_3 = ("3", "Q3?", "A3!", "true", "Ana")
 
 
 def edit_decks(path, change):
@@ -100,6 +105,7 @@ def old_backup(col, path, meta=None, **info):
     exporter.exportInto(str(package))
     info = {
         "version": "2.0",
+        "addon_version": "2.0",  # Versions 3.0.0 to 3.0.3 stored this.
         "created_at": datetime.now().isoformat(),
         "apkg_included": True,
         "config_only": False,
@@ -174,7 +180,7 @@ class TestCreating:
         study(col.get_card(before[0][5]).note(), interval=1)
         bs.restore_backup(tmp_path / "b.zip")
         assert state(col) == before
-        info = cm.get_known_decks()[deck.key]
+        [info] = cm.get_known_decks().values()
         assert col.decks.name(info["local_deck_id"]) == "Medicine::Bio"
         assert other_id in info["other_deck_ids"]
 
@@ -483,18 +489,79 @@ class TestFullRestore:
         bs.restore_backup(restored.safety_backup)
         assert (deck_names(col) - {"Medicine"}, state(col)) == latest
 
-    def test_a_deck_without_cards_stays(self, col, deck, connect, tmp_path):
-        empty = connect("SHEET2", "Physics")
-        col.decks.rename(empty.deck_id, "Science::Physics")
-        deck_id = empty.deck_id
+    def test_a_card_of_the_user_in_a_deck_that_was_renamed_since(
+        self, col, deck, add_basic, tmp_path
+    ):
+        """It stays next to the others."""
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
-        before = deck_names(col), state(col)
-        empty.sync(ROW)
+        col.decks.rename(deck.deck_id, "Medicine::Bio")
+        [card] = add_basic("Medicine::Bio::Mine").cards()
 
         bs.restore_backup(tmp_path / "b.zip")
 
+        assert not col.decks.id_for_name("Medicine::Bio")
+        card.load()
+        assert col.decks.name(card.did) == "Sheets2Anki::Biology::Mine"
+
+    def test_a_deck_that_was_created_since(self, col, deck, connect, study, tmp_path):
+        """The user had deleted it before the backup, which has another one."""
+        connect("SHEET2", "Physics").sync(ROW)
+        col.decks.remove([deck.deck_id])
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        decks.ensure_local_deck(col, deck.key)
+        deck.sync(ROW, ROW_2)
+        study(deck.notes()["Ana_1"], interval=88)
+        before = state(col)
+
+        # Regression: they were deleted if the other spreadsheet had the same row.
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 2
+        assert state(col) == before
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+
+    @pytest.mark.parametrize("is_moved", [False, True])
+    def test_a_note_type_nobody_knows(self, col, deck, tmp_path, is_moved):
+        """Version 3.0.3 lost track of some. The notes are still those of the backup."""
+        cm.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        if is_moved:
+            [card] = deck.notes()["Ana_1"].cards()
+            col.set_deck([card.id], col.decks.id("Mine"))
+        before = state(col)
+
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 0
+        assert state(col) == before
+
+    def test_only_the_deck_tells_where_a_card_is_from(self, col, deck, tmp_path):
+        """And that is another one now. It is still the same card."""
+        note = deck.notes()["Ana_1"]
+        cm.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        col.set_deck(note.card_ids(), col.decks.id("Sheets2Anki::Mine"))
+
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 0
+        assert state(col) == before
+
+    @pytest.mark.parametrize("name", ["Science::Physics", "Sheets2Anki::Physics"])
+    @pytest.mark.parametrize("since_then", ["synchronized", "renamed", "deleted"])
+    def test_a_deck_without_cards(self, col, deck, connect, tmp_path, name, since_then):
+        empty = connect("SHEET2", "Physics")
+        col.decks.rename(empty.deck_id, name)
+        deck_id = empty.deck_id
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = deck_names(col), state(col)
+        if since_then == "deleted":
+            col.decks.remove([deck_id])
+        else:
+            empty.sync(ROW)
+        if since_then == "renamed":
+            col.decks.rename(deck_id, "Mine")
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: below the root deck, it was gone, with the name the user gave it.
         assert (deck_names(col), state(col)) == before
-        assert empty.deck_id == deck_id
+        assert deck_name(col, empty) == name
 
     def test_a_deck_only_the_backup_knows(
         self, col, deck, study, damage_settings, tmp_path
@@ -519,6 +586,26 @@ class TestFullRestore:
         assert state(col) == latest
         assert col.decks.name(deck.deck_id) == "Medicine::Biology"
 
+    def test_an_unknown_deck_with_another_id(
+        self, col, deck, add_basic, study, damage_settings, tmp_path
+    ):
+        """It is found by its name, although the user has added a card to it."""
+        name = "Medicine::Bio"
+        col.decks.rename(deck.deck_id, name)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        study(deck.notes()["Ana_1"], interval=99)
+        col.decks.rename(deck.deck_id, "old")
+        own = add_basic(name)
+        col.decks.rename(col.decks.id_for_name("old::Ana"), f"{name}::Ana")
+        col.decks.remove([deck.deck_id])
+        damage_settings()
+
+        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 0
+
+        assert [row for row in state(col) if row[0] != own.id] == before
+        assert col.decks.name(own.cards()[0].did) == name
+
     @pytest.mark.parametrize("since_then", ["studied elsewhere", "disconnected"])
     def test_cards_the_addon_created_since(self, col, deck, tmp_path, since_then):
         """They do not stay next to those of the backup. The next sync creates them again."""
@@ -534,6 +621,59 @@ class TestFullRestore:
         restored = bs.restore_backup(tmp_path / "b.zip")
 
         assert (state(col), restored.kept_cards) == (before, 0)
+
+    @pytest.mark.parametrize("is_known", [True, False])
+    @pytest.mark.parametrize(("question", "kept"), [("Q?", 0), ("another", 1)])
+    def test_a_copy_made_since(self, col, deck, tmp_path, is_known, question, kept):
+        """
+        Version 3.0.3 made notes again if it had lost track of them, sometimes in another
+        deck. The backup has the older one.
+        """
+        if not is_known:
+            cm.update_deck_info(deck.key, note_types={})
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        copy = col.new_note(deck.notes()["Ana_1"].note_type())
+        copy["ID"], copy["QUESTION"] = "Ana_1", question
+        col.add_note(copy, col.decks.id("Sheets2Anki::Other"))
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert restored.kept_cards == kept
+        assert [card for card in state(col) if card[0] != copy.id] == before
+        assert col.card_count() == 2 + kept
+
+    @pytest.mark.parametrize("is_made_again", [False, True])
+    def test_one_of_two_copies_is_not_in_the_backup(
+        self, col, deck, study, tmp_path, is_made_again
+    ):
+        """An older version left it out, because it was in a filtered deck."""
+
+        def make_copy():
+            copy = col.new_note(deck.notes()["Ana_1"].note_type())
+            copy["ID"], copy["QUESTION"], copy["ANSWER"] = ROW[0:3]
+            copy["ID"] = "Ana_1"
+            col.add_note(copy, deck.deck_id)
+            return study(copy, interval=77)
+
+        copy = make_copy()
+        cram = move_to_filtered_deck(col, f"cid:{copy.id}")
+        old_backup(col, tmp_path / "old.zip", created_at=None)
+        col.decks.remove([cram])
+        before = state(col)
+        if is_made_again:  # Then the cards have other ids than those in the backup.
+            col.decks.remove([deck.deck_id])
+            decks.ensure_local_deck(col, deck.key)
+            deck.sync(ROW, ROW_2)
+            copy = make_copy()
+
+        restored = bs.restore_backup(tmp_path / "old.zip")
+
+        # Regression: the other one was taken for it, so it was deleted without a word.
+        assert restored.kept_cards == 1
+        assert col.get_card(copy.id).ivl == 77
+        others = [row for row in state(col) if row[5] != copy.id]
+        assert others == [row for row in before if row[6] != 77]
 
     def test_a_deck_that_was_deleted_since(self, col, deck, add_basic, tmp_path):
         """The safety backup knows nothing of its cards, so it does not delete them."""
@@ -597,7 +737,9 @@ class TestFullRestore:
         assert state(col) == before
         assert not folder.exists()
 
-    @pytest.mark.parametrize("step", ["_import_decks", "relink_local_decks"])
+    @pytest.mark.parametrize(
+        "step", ["_import_decks", "restore_meta", "relink_local_decks", "set_tabs"]
+    )
     def test_a_failure_half_way_changes_nothing(
         self, col, deck, study, tmp_path, monkeypatch, step
     ):
@@ -610,7 +752,7 @@ class TestFullRestore:
         def fail(*_, **__):
             raise RuntimeError("something went wrong")
 
-        monkeypatch.setattr(bs, step, fail)
+        monkeypatch.setattr(backup_decks, step, fail)
 
         with pytest.raises(RuntimeError, match="something went wrong"):
             bs.restore_backup(path)
@@ -632,21 +774,27 @@ class TestFullRestore:
         col.decks.rename(deck.deck_id, "Sheets2Anki::Renamed")
         cm.set_timer_position("hidden")
         before, meta = state(col), cm.get_meta()
-        writes = []
         write = meta_store._write_atomic
+        left = 0
 
-        def full_disk(path, data):
-            writes.append(path)
-            if len(writes) > 2:  # the settings of the backup, and their copy
+        def limited_disk(path, data):
+            nonlocal left
+            if left == 0:
                 raise OSError("No space left on device")
+            left -= 1
             write(path, data)
 
-        monkeypatch.setattr(meta_store, "_write_atomic", full_disk)
-        with pytest.raises(cm.MetaStoreError, match="No space left"):
-            restore(path)
+        monkeypatch.setattr(meta_store, "_write_atomic", limited_disk)
+        # The settings, their copy, the same with the name of the deck, ...
+        for possible in range(4):
+            left = possible
+            with pytest.raises(cm.MetaStoreError, match="No space left"):
+                restore(path)
+            assert (state(col), cm.get_meta()) == (before, meta)
 
-        assert len(writes) == 3
-        assert (state(col), cm.get_meta()) == (before, meta)
+        left = 100
+        restore(path)
+        assert cm.get_meta() != meta
 
     @pytest.mark.parametrize("restore", [bs.restore_backup, bs.restore_settings])
     def test_damaged_settings_stay_damaged_after_a_failure(
@@ -656,7 +804,7 @@ class TestFullRestore:
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         damage_settings()
 
-        def fail(*_):
+        def fail(*_, **__):
             raise RuntimeError("something went wrong")
 
         monkeypatch.setattr(bs, "relink_local_decks", fail)
@@ -758,7 +906,7 @@ class TestFullRestore:
         old_backup(col, tmp_path / "old.zip")
         edit_decks(tmp_path / "old.zip", make_newer)
         if fails:
-            monkeypatch.setattr(bs, "relink_local_decks", fail)
+            monkeypatch.setattr(backup_decks, "relink_local_decks", fail)
         size = font_size()
 
         with contextlib.suppress(RuntimeError):
@@ -779,19 +927,27 @@ class TestFullRestore:
 
         assert (state(col), restored.kept_cards) == (before, 0)
 
-    def test_a_deck_that_was_created_again(self, col, deck, study, tmp_path):
+    @pytest.mark.parametrize("is_known", [True, False])
+    def test_a_deck_that_was_created_again(
+        self, col, deck, study, students, tmp_path, is_known
+    ):
         """
         Its cards have other ids than those in the backup, and may be older than it. This
         is also what a backup from another computer looks like.
         """
         rows = (ROW, ("5", "{{c1::a}} and {{c2::b}}", "", "true", "Ana"))
         deck.sync(*rows)
+        if not is_known:  # The user removed the student from the list. The notes stay.
+            cm.save_global_student_config([], available_students=[])
         bs.create_backup(tmp_path / "old.zip", with_deck=True)
+        students("Ana")
         old = state(col)
         col.decks.remove([deck.deck_id])
         decks.ensure_local_deck(col, deck.key)
         assert deck.sync(*rows).created == 2
         study(deck.notes()["Ana_5"], interval=5)
+        if not is_known:
+            cm.save_global_student_config([], available_students=[])
         new = state(col)
         assert {row[5] for row in old}.isdisjoint(row[5] for row in new)
 
@@ -800,18 +956,29 @@ class TestFullRestore:
 
         restored = bs.restore_backup(restored.safety_backup)
         assert (state(col), restored.kept_cards) == (new, 0)
+        students("Ana")
         assert deck.sync(*rows).unchanged == 2
 
-    def test_notes_that_are_not_from_a_spreadsheet_stay(self, col, deck, tmp_path):
+    @pytest.mark.parametrize("own_id", ["", "mine", "Ana's own", "Bia_1"])
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Biology", "Mine"])
+    def test_notes_that_are_not_from_a_spreadsheet_stay(
+        self, col, deck, study, tmp_path, own_id, name
+    ):
         """The user added them by hand, with a note type of the add-on."""
+        # Regression: those with an ID were deleted, and the add-on said nothing. No
+        # synchronization creates them again, because there is no student with this name.
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
         note = col.new_note(deck.notes()["Ana_1"].note_type())
-        note["QUESTION"] = "mine"
-        col.add_note(note, col.decks.id("Sheets2Anki::Biology"))
+        note["ID"], note["QUESTION"] = own_id, "mine"
+        col.add_note(note, col.decks.id(name))
+        study(note, interval=44)
+        [own] = [row for row in state(col) if row[0] == note.id]
 
-        assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 1
+        restored = bs.restore_backup(tmp_path / "b.zip")
 
-        assert col.get_note(note.id)["QUESTION"] == "mine"
+        assert restored.kept_cards == (name != "Mine")
+        assert state(col) == [*before, own]
 
     def test_cards_of_the_user_next_to_a_moved_deck_are_not_touched(
         self, col, deck, add_basic, study, tmp_path
@@ -1129,20 +1296,78 @@ class TestConnectedSince:
         path = tmp_path / "disconnected.zip"
         bs.create_backup(path, with_deck=True)
         before = state(col)
-        old_note_types = cm.get_known_decks()[deck.key]["note_types"]
+        [old_note_types] = [i["note_types"] for i in cm.get_known_decks().values()]
         anki_ops.remove_decks(col, decks.own_area(col, deck.key))
         anki_ops.remove_unused_note_types(col, old_note_types)
-        cm.disconnect_deck(deck.url, remember=False)
+        deck.forget()
         again = connect(deck.key, "Life")
-        again.sync(ROW)
+        again.sync(ROW, ROW_3)
         [new_note_type] = again.info["note_types"]
+
+        # The card of row 3 stays, because it is not connected in the backup. So the next
+        # synchronization would not create it again.
+        assert bs.restore_backup(path).kept_cards == 1
+        [new] = [row for row in state(col) if str(row[2]) == new_note_type]
+        assert new[3].startswith("Ana_3\x1f")
+        assert [row for row in state(col) if row != new] == before
+        assert again.info["note_types"].keys() == {new_note_type, *old_note_types}
+        assert again.info["local_deck_name"] == "Sheets2Anki::Biology"
+
+    @pytest.mark.parametrize("question", ["Q?", "another"])
+    def test_a_card_in_the_deck_of_the_other_spreadsheet(
+        self, col, deck, later, path, study, question
+    ):
+        """The user moved it there."""
+        # Regression: it was deleted, because the restored spreadsheet has a row with the
+        # same ID. But that is another one.
+        later.sync(("1", question, "A!", "true", "Ana"))
+        moved = study(later.notes()["Ana_1"], interval=88)
+        col.set_deck([moved.id], deck.deck_id)
+        new = deck.sync(ROW, ROW_2, ROW_3)
+        assert (new.created, new.deleted) == (1, 0)
+        other = study(deck.notes()["Ana_3"], interval=77)
+        col.set_deck([other.id], later.deck_id)
+
+        restored = bs.restore_backup(path)
+
+        assert restored.kept_cards == 2
+        assert [col.get_card(card.id).ivl for card in (moved, other)] == [88, 77]
+        assert deck.sync(ROW, ROW_2, ROW_3).unchanged == 3
+        assert later.sync(("1", question, "A!", "true", "Ana")).unchanged == 1
+        assert col.card_count() == 4
+
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Mine", "Mine"])
+    def test_a_deck_without_cards(self, col, connect, path, name):
+        empty = connect("SHEET2", "Physics")
+        deck_id = empty.deck_id
+        col.decks.rename(deck_id, name)
 
         bs.restore_backup(path)
 
-        # Its new card stays, as those of every spreadsheet that was connected since.
-        assert [row for row in state(col) if str(row[2]) != new_note_type] == before
-        assert again.info["note_types"].keys() == {new_note_type, *old_note_types}
-        assert again.info["local_deck_name"] == "Sheets2Anki::Biology"
+        # Regression: below the root deck, it was gone, with the name the user gave it.
+        assert (empty.deck_id, deck_name(col, empty)) == (deck_id, name)
+
+    def test_the_deck_was_empty_and_has_another_name_now(
+        self, col, deck, connect, tmp_path
+    ):
+        """Two spreadsheets with one title. Without the first, the other one gets its name."""
+        # Regression: both had the same deck after the restore.
+        second = connect("SHEET2", "Biology")
+        name = deck_name(col, second)
+        assert name != "Sheets2Anki::Biology"
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        anki_ops.remove_decks(col, decks.own_area(col, deck.key))
+        deck.forget()
+        col.decks.rename(second.deck_id, "Sheets2Anki::Biology")
+        second.sync(ROW_3)
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert state(col) == before
+        assert deck_name(col, deck) == "Sheets2Anki::Biology"
+        assert deck_name(col, second) == name
+        assert rows_in(col, second) == []
 
     def test_a_deck_that_did_not_exist(self, col, deck, connect, later, tmp_path):
         """It must not get the deck of another spreadsheet that has its old name."""
@@ -1160,6 +1385,673 @@ class TestConnectedSince:
 
 def deck_name(col, connected):
     return col.decks.name(connected.deck_id)
+
+
+def rows_in(col, connected):
+    """The IDs of all notes in the area of a spreadsheet, and "mine" for the user's own."""
+    area = decks.own_area(col, connected.key)
+    notes = map(col.get_note, anki_ops.note_ids_in_decks(col, area))
+    return sorted(note["ID"] if "ID" in note else note["Front"] for note in notes)
+
+
+class TestLostCards:
+    """
+    Which of the replaced cards the backup does not have. Here, all were made from row 1,
+    and their ids are 1, 2, ... After the import, there is one card from this row, which
+    has another id.
+    """
+
+    @staticmethod
+    def card(tab="SHEET1#", question="Q?", is_at_home=True):
+        origin = backup_decks._Origin(tab, "Ana_1", 0)
+        return backup_decks._Card(origin, question, 0, "", is_at_home)
+
+    @pytest.fixture
+    def note(self, deck):
+        """That of the card after the import."""
+        return deck.notes()["Ana_1"]
+
+    @pytest.fixture
+    def lost(self, col, note):
+        def find(*replaced, later=(), new=(), is_from_backup=True):
+            others = set(col.db.list("select id from cards"))
+            known = dict(enumerate(replaced, start=1))
+            plan = dataclasses.replace(
+                backup_decks._plan(col, cm.get_meta(), created=None),
+                cards=known.keys(),
+                known=known,
+                later_cards={*later, *new},
+                new_cards={*new},
+            )
+            if is_from_backup:
+                others -= {*note.card_ids()}
+            in_package = {note.id} if is_from_backup else set()
+            return backup_decks._lost_cards(col, plan, others, in_package)
+
+        return find
+
+    @pytest.fixture
+    def nobody_knows(self, col, deck, note):
+        """Nothing tells which spreadsheet the restored card is from."""
+        cm.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        col.set_deck(note.card_ids(), col.decks.id("Mine"))
+
+    def test_there_is_one_in_the_backup(self, lost):
+        assert lost(self.card(), self.card(question="other")) == {2}
+
+    def test_there_was_one_before(self, lost):
+        """It is not from the backup."""
+        assert lost(self.card(), is_from_backup=False) == {1}
+        assert lost(self.card(), later=[1], is_from_backup=False) == {1}
+
+    def test_those_that_are_created_again_come_first(self, lost):
+        assert lost(self.card(), self.card(), new=[2]) == {1}
+
+    def test_those_in_the_deck_come_first(self, lost):
+        assert lost(self.card(is_at_home=False), self.card()) == {1}
+
+    def test_unknown_ones_are_compared_by_question(self, lost, nobody_knows):
+        same, other = self.card(None), self.card(None, "other")
+        # Both may be the user's if they are not newer than the backup.
+        assert lost(same, other) == {1, 2}
+        assert lost(same, other, later=[1, 2]) == {2}
+
+    @pytest.mark.parametrize("question", ["Q?", "other"])
+    def test_only_the_present_one_is_known(self, lost, nobody_knows, question):
+        expected = set() if question == "Q?" else {1}
+        assert lost(self.card(question=question), later=[1]) == expected
+
+
+class TestPlanning:
+    """What a restore finds out before it changes anything."""
+
+    def test_names_of_the_decks_in_the_backup(self):
+        """None is for two spreadsheets, and the connected one is right."""
+
+        def entry(deck_id, name):
+            return {"local_deck_id": deck_id, "local_deck_name": name}
+
+        connected = {"S1": entry(1, "A"), "S2": entry(None, "B")}
+        others = {"S3": entry(3, ""), "S4": entry(4, "a"), "S5": entry(5, "C")}
+        stored = cm.complete_meta({"decks": connected, "disconnected_decks": others})
+
+        assert backup_decks._names_in_backup(stored) == {"S1#": "A", "S5#": "C"}
+
+    @pytest.mark.parametrize(
+        ("old", "new", "others", "is_alike"),
+        [
+            ("S1#", "S1#0", [], True),
+            ("S1#0", "S1#", [], True),
+            ("S1#7", "S1#0", [], False),
+            ("S1#", "S2#0", [], False),
+            ("S1#", "S1#0", ["S1#0"], False),  # The backup knows this one, too.
+        ],
+    )
+    @pytest.mark.parametrize("has_deck", [False, True])
+    def test_tabs_that_may_be_the_same(
+        self, col, deck, old, new, others, is_alike, has_deck
+    ):
+        def settings(*tabs):
+            gids = {tab: tab.partition("#")[2] or None for tab in tabs}
+            entries = {tab: {"sheet_gid": gid} for tab, gid in gids.items()}
+            return cm.complete_meta({"decks": {}, "disconnected_decks": entries})
+
+        note = deck.notes()["Ana_1"]
+        cm.save_meta(settings(new))
+        made = backup_decks._Origin(new, "Ana_1", 0)
+        cards = {1: backup_decks._Card(made, "Q?", note.id, note.guid, True)}
+
+        found = backup_decks._look_alikes(
+            col, {old: [5] if has_deck else []}, cards, settings(old, *others)
+        )
+
+        content = {(old, new): {("Ana_1", "Q?")}}
+        assert found == (content if is_alike and not has_deck else {})
+
+    @pytest.mark.parametrize(
+        ("present", "restored", "is_same"),
+        [
+            ("12", "12", True),
+            ("1", "1234", True),
+            ("1234", "1", True),
+            ("1256", "1234", True),
+            ("1567", "1234", False),
+            ("5", "1234", False),
+            ("", "12", False),
+            ("12", "", False),
+        ],
+    )
+    def test_whether_they_are_the_same(
+        self, col, connect, students, present, restored, is_same
+    ):
+        """That is the case if they have half of the questions of the smaller one."""
+        students("Ana")
+        deck = connect()
+        deck.sync(*((n, f"Q{n}", "", "true", "Ana") for n in restored))
+        content = {(f"Ana_{n}", f"Q{n}") for n in present}
+        plan = types.SimpleNamespace(look_alikes={("SHEET1#", "SHEET1#0"): content})
+        found = {"SHEET1#": deck.deck_id}
+
+        expected = pytest.raises(backup_decks._SameTab)
+        with expected if is_same else contextlib.nullcontext():
+            backup_decks._look_for_same_tab(col, plan, found)
+
+    def test_students_only_one_of_both_knows(self):
+        """Their notes are also those of the add-on."""
+        note_types = {"7": "Sheets2Anki - Biology - Caio - Basic"}
+        remembered = {"S1#": {"remote_deck_name": "Biology", "note_types": note_types}}
+        present = cm.complete_meta({"students": {"available_students": ["Ana"]}})
+        stored = cm.complete_meta(
+            {
+                "disconnected_decks": remembered,
+                "students": {"sync_history": {"Bia": {}}},
+            }
+        )
+
+        for settings in ((present, stored), (stored, present)):
+            assert {"ana_", "bia_", "caio_"} <= {*backup_decks._prefixes(*settings)}
+
+    def test_notes_of_spreadsheets_the_backup_does_not_know(self):
+        def card(tab, note_id):
+            origin = backup_decks._Origin(tab, "Ana_1", 0)
+            return backup_decks._Card(origin, "Q?", note_id, f"guid {note_id}", True)
+
+        # Note 1 has a card in the deck of another one, and nobody knows whose note 3 is.
+        cards = [card("S1#", 1), card("S2#", 1), card("S2#", 2), card(None, 3)]
+
+        found = backup_decks._notes_of_other_tabs(dict(enumerate(cards)), {"S1#"})
+
+        assert found == {"guid 2": 2}
+
+
+def test_the_spreadsheet_of_a_card(col, deck, connect):
+    """
+    The user may have moved it into the deck of another one. And version 3.0.3 used the same
+    note types for all spreadsheets with one title.
+    """
+    note_types = deck.info["note_types"]
+    second, third = connect("S2", "Physics"), connect("S3", "Chemistry")
+    [card] = deck.notes()["Ana_1"].cards()
+
+    def tabs():
+        found = []
+        for deck_id in (deck.deck_id, second.deck_id, third.deck_id, 1):
+            col.set_deck([card.id], deck_id)
+            made = backup_decks._cards_by_id(col, ("ana_",))[card.id]
+            assert made.content == ("Ana_1", "Q?", 0)
+            found.append((made.origin.tab, made.is_at_home))
+        return found
+
+    first = f"{deck.key}#"
+    assert tabs() == [(first, True), (first, False), (first, False), (first, False)]
+    cm.register_note_types(second.url, note_types)
+    assert tabs() == [(first, True), ("S2#", True), (None, False), (None, False)]
+    for url in (deck.url, second.url):
+        cm.update_deck_info(cm.get_deck_id(url), note_types={}, unclear_notes={})
+    assert tabs() == [(first, False), ("S2#", False), ("S3#", False), (None, False)]
+    assert backup_decks._cards_by_id(col, ("bia_",)) == {}
+
+
+class TestNamesInOldBackups:
+    """
+    Version 3.0.3 saved the name it had asked Anki for. If that one was taken, or the user
+    changed it before the next synchronization, the deck had another one.
+    """
+
+    @staticmethod
+    def with_name(connected, name):
+        meta = cm.get_meta()
+        meta["decks"][connected.key]["local_deck_name"] = name
+        return meta
+
+    @staticmethod
+    def lose_everything(col):
+        """As on another computer."""
+        col.decks.remove([deck["id"] for deck in col.decks.all()])
+        anki_ops.remove_unused_note_types(col, anki_ops.add_on_note_type_ids(col))
+        cm.save_meta({"decks": {}})
+
+    @pytest.mark.parametrize("on_another_computer", [False, True])
+    def test_a_deck_the_user_renamed(self, col, deck, tmp_path, on_another_computer):
+        # Regression: the spreadsheet got an empty deck with the old name.
+        old_name = deck_name(col, deck)
+        col.decks.rename(deck.deck_id, "Sheets2Anki::Bio 2025")
+        old_backup(col, tmp_path / "old.zip", self.with_name(deck, old_name))
+        before = state(col)
+        if on_another_computer:
+            self.lose_everything(col)
+
+        bs.restore_backup(tmp_path / "old.zip")
+
+        assert deck.info["local_deck_name"] == "Sheets2Anki::Bio 2025"
+        assert deck_name(col, deck) == "Sheets2Anki::Bio 2025"
+        assert state(col) == before
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+
+    @pytest.mark.parametrize("on_another_computer", [False, True])
+    def test_a_name_that_was_taken(
+        self, col, deck, connect, remote_deck, tmp_path, on_another_computer
+    ):
+        """Another spreadsheet with the same title had the deck before."""
+        # Regression: the new one got that deck. The next synchronization deleted its notes.
+        deck.forget()
+        row = ("7", "new", "n", "true", "Ana")
+        new = connect("NEW", "Biology", content=remote_deck(row))
+        new.sync(row)
+        col.decks.rename(new.deck_id, "Sheets2Anki::Biology+")
+        meta = self.with_name(new, "Sheets2Anki::Biology")
+        old_backup(col, tmp_path / "old.zip", meta)
+        before = state(col)
+        if on_another_computer:
+            self.lose_everything(col)
+
+        bs.restore_backup(tmp_path / "old.zip")
+
+        assert deck_name(col, new) == "Sheets2Anki::Biology+"
+        assert rows_in(col, new) == ["Ana_7"]
+        assert state(col) == before
+
+    def test_a_deck_that_was_left_out(self, col, deck, add_basic, tmp_path):
+        """They only had decks below the root deck. The others are found by their names."""
+        add_basic("Sheets2Anki::Mine")
+        deck_id = deck.deck_id
+        col.decks.rename(deck_id, "Medicine::Bio")
+        meta = self.with_name(deck, "Medicine::Bio")
+        meta["decks"][deck.key]["local_deck_id"] = 999  # in another collection
+        old_backup(col, tmp_path / "old.zip", meta)
+        cm.save_meta({"decks": {}})
+
+        bs.restore_settings(tmp_path / "old.zip")
+
+        assert decks.local_deck_ids(col) == {deck.key: deck_id}
+
+    @pytest.mark.parametrize("damage", ["no archive", "no collection", "no decks"])
+    def test_names_that_cannot_be_read(self, col, deck, tmp_path, damage):
+        """That is no reason to refuse the settings."""
+        path = tmp_path / "old.zip"
+        old_backup(col, path)
+        if damage == "no archive":
+            edit_zip(path, **{bs.DECK_FILE: b"PK damaged"})
+        elif damage == "no collection":
+            package = path.with_suffix(".apkg")
+            edit_zip(package, **{"collection.anki21": None})
+            edit_zip(path, **{bs.DECK_FILE: package.read_bytes()})
+        else:
+            edit_decks(path, lambda db: db.execute("update col set decks = '{'"))
+        cm.set_timer_position("hidden")
+
+        bs.restore_settings(path)
+
+        assert cm.get_timer_position() == "between_sections"
+        assert deck.info["local_deck_name"] == "Sheets2Anki::Biology"
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+
+
+class TestNamesThatAreTaken:
+    """Other decks have the names of those in the backup now."""
+
+    @staticmethod
+    def use_own_options(col, name, new_limit=7):
+        """Gives a deck an options group, a description and a limit of its own."""
+        group = col.decks.add_config(f"Options of {name}")
+        deck = col.decks.by_name(name)
+        text = f"{name}: {new_limit}"
+        own = {"conf": group["id"], "desc": text, "newLimit": new_limit}
+        col.decks.update_dict({**deck, **own})
+        return deck["id"]
+
+    @staticmethod
+    def options(col, deck_id):
+        """Everything of a deck that a restore must not change."""
+        deck = col.decks.get(deck_id)
+        return {k: v for k, v in deck.items() if k not in ("mod", "usn")}
+
+    @pytest.mark.parametrize("is_renamed", [False, True])
+    def test_a_deck_of_the_user(
+        self, col, deck, add_basic, study, tmp_path, is_renamed
+    ):
+        # Regression: the cards of both were in one deck, with the options of the backup.
+        # "Delete local data" would have deleted those of the user.
+        col.decks.rename(deck.deck_id, "Medicine")
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        if is_renamed:
+            col.decks.rename(deck.deck_id, "Medicine 2025")
+        else:
+            anki_ops.remove_decks(col, decks.own_area(col, deck.key))
+        card = study(add_basic("Medicine"), interval=44)
+        own_id = self.use_own_options(col, "Medicine")
+        options = self.options(col, own_id)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert restored.kept_cards == 0
+        assert self.options(col, own_id) == options
+        assert (col.get_card(card.id).did, col.get_card(card.id).ivl) == (own_id, 44)
+        assert deck_name(col, deck) == "Medicine_2"
+        assert rows_in(col, deck) == ["Ana_1", "Ana_2"]
+        now = [row for row in state(col) if row[5] != card.id]
+        assert [row[:-1] for row in now] == [row[:-1] for row in before]
+
+    @pytest.fixture
+    def inner(self, col, deck, connect, tmp_path):
+        """In the backup, there is one deck below the other."""
+        inner = connect("SHEET2", "Physics")
+        inner.sync(ROW)
+        col.decks.rename(deck.deck_id, "Uni::Medicine")
+        col.decks.rename(inner.deck_id, "Uni::Medicine::Physics")
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        col.decks.rename(inner.deck_id, "Physics now")
+        col.decks.rename(deck.deck_id, "Medicine now")
+        return inner
+
+    def test_decks_below_each_other(self, col, deck, inner, add_basic, tmp_path):
+        """Cards of the user stay in the decks they are in, whoever these belong to."""
+        in_ours = {name: add_basic(name) for name in ("Medicine now", "Physics now")}
+        in_own = {n: add_basic(n) for n in ("Uni::Medicine", "Uni::Medicine::Physics")}
+        ids = {name: note.cards()[0].did for name, note in in_own.items()}
+        col.decks.id("Uni::Medicine_2")
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert {name: col.decks.name(deck_id) for name, deck_id in ids.items()} == {
+            name: name for name in ids
+        }
+        assert [note.cards()[0].did for note in in_own.values()] == [*ids.values()]
+        assert deck_name(col, deck) == "Uni::Medicine_3"
+        assert deck_name(col, inner) == "Uni::Medicine_3::Physics"
+        assert rows_in(col, deck) == ["Ana_1", "Ana_2", "mine"]
+        assert rows_in(col, inner) == ["Ana_1", "mine"]
+        # Regression: the renamed decks stayed, with nothing but these cards.
+        homes = [note.cards()[0].did for note in in_ours.values()]
+        assert homes == [deck.deck_id, inner.deck_id]
+        assert not col.decks.id_for_name("Medicine now")
+
+    def test_a_spreadsheet_that_was_connected_since(
+        self, col, deck, inner, connect, study, tmp_path
+    ):
+        """Its subdeck has the name of another one in the backup."""
+        since = connect("SHEET3", "Chemistry")
+        since.sync(ROW, ROW_2)
+        col.decks.rename(since.deck_id, "Uni::Medicine")
+        card = study(since.notes()["Ana_1"], interval=88)
+        col.set_deck([card.id], col.decks.id("Uni::Medicine::Physics"))
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: this card was in the deck of the other spreadsheet.
+        assert deck_name(col, since) == "Uni::Medicine_2"
+        assert col.decks.name(col.get_card(card.id).did) == "Uni::Medicine_2::Physics"
+        assert rows_in(col, since) == rows_in(col, deck) == ["Ana_1", "Ana_2"]
+        assert deck_name(col, inner) == "Uni::Medicine::Physics"
+        assert rows_in(col, inner) == ["Ana_1"]
+        assert inner.sync(ROW).unchanged == 1
+
+    def test_a_deck_the_spreadsheet_had_before(
+        self, col, deck, connect, remote_deck, add_basic, tmp_path
+    ):
+        """It has another one now. The user has cards in both."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = deck.deck_id
+        other_row = ("1", "something else", "x", "true", "Ana")
+        cm.disconnect_deck(deck.url)
+        connect("OTHER", content=remote_deck(other_row)).sync(other_row)
+        now = col.decks.id("Medicine")
+        meta = cm.get_meta()
+        [info] = meta["disconnected_decks"].values()
+        cm.set_local_deck(info, now, "Medicine")
+        cm.save_meta(meta)
+        cards = [add_basic(col.decks.name(i)).cards()[0] for i in (before, now)]
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert deck.deck_id == before
+        assert deck_name(col, deck) == "Sheets2Anki::Biology"
+        assert [col.get_card(card.id).did for card in cards] == [before, now]
+        assert col.decks.name(now) == "Medicine"
+        assert rows_in(col, deck) == ["Ana_1", "Ana_2", "mine"]
+
+    @pytest.mark.parametrize("name", ["Uni", "Uni::BIO"])
+    def test_a_filtered_deck(self, col, deck, tmp_path, name):
+        """It cannot have subdecks, and nothing can be imported into it."""
+        col.decks.rename(deck.deck_id, "Uni::Bio")
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        col.decks.rename(deck.deck_id, "Bio")
+        col.decks.remove([col.decks.id_for_name("Uni")])
+        filtered = col.decks.new_filtered(name)
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert deck_name(col, deck) == "Uni::Bio"
+        assert state(col) == before
+        assert col.decks.is_filtered(filtered)
+        assert col.decks.name(filtered) == f"{name}_2"
+
+    def test_decks_below_the_root_deck(self, col, deck, connect, tmp_path):
+        """
+        The root deck is a part of the backup. The other one belongs to a spreadsheet that
+        was connected since, although it is in the backup, too.
+        """
+        names = ("Sheets2Anki", "Sheets2Anki::Uni")
+        col.decks.rename(deck.deck_id, "Sheets2Anki::Uni::Bio")
+        ids = [self.use_own_options(col, name, 5) for name in names]
+        then = [self.options(col, deck_id) for deck_id in ids]
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        since = connect("SHEET2", "Physics")
+        cm.link_local_deck(since.key, ids[1], names[1])
+        since.sync(ROW)
+        for name in names:
+            self.use_own_options(col, name)
+        now = [self.options(col, deck_id) for deck_id in ids]
+        assert then != now
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert [self.options(col, deck_id) for deck_id in ids] == [then[0], now[1]]
+
+    @pytest.mark.parametrize("on_another_computer", [False, True])
+    def test_decks_above_that_of_a_spreadsheet(
+        self, col, deck, tmp_path, on_another_computer
+    ):
+        """They are the user's own, and the restored deck goes below them again."""
+        # Regression: Anki took over their options and texts from the backup.
+        names = ("Uni", "Uni::Medicine")
+        col.decks.rename(deck.deck_id, "Uni::Medicine::Bio")
+        for name in names:
+            self.use_own_options(col, name, 5)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        if on_another_computer:
+            TestNamesInOldBackups.lose_everything(col)
+            col.decks.id("Uni::Medicine")
+        ids = [self.use_own_options(col, name) for name in names]
+        before = [self.options(col, deck_id) for deck_id in ids]
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert [self.options(col, deck_id) for deck_id in ids] == before
+        assert deck_name(col, deck) == "Uni::Medicine::Bio"
+
+
+class TestCopyOfASpreadsheet:
+    """
+    Version 3.0.3 remembered nothing of a disconnected spreadsheet. When a copy of it was
+    connected, it got the deck, with all notes.
+    """
+
+    @pytest.fixture(params=["Sheets2Anki::Biology", "Mine::Biology"])
+    def copy(self, request, col, deck, connect, remote_deck, study, tmp_path):
+        """It has one row more."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        deck.forget()
+        copy = connect("COPY", content=remote_deck(ROW, ROW_2, ROW_3))
+        assert copy.sync(ROW, ROW_2, ROW_3).unchanged == 2
+        for note in copy.notes().values():
+            study(note, interval=99)
+        col.decks.rename(copy.deck_id, request.param)
+        return copy
+
+    def test_restoring_the_settings(self, col, deck, copy, remote_deck, tmp_path):
+        # Regression: both had this deck. The next synchronization of the older one deleted
+        # the note of row 3.
+        before, deck_id = state(col), copy.deck_id
+
+        bs.restore_settings(tmp_path / "b.zip")
+
+        assert decks.local_deck_ids(col) == {copy.key: deck_id}
+        assert state(col) == before
+        decks.ensure_local_deck(col, deck.key, remote_deck(ROW, ROW_2))
+        assert deck.deck_id != deck_id
+        assert deck.sync(ROW, ROW_2).created == 2
+        assert copy.sync(ROW, ROW_2, ROW_3).unchanged == 3
+        assert state(col)[:3] == before
+
+    @pytest.mark.parametrize("since_then", ["", "older", "another note type"])
+    def test_a_full_restore(self, col, deck, copy, tmp_path, since_then):
+        """The copy is not in the backup, so it keeps its notes. The other one gets its own."""
+        rows = [ROW, ROW_2, ROW_3]
+        if since_then == "older":  # than those in the backup, which Anki prefers then
+            col.db.execute("update notes set mod = 1000")
+        elif since_then:
+            rows[1] = ("2", "{{c1::Q2}}?", "A2!", "true", "Ana")
+            assert copy.sync(*rows).updated == 1
+        before, name = state(col), deck_name(col, copy)
+        has_its_name = name == "Sheets2Anki::Biology"
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert restored.kept_cards == (3 if has_its_name else 0)
+        assert deck_name(col, deck) == "Sheets2Anki::Biology"
+        assert deck_name(col, copy) == (f"{name}_2" if has_its_name else name)
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+        assert copy.sync(*rows).unchanged == 3
+        assert rows_in(col, deck) == ["Ana_1", "Ana_2"]
+        assert rows_in(col, copy) == ["Ana_1", "Ana_2", "Ana_3"]
+        assert [note["QUESTION"] for note in deck.notes().values()] == ["Q?", "Q2?"]
+        assert deck.notes()["Ana_1"].cards()[0].ivl == 30
+        # They are the same cards, but the notes have another guid.
+        now = {row[5]: row for row in state(col)}
+        assert [now[row[5]][2:-1] for row in before] == [row[2:-1] for row in before]
+
+
+@pytest.mark.parametrize("before, now", [(None, "0"), ("0", None)])
+class TestTheSameTabUnderAnotherLink:
+    """
+    One of the links of a spreadsheet does not name the tab. The user disconnected it since
+    the backup, and added it again with the other link.
+    """
+
+    @pytest.fixture
+    def path(self, col, connect, students, study, folder, tmp_path, before):
+        students("Ana")
+        deck = connect("S1", gid=before)
+        deck.sync(ROW, ROW_2)
+        study(deck.notes()["Ana_1"], interval=30)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        return tmp_path / "b.zip"
+
+    @pytest.fixture
+    def add_again(self, col, connect, study, now):
+        """Connects it with other notes than before, whose decks may be left."""
+
+        def connect_again(is_deleted, *rows):
+            for info in cm.get_remote_decks().values():
+                cm.disconnect_deck(info["remote_deck_url"])
+            if is_deleted:
+                [tab] = cm.get_disconnected_decks()
+                area = decks.own_area(col, tab)
+                cm.forget_deck(tab)
+                anki_ops.remove_decks(col, area)
+            again = connect("S1", gid=now)
+            again.sync(*rows)
+            study(again.notes()["Ana_1"], interval=99)
+            return again
+
+        return connect_again
+
+    @pytest.mark.parametrize("is_deleted", [False, True])
+    def test_a_full_restore(self, col, path, add_again, before, is_deleted):
+        # Regression: the spreadsheet had two decks, and two notes for each row.
+        again = add_again(is_deleted, ROW, ROW_2, ROW_3)
+
+        restored = bs.restore_backup(path)
+
+        assert restored.kept_cards == 0
+        assert [row[3].split("\x1f")[0] for row in state(col)] == ["Ana_1", "Ana_2"]
+        assert again.notes()["Ana_1"].cards()[0].ivl == 30
+        assert again.info["sheet_gid"] == before
+        assert again.sync(ROW, ROW_2).unchanged == 2
+        others = (deck_names(col) - {"Default"}) - {deck_name(col, again)}
+        assert all(name.startswith("Sheets2Anki::Biology::Ana") for name in others)
+        assert cm.get_disconnected_decks() == {}
+
+    @pytest.mark.parametrize("is_deleted", [False, True])
+    def test_it_was_not_connected_then(
+        self, col, path, add_again, tmp_path, now, is_deleted
+    ):
+        """It stays connected, with the link it has now."""
+        [info] = cm.get_remote_decks().values()
+        cm.disconnect_deck(info["remote_deck_url"])
+        bs.create_backup(path, with_deck=True)
+        before = state(col)
+        again = add_again(is_deleted, ROW, ROW_2)
+
+        assert bs.restore_backup(path).kept_cards == 0
+
+        assert state(col) == before
+        assert (again.info["sheet_gid"], cm.get_disconnected_decks()) == (now, {})
+        assert again.sync(ROW, ROW_2).unchanged == 2
+
+    def test_all_questions_were_changed_since(self, col, path, add_again, before):
+        """Its deck and note types are still the same."""
+        then = state(col)
+        again = add_again(False, ROW, ROW_2)
+        rows = [(*row[0:1], f"new {row[1]}", *row[2:]) for row in (ROW, ROW_2)]
+        assert again.sync(*rows).updated == 2
+
+        assert bs.restore_backup(path).kept_cards == 0
+
+        assert state(col) == then
+        assert (again.info["sheet_gid"], cm.get_disconnected_decks()) == (before, {})
+        assert again.sync(ROW, ROW_2).unchanged == 2
+
+    @pytest.mark.parametrize("is_deleted", [False, True])
+    def test_restoring_the_settings(
+        self, col, path, add_again, remote_deck, before, is_deleted
+    ):
+        """The next synchronization finds out that it is the same tab."""
+        again = add_again(is_deleted, ROW, ROW_2)
+        latest, deck_id = state(col), again.deck_id
+
+        bs.restore_settings(path)
+
+        decks.ensure_local_deck(col, again.key, remote_deck(ROW, ROW_2))
+        assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, before)
+        assert again.sync(ROW, ROW_2).unchanged == 2
+        assert state(col) == latest
+
+    def test_it_is_another_tab(self, col, path, connect, study, before, now):
+        """It has other questions, so it keeps its deck and its notes."""
+        row = ("1", "something else", "x", "true", "Ana")
+        [info] = cm.get_remote_decks().values()
+        area = decks.own_area(col, "S1")
+        cm.forget_deck(cm.disconnect_deck(info["remote_deck_url"]))
+        anki_ops.remove_decks(col, area)
+        other = connect("S1", "Other tab", gid=now)
+        other.sync(row)
+        study(other.notes()["Ana_1"], interval=99)
+        [latest] = state(col)
+
+        restored = bs.restore_backup(path)
+
+        assert restored.kept_cards == 1
+        assert len(state(col)) == 3
+        assert latest in state(col)
+        [deck_key] = cm.get_disconnected_decks()
+        assert (deck_key, cm.get_remote_decks()["S1"]["sheet_gid"]) == (
+            f"S1#{now or ''}",
+            before,
+        )
 
 
 class TestAppliedToTheCards:
@@ -1214,6 +2106,28 @@ class TestAppliedToTheCards:
         assert restored.lacks_mobile_support == has_key
         # Without a key there is nothing to protect. This may be a new computer.
         assert cm.get_ai_assistance_config()["mobile_enabled"] != has_key
+        assert card_types_with_api_key(col) == []
+
+    def test_a_key_that_was_never_in_the_cards(self, col, deck, tmp_path, restore):
+        """The cards use another service now, whose key has a limit."""
+        # Regression: that of the service in the backup got into the cards.
+        cm.set_ai_assistance_config(service="claude", model="m")
+        self.turn_on(col)
+        cm.set_ai_assistance_config(service="claude", api_key="SECRET-old")
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        self.turn_on(col, "SECRET-with-limit")
+        cm.set_ai_assistance_config(service="claude", api_key="SECRET-new")
+        cm.set_ai_assistance_config(service="gemini")
+        assert card_types_with_api_key(col, other_than="SECRET-with-limit") == []
+
+        restored = restore(tmp_path / "b.zip")
+
+        assert restored.lacks_mobile_support
+        config = cm.get_ai_assistance_config()
+        assert (config["service"], config["api_key"]) == ("claude", "SECRET-new")
+        assert not config["mobile_enabled"]
+        assert card_types_with_api_key(col) == []
+        update_existing_note_type_templates(col)
         assert card_types_with_api_key(col) == []
 
     def test_mobile_support_that_is_on_stays_on(self, col, deck, tmp_path, restore):
@@ -1280,7 +2194,7 @@ class TestRestoringSettings:
         bs.create_backup(path, with_deck=True)
         cm.set_timer_position("hidden")
         cm.set_ai_assistance_config(service="gemini", api_key="current key")
-        cm.disconnect_deck(deck.url, remember=False)
+        deck.forget()
         before = state(col)
 
         safety_backup = bs.restore_settings(path).safety_backup
@@ -1385,9 +2299,11 @@ class TestRestoringSettings:
 
         bs.restore_settings(tmp_path / "b.zip")
 
-        found = col.decks.id("Sheets2Anki::Biology")
-        assert deck.deck_id == (None if has_foreign_card else found)
-        assert deck.info["other_deck_ids"] == [999]
+        # In the other collection, it is still that one.
+        assert 999 in cm.local_deck_candidates(deck.info)
+        found = decks.local_deck_ids(col).get(deck.key)
+        name = "Sheets2Anki::Biology"
+        assert found == (None if has_foreign_card else col.decks.id_for_name(name))
 
     def test_what_the_deck_got_since_is_not_forgotten(
         self, col, deck, connect, tmp_path
@@ -1405,6 +2321,24 @@ class TestRestoringSettings:
         assert deck.info["other_deck_ids"] == [998, 999]
         assert len(deck.info["note_types"]) == 2
         assert deck.sync(row).unchanged == 1
+
+    def test_a_refused_deletion(self, col, deck, tmp_path):
+        # Regression: the next synchronization deleted the notes without another question.
+        rows = [(str(n), f"Q{n}", "A", "true", "Ana") for n in range(1, 21)]
+        deck.sync(*rows)
+        bs.create_backup(tmp_path / "b.zip", with_deck=False)
+        questions = []
+
+        def refuse(*args):
+            questions.append(args)
+            return False
+
+        deck.sync(*rows[:2], confirm_deletion=refuse)
+        bs.restore_settings(tmp_path / "b.zip")
+        deck.sync(*rows[:19], confirm_deletion=refuse)
+
+        assert len(questions) == 2
+        assert col.note_count() == 20
 
     def test_a_spreadsheet_that_was_renamed_since(self, col, deck, tmp_path):
         """All names are those of then, so that they fit together."""
@@ -1453,7 +2387,7 @@ class TestRestoringSettings:
         cm.set_timer_position("hidden")
         before = cm.get_meta()
 
-        def fail(_):
+        def fail(*_, **__):
             raise RuntimeError("something went wrong")
 
         monkeypatch.setattr(bs, "relink_local_decks", fail)
