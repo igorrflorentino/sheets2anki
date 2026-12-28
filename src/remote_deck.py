@@ -146,23 +146,36 @@ class RemoteDeck:
         Another spreadsheet with the same title may have the same row ids, so the
         questions have to match too. Half of them are enough, because rows may have been
         edited or deleted since. A note and its reverse note have the same question, which
-        counts once.
+        counts once. Those the user made by hand do not count.
         """
         distinct = {
-            (key.removesuffix(REVERSE_SUFFIX), question): key for key, question in notes
+            (key.removesuffix(REVERSE_SUFFIX), comparable(question)): key
+            for key, question in notes
+            if self.may_be_key(key)
         }
         matches = [
             self._has_question(key, question) for (_, question), key in distinct.items()
         ]
-        return 2 * sum(matches) >= len(matches)
+        return 0 < len(matches) <= 2 * sum(matches)
+
+    def may_be_key(self, note_id: str) -> bool:
+        """
+        Checks whether the add-on may have given a note this ID. The user may have made
+        others by hand, with a note type of the add-on.
+        """
+        # Very old versions used the row id alone.
+        return "_" in note_id or note_id in self._questions
 
     def _has_question(self, key: str, question: str) -> bool:
-        """Checks whether a row has the question of the note with this key."""
-        # Very old versions used the row id alone.
+        """
+        Checks whether a row has the question of the note with this key.
+
+        Args:
+            question: As ``comparable`` returns it.
+        """
         row_ids = (key, *(parts.row_id for parts in split_key(key, self._questions)))
-        wanted = comparable(question)
         return any(
-            wanted in self._questions.get(candidate, ()) for candidate in row_ids
+            question in self._questions.get(candidate, ()) for candidate in row_ids
         )
 
     def get_statistics(self) -> dict[str, Any]:

@@ -1143,6 +1143,24 @@ class TestOldInstallations:
         assert col.get_note(note.id)["QUESTION"] == question
         assert len(deck.info["note_types"]) == 2
 
+    def test_a_corrected_cloze_with_a_reverse_note(self, deck, study):
+        # Regression: that counted as two corrected questions, because the reverse note has
+        # it without the markup. So the rest of the deck was too small to tell.
+        same = ["1", "q", "a", "true", "Ana"]
+        deck.sync(same, ["2", "{{c1::x}}", "a", "true", "Ana", "1"], headers=FULL)
+        for note in deck.notes().values():
+            study(note)
+        config_manager.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        corrected = ["2", "{{c1::corrected}}", "a", "true", "Ana", "1"]
+
+        stats = deck.sync(same, corrected, headers=FULL)
+
+        assert counts(stats) == {"updated": 2, "unchanged": 1}
+        assert not stats.warnings
+        questions = {key: note["QUESTION"] for key, note in deck.notes().items()}
+        assert questions["Ana_2"] == "{{c1::corrected}}"
+        assert questions["Ana_2_REV"] == "corrected"
+
     @pytest.mark.parametrize("later", ["the same", "another"])
     def test_a_few_notes_without_a_row(self, col, deck, later):
         """
@@ -1213,10 +1231,18 @@ class TestOldInstallations:
         assert deck.notes()["Ana_1"]["QUESTION"] == "corrected"
         assert deck.notes()["Ana_1"].cards()[0].ivl == 30
 
-    def test_two_notes_in_a_note_type_with_a_lost_name(self, deck, lose_name):
-        """Two are too few to tell whether the other question was corrected."""
+    @pytest.mark.parametrize("own_ids", [(), ("mine", "77", "")])
+    def test_two_notes_in_a_note_type_with_a_lost_name(
+        self, deck, lose_name, add_by_hand, own_ids
+    ):
+        """
+        Two are too few to tell whether the other question was corrected, even if the user
+        made more by hand.
+        """
         rows = [[str(n), f"q{n}", "a", "true", "Ana"] for n in (1, 2)]
         deck.sync(*rows)
+        for own_id in own_ids:
+            add_by_hand(own_id)
         lose_name()
         rows[1][1] = "new"
 
@@ -1320,6 +1346,29 @@ class TestNotesOfTheUser:
         )
 
         assert asked == [("Sheets2Anki::Biology", 5, 5, [])]
+
+    @pytest.mark.parametrize("are_moved", [False, True])
+    def test_they_tell_nothing_after_the_settings_were_lost(
+        self, col, deck, add_by_hand, are_moved
+    ):
+        # Regression: because of them, the others with their note type were not recognized.
+        # The corrected row got a new note, without the review history.
+        rows = [list(row) for row in self.ROWS[:4]]
+        rows += [[str(n), f"q{n}", "a", "true", "Bia"] for n in range(5, 10)]
+        deck.sync(*rows)
+        mine = [add_by_hand(note_id) for note_id in ("mine", "77", "78", "x", "")]
+        if are_moved:
+            notes = [deck.notes()[f"Ana_{n}"] for n in range(4)]
+            cards = [note.card_ids()[0] for note in notes]
+            col.set_deck(cards, col.decks.id("Favorites"))
+        config_manager.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        rows[1][1] = "corrected"
+
+        stats = deck.sync(*rows)
+
+        assert counts(stats) == {"updated": 1, "unchanged": 8}
+        assert not stats.warnings
+        assert all(col.get_note(note.id)["QUESTION"] == "mine" for note in mine)
 
     def test_a_note_type_of_their_own(self, col, deck):
         # Regression: version 3.0.3 registered every note type with a card in the local

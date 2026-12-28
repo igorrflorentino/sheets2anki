@@ -185,7 +185,6 @@ class TestSource:
     @pytest.mark.parametrize(
         "notes",
         [
-            [],
             [("Ana_1", "What is a cell?")],
             # Very old versions used the row id alone.
             [("1", "What is a cell?"), ("a_b", "x")],
@@ -197,6 +196,13 @@ class TestSource:
             [("Ana_1", "What is a cell?"), ("Ana_9", "deleted")],
             # Only one question changed, although two notes have it.
             [("Ana_1", "What is a cell?"), ("Ana_2", "old"), ("Ana_2_REV", "old")],
+            [
+                ("Ana_1", "What is a cell?"),
+                ("Ana_2", "The {{c1::old}} one"),
+                ("Ana_2_REV", "The old one"),
+            ],
+            # The user made the others by hand.
+            [("Ana_1", "What is a cell?"), ("mine", "x"), ("77", "y"), ("", "z")],
         ],
     )
     def test_notes_from_it(self, sheet, notes):
@@ -206,6 +212,8 @@ class TestSource:
     @pytest.mark.parametrize(
         "notes",
         [
+            [],
+            [("mine", "What is a cell?")],
             [("Ana_1", "What is an atom?")],
             [("Ana_2", "What is a cell?")],
             [("Ana_9", "What is a cell?")],

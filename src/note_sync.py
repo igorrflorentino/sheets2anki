@@ -359,6 +359,14 @@ class NoteSync:
         notes = anki_ops.note_ids_of_types(self.col, note_type_ids)
         return {*notes} - self.note_types.foreign_notes
 
+    def _not_by_hand(self, note_ids: Iterable[int]) -> set[int]:
+        """Leaves out the notes the user made, because they do not tell anything."""
+        return {
+            note_id
+            for note_id in note_ids
+            if self.remote.may_be_key(_id_of(self.col.get_note(note_id)))
+        }
+
     def _have_our_questions(self, note_ids: set[int]) -> bool:
         """
         Checks whether notes that belong together come from this spreadsheet: all of them,
@@ -387,7 +395,7 @@ class NoteSync:
         Checks whether a note type that is not registered belongs to this spreadsheet. Its
         name only tells that it was made for one with this title.
         """
-        notes = self._anywhere_of_types([note_type_id])
+        notes = self._not_by_hand(self._anywhere_of_types([note_type_id]))
         here = notes & self._in_area
         if not here:
             # Those whose row was deleted prove nothing. The others may be those of a copy
@@ -458,7 +466,7 @@ class NoteSync:
         ours: set[int] = set()
         others = self._of_types(self.note_types.foreign)
         for note_type_id in self._types_in_area() - self.note_types.registered:
-            notes = self._of_types([note_type_id])
+            notes = self._not_by_hand(self._of_types([note_type_id]))
             if self._have_our_questions(notes):
                 ours |= notes
             else:

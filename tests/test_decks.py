@@ -168,18 +168,30 @@ class TestReconnecting:
         assert second.deck_id == shared
         assert deck_name(col, again) == "Sheets2Anki::Biology_2"
 
-    def test_notes_of_a_forgotten_deck_are_adopted(self, col, connect, study):
-        """For example after ``meta.json`` was deleted."""
+    @pytest.mark.parametrize("own_ids", [[], ["mine", "77", ""]])
+    def test_notes_of_a_forgotten_deck_are_adopted(
+        self, col, connect, study, remote_deck, own_ids
+    ):
+        """
+        For example after ``meta.json`` was deleted. It does not matter if the user added
+        more notes by hand, with the same note type.
+        """
         deck = connect()
         deck.sync(ROW)
         deck_id = deck.deck_id
-        study(deck.notes()["Ana_1"])
+        note = deck.notes()["Ana_1"]
+        study(note)
+        for own_id in own_ids:
+            mine = col.new_note(note.note_type())
+            mine["ID"], mine["QUESTION"] = own_id, "mine"
+            col.add_note(mine, deck_id)
         deck.forget()
 
-        again = connect()
+        again = connect(content=remote_deck(ROW))
 
         assert again.deck_id == deck_id
         assert again.sync(ROW).unchanged == 1
+        assert col.note_count() == 1 + len(own_ids)
 
     @pytest.mark.parametrize("row, name", [(ROW, "Biology"), (OTHER_ROW, "Biology_2")])
     def test_a_forgotten_deck_is_adopted_by_its_content(
