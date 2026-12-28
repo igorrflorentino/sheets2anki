@@ -20,6 +20,7 @@ how a sync flows end to end, and how to set up, test, build, and debug it.
 - [Column model & note keying](#column-model--note-keying)
 - [Card-side features & the AI layer](#card-side-features--the-ai-layer)
 - [Configuration: config.json vs meta.json](#configuration-configjson-vs-metajson)
+- [Backups](#backups)
 - [Development setup](#development-setup)
 - [Testing](#testing)
 - [Quality checks](#quality-checks)
@@ -96,6 +97,7 @@ sheets2anki/
 ├── config.json                 # Default settings (committed)
 ├── manifest.json               # Add-on metadata (version lives here + pyproject.toml)
 ├── meta.json                   # User settings + connected decks (gitignored; runtime)
+├── user_files/                 # Copy of meta.json; survives updates (gitignored; runtime)
 ├── pyproject.toml              # Dependencies, and the limits of all quality checks
 ├── src/                        # All add-on logic (see module map below)
 │   └── ui/                     # Windows and dialogs
@@ -147,8 +149,10 @@ Each module starts with a docstring that says what it does and which rules it fo
 - **`decks.py`** — the local deck of a spreadsheet: connecting, finding, renaming.
 - **`note_types.py`** — the note types of a deck: creating, finding, renaming, and updating
   their templates.
-- **`naming.py`** — builds and parses the names of note types, options groups and decks.
-- **`deck_options.py`** — the options groups (presets) of the decks.
+- **`naming.py`** — builds and parses the names of note types, options groups and decks, and
+  the keys of the notes.
+- **`deck_options.py`**, **`options_groups.py`** — which options group (preset) each deck
+  gets, and the groups themselves.
 - **`student_manager.py`** — finds students in the spreadsheets, and removes their data.
 
 ### Settings and files
@@ -176,12 +180,25 @@ Each module starts with a docstring that says what it does and which rules it fo
   [`scripts/IMAGE_PROCESSOR_README.md`](../scripts/IMAGE_PROCESSOR_README.md)).
 - **`compat.py`**, **`theme.py`**, **`styled_messages.py`** — the Qt/Anki gateway, colors
   and styles, and message boxes.
+- **`screen_fit.py`** — keeps windows on the screen, and their buttons visible.
 
 ### Windows (`src/ui/`)
 One module per dialog, and the parts they share: `option_dialog.py` (dialogs with one choice
 out of a few), `deck_list.py` (lists of connected decks), `after_saving.py`,
 `secret_input.py`. Modules in `src/ui/` import siblings one level up
 (`from ..compat import …`).
+
+For a new dialog:
+
+- Put it together with `screen_fit.fill_dialog()`, and set its size with
+  `resize_within_screen()`. On a small screen, its contents scroll then, and the buttons stay
+  visible.
+- Call `setDefault(True)` for the main button, but not before it is in the window: otherwise
+  Qt forgets it, and Enter presses the first button. Do not call `setAutoDefault(False)`:
+  Enter would then press the main button even if another one has the focus. (The only
+  exception is the button that cancels a running sync, which Enter must not press.)
+- Add it to `DIALOGS` in `tests/test_ui_instantiate_smoke.py`, and to `MAIN_BUTTONS` in
+  `tests/test_keyboard.py`. The tests then check its size, its buttons, and what Enter does.
 
 ## Sync data flow
 
@@ -213,17 +230,29 @@ history:
 - **Notes are found by their note type and their `ID` field**, never by the names of decks
   or note types. The ids of the note types are stored for each connected deck.
 - **Notes of other note types are never changed or deleted.** They belong to the user, or to
-  another spreadsheet.
-- **Cards that the user moved** out of the add-on's decks are updated where they are.
+  another spreadsheet. The same is true for notes the user made with a note type of the
+  add-on: their ID does not start with the name of a student.
+- **A note is deleted if its row is gone.** If the row is just not marked for
+  synchronization any more, the note stays. If the row lost the name of the student or its
+  `REVERSE`, or if the user disabled the student, the note is only deleted if automatic
+  removal is turned on (`note_sync._why_outdated()`).
+- **Cards that the user moved** out of the add-on's decks are updated where they are, and
+  stay even if their row is deleted. Those that were moved to another subdeck of the same
+  deck go back once their row changes.
 - **If a question gets its first cloze**, or loses its last one, the existing note changes
   its type. It is not created again.
+- **A name is no proof.** A deck or note type that has the right name, but is not registered,
+  is only taken over if its notes come from the spreadsheet: at least half of them must have
+  an ID and a question that are in it (`RemoteDeck.is_source_of()`).
 
 ### Protection against mass deletion
 
 - A sheet without any valid row deletes nothing, since it is more likely to be a mistake or
   a failed download.
-- If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes, the
-  add-on asks first (`note_sync.is_mass_deletion()`).
+- If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes and
+  more than 2, the add-on asks first (`note_sync.is_mass_deletion()`). After a "no", it asks
+  before every deletion in this deck until there is nothing left to delete. This is stored
+  as `deletion_declined`.
 - A page that is not a TSV export with the required columns is an error, not an empty deck.
 
 ## Column model & note keying
@@ -236,7 +265,8 @@ history:
   Notes are matched/tracked by a composite **`{student}_{note_id}`** key, with `_REV` at
   the end for reverse notes. The `[MISSING_STUDENT]` and other `[MISSING_*]` sentinels are
   real values. An underscore in a name or ID can make a key ambiguous:
-  `note_sync.split_key()` lists all ways to read it.
+  `naming.split_key()` lists all ways to read it. If several rows lead to the same key, the
+  last one counts.
 - **Note types (models)** are created dynamically, one set per
   `Sheets2Anki - {deck} - {student} - Basic|Cloze|Reverse` (`note_types.DeckNoteTypes`).
   Names may contain ` - ` themselves, so only `naming.py` builds and parses them.
@@ -273,7 +303,9 @@ window, display of the answer), `_AI_JS_ADD_ON`, `_AI_JS_SEND_DESKTOP` and `_AI_
 `ai_service.py`: **change both**. The tests check that both send the same requests.
 
 The answer of an AI is not trusted: `copySafely()` only keeps harmless elements and
-attributes, and no images, which would tell other servers what is on the card.
+attributes, and no images, which would tell other servers what is on the card. MathJax only
+gets the formulas that `copySafely()` puts into elements of the class `ai-formula`, and only
+if they contain none of the commands in `UNSAFE_TEX`, which could set links or styles.
 
 > **Card-JS changes are render-sensitive.** The scripts are part of card templates, where
 > `{{` starts a field and `</script>` ends the script. `test_card_javascript.py` runs the
@@ -284,7 +316,9 @@ attributes, and no images, which would tell other servers what is on the card.
 - **`config.json`** (committed) — default settings only. They are the same as
   `config_manager.DEFAULT_CONFIG`; a test compares them.
 - **`meta.json`** (gitignored, auto-created by Anki in the add-on dir) — **the source of
-  truth** for user settings and all connected remote decks.
+  truth** for user settings and all connected remote decks. Anki keeps data of its own in
+  this file, too. The sections of the add-on are `config` and `students` (settings), `decks`
+  and `disconnected_decks` (with their note types), and `options_groups`.
 
 Both are managed *exclusively* through `config_manager.py` (`get_meta()` /
 `save_meta()`). Never read or write these files directly from other modules.
@@ -293,10 +327,32 @@ Both are managed *exclusively* through `config_manager.py` (`get_meta()` /
   `update_deck_info()` do that. Writing back a copy that was read earlier undoes what other
   steps stored in the meantime.
 - Losing `meta.json` means losing the connection between notes and rows. So
-  `meta_store.py` replaces it atomically, keeps the last good version as `meta.json.bak`,
-  and never overwrites a damaged file with defaults (`MetaStoreError`).
+  `meta_store.py` replaces it atomically, and never overwrites a damaged file with defaults
+  (`MetaStoreError`). It also keeps a copy of the last good version,
+  `user_files/meta.json.bak`, and goes back to it if the file is damaged or no longer has the
+  data of the add-on. To start from scratch, delete both.
 - A new setting needs a default in both places. If it is a key or a password, also add it to
   `SECRET_SETTINGS`, so that backups leave it out.
+
+Two settings are in no window. To change them, close Anki and edit `meta.json`, section
+`config`. Both are whole numbers: `sync_timeout_seconds` is how long the add-on waits for a
+spreadsheet, and `max_sync_retries` how often it tries to download it.
+
+## Backups
+
+`backup_system.py` writes ZIP files. A simple backup has the settings and the list of
+connected decks, a complete one also the decks with their cards and review history. No backup
+contains the `SECRET_SETTINGS`. But while mobile support is turned on, the key of the AI is a
+part of the card templates, and so of complete backups.
+
+A full restore is one transaction: it either succeeds, or changes nothing.
+
+- The cards in the backup replace those in Anki, and the cards that the add-on created since
+  then are deleted.
+- All other cards that are not in the backup stay: those of the user, and those that a backup
+  of an older version left out.
+- Anki's "Undo" would only bring back the decks, but not the settings that belong to them. So
+  a restore clears it. Instead, the add-on creates a safety backup first.
 
 ## Development setup
 
@@ -305,19 +361,28 @@ in `.python-version`):
 
 ```bash
 uv sync --extra dev          # or: pip install -e ".[dev]"
+source .venv/bin/activate    # Windows: .venv\Scripts\activate
 ```
 
-To run inside Anki during development, symlink (or copy) the repository into Anki's
-add-ons folder, e.g.:
+All commands in this guide need this environment. Instead of activating it, you can also
+put `uv run` before them.
+
+To run the add-on inside Anki, link the repository into Anki's folder for add-ons:
 
 ```bash
-ln -s "$(pwd)" ~/.local/share/Anki2/addons21/sheets2anki_dev   # Linux
-# macOS: ~/Library/Application Support/Anki2/addons21/
+# Linux
+ln -s "$PWD" ~/.local/share/Anki2/addons21/sheets2anki_dev
+# macOS
+ln -s "$PWD" ~/Library/"Application Support"/Anki2/addons21/sheets2anki_dev
+# Windows (Command Prompt)
+mklink /J "%APPDATA%\Anki2\addons21\sheets2anki_dev" "%CD%"
 ```
 
-Use a profile for development, with cards you can afford to lose. In the repository,
-`IS_DEVELOPMENT_MODE` adds **Import Test Deck** (`Ctrl+Shift+Y`) to the menu, which connects
-the public template.
+- All profiles share the add-ons. If Sheets2Anki is installed, disable it in
+  `Tools → Add-ons`: with two copies, no shortcut works.
+- Use a profile of its own, with cards you can afford to lose.
+- In the repository, `IS_DEVELOPMENT_MODE` adds **Import Test Deck** (`Ctrl+Shift+Y`) to the
+  menu, which connects the public template.
 
 ## Testing
 

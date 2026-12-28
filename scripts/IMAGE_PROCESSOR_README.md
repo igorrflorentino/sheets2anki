@@ -46,11 +46,14 @@ turns them into links before each synchronization:
 2. Insert images with **Insert → Image → Image in cell** into the `IMAGE` column.
 3. Synchronize in Anki.
 
-Rows whose `HTML IMAGE` cell is filled are skipped, so each image is uploaded once. To
+The names `ID` and `HTML IMAGE` have to be spelled exactly like this, in capital letters.
+Rows without an ID are skipped, as in the synchronization.
+
+Rows whose `HTML IMAGE` cell is filled are skipped, too, so each image is uploaded once. To
 process an image again, for example because you replaced it, clear that cell.
 
-The script works for up to 90 seconds in each synchronization. If there are more images,
-the next synchronization goes on with the rest.
+In each synchronization, the script works for up to 90 seconds for each deck. If there are
+more images, the next synchronization goes on with the rest.
 
 ## Updating the script
 
@@ -82,8 +85,9 @@ The code of the script is in [`src/image_processor_script.py`](../src/image_proc
 | "Another version of the script is installed" | See [Updating the script](#updating-the-script). |
 | "The script only accepts the ImgBB API key it was copied with" | Copy the script again and update it, as described above. |
 | "The Google account of the script cannot open the spreadsheet" | The account in which you installed the script needs permission to edit the spreadsheet. |
-| "The tab … has images, but no column 'HTML IMAGE'" | Add this column to the first row of the tab. |
+| "The tab … has images, but no column 'HTML IMAGE'" (or 'ID') | Add a column with exactly this name to the first row of the tab. |
+| "The rows of the spreadsheet were moved during the upload" | Somebody edited the spreadsheet meanwhile. Synchronize again. |
 | "The reply is not in the expected format" | The Web App has to be deployed with **Who has access: Anyone**. |
 | "ImgBB: …" | ImgBB refused the image. The text after the colon says why. |
-| An image is not found | Insert it with **Insert → Image → Image in cell**. Images that float over the cells cannot be found. |
+| An image is not found | Insert it with **Insert → Image → Image in cell**. Images that float over the cells cannot be found. The row also needs an ID. |
 | An old image is still shown | Clear the `HTML IMAGE` cell of the row, and synchronize. |

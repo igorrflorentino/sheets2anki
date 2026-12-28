@@ -7,6 +7,10 @@ the web engine that Anki uses. No display is needed, and no Anki has to be runni
 
 ## Running the tests
 
+These commands need the environment that `uv sync --extra dev` creates in `.venv`: activate it
+(`source .venv/bin/activate`, on Windows `.venv\Scripts\activate`), or put `uv run` before
+them.
+
 ```bash
 python tests/run_tests.py                  # all tests
 python tests/run_tests.py --unit           # only @pytest.mark.unit
@@ -18,8 +22,7 @@ python tests/run_tests.py --coverage       # coverage report → htmlcov/
 python tests/run_tests.py --info           # what each test file is about
 ```
 
-The options can be combined. `python -m pytest` with its own options works, too, from any
-folder:
+The options can be combined. `python -m pytest` with its own options works, too:
 
 ```bash
 python -m pytest tests/test_core_logic.py::TestUrls
@@ -63,6 +66,7 @@ These have to be asked for:
 | `click` | Clicks a button of a dialog: `click(dialog, "Save")`. |
 | `wait_until` | Lets Qt work until something is true. |
 | `read_only` | Makes it impossible to write `meta.json`. |
+| `damage_settings` | Damages `meta.json` beyond repair: `damage_settings()`. |
 | `js_hook` | Anki's hook for messages from the cards. |
 
 ## Markers
@@ -94,4 +98,9 @@ def test_a_removed_row_removes_its_note(connect):
 - Test what the user or the collection sees, not how the code gets there. A test that
   repeats the code it is about, or that only checks a replacement, finds nothing.
 - When you correct an error, first write the test that fails because of it.
+- Add a new dialog to `DIALOGS` in `test_ui_instantiate_smoke.py`, and its main button to
+  `MAIN_BUTTONS` in `test_keyboard.py`. Then the tests that are the same for all windows
+  check it, too.
+- Do not compare the sizes of texts with fixed numbers: they depend on the fonts of the
+  computer, and the CI has others than you.
 - The vendored code in `libs/` is not tested.

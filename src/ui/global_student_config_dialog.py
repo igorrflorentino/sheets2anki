@@ -117,7 +117,9 @@ class GlobalStudentConfigDialog(QDialog):
         self.auto_remove_checkbox.setToolTip(
             "CAUTION: If enabled, all data of a student that you remove from the list\n"
             "of selected students (notes, cards, note types and decks) is deleted at the\n"
-            "next synchronization, once you confirm it. This cannot be undone!"
+            "next synchronization, once you confirm it. This cannot be undone!\n\n"
+            "Notes are also deleted when their row in the spreadsheet loses the name of\n"
+            "the student, or the text of the reverse card."
         )
         self.auto_remove_checkbox.setChecked(config["auto_remove_disabled_students"])
         self.sync_missing_checkbox = QCheckBox(

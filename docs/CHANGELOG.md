@@ -37,7 +37,8 @@ review history, and introduces automatic checks for every change to the code.
   "Bio 1".
 - A cell that starts with `"` swallowed the rows below it, and their notes were deleted.
 - "Full Restore" with a backup that only contains settings deleted the decks, and reported
-  success. A failed export of the decks was still reported as a successful backup.
+  success. With any backup, it deleted notes of your own that you had added to these decks
+  since. A failed export of the decks was still reported as a successful backup.
 - A spreadsheet with the name of a deck that already existed took it over, and deleted its
   notes.
 - Removing the data of a disabled student also deleted notes outside of the add-on's decks, if
@@ -66,6 +67,12 @@ In these cases, notes were deleted and created again, and all their cards were n
   alone, they led to cards without a question.
 - The Claude models in the list no longer existed, and the current models of OpenAI were
   hidden. Models are now loaded from the provider. The prices shown with an answer were wrong.
+- Long answers of the AI were cut off after 4096 tokens, or lost after 30 seconds. The add-on
+  waits up to 5 minutes now, and only answers of Claude have a limit, of 16,000 tokens.
+- The window of "AI Ask" closed if you selected text in it and released the mouse button
+  outside.
+- The time on the back of a card grew if Anki showed the answer again, such as after an edit.
+- Cards were not updated any more if you had added a card type of your own to their note type.
 - The add-on discarded the replies of other add-ons to the buttons on their cards.
 
 **Synchronization**
@@ -74,6 +81,8 @@ In these cases, notes were deleted and created again, and all their cards were n
 - The window of the sync no longer freezes while a spreadsheet is being downloaded.
 - Your own tags, and `leech`, were removed from notes. They stay now.
 - An error while searching for notes created all of them a second time.
+- Two new rows with the same ID led to two notes. Now there is one, with the content of the
+  last row.
 - If the title of a spreadsheet could not be read, its deck was renamed to a part of its id.
 - A sheet without the column `QUESTION` emptied all questions. It is reported now.
 - Links with `/u/0/` were refused, and the tab in a link was ignored. New decks use the tab whose
@@ -81,23 +90,38 @@ In these cases, notes were deleted and created again, and all their cards were n
 - `SYNC` also understands TRUE in Portuguese, Spanish, French, Italian and German.
 - Notes with some accented letters were updated in every sync, and cards in a filtered deck
   became inconsistent.
+- The numbers of notes and students in the summary included rows that are not synchronized.
 
 **Settings**
 - Several defaults had no effect until the matching window was opened and saved. For example,
   there was no automatic backup on new installations.
-- In the mode "individual", your own options group could be renamed.
+- In the mode "individual", your own options group could be renamed. An options group of the
+  add-on that you renamed was replaced by a new one. If you renamed the deck "Sheets2Anki", an
+  empty one with that name came back.
 - `max_sync_retries` and `sync_timeout_seconds` had no effect. `auto_sync_on_startup` had none
   either, and was removed.
-- The Image Processor reported success if it did not find the tab "Notes". It uses the tab that
-  is synchronized now, and reports what it could not process.
+
+**Image Processor**
+- It reported success if it did not find the tab "Notes". It uses the tab that is synchronized
+  now, and reports what it could not process.
+- If somebody edited the spreadsheet during an upload, the links could end up in other rows or
+  columns.
+
+**Windows**
+- Enter closed the window "Add Remote Deck", instead of adding the deck whose link you had just
+  typed. In the window for backups, it created a backup instead of saving the settings.
+- Long messages were cut off. On small screens, the buttons of some windows were out of reach.
+  The windows fit on the screen now, and can be made smaller.
 
 ### 🔒 Security and privacy
 - Answers of the AI could run scripts in the card (`<svg onload=…>`). Only harmless formatting
   is kept now, and no images, since loading them would tell other servers about the card.
-- Turning off the AI buttons or their mobile support removes the API key from the cards at once,
-  not only in the next sync.
+  Formulas with links, styles or definitions in them are shown as text.
+- Turning off the AI buttons or their mobile support removes the API key from all cards at once,
+  not only in the next sync, and also from copies you made of their note types.
 - Backups no longer contain API keys, and debug logs no longer contain complete links of
-  spreadsheets.
+  spreadsheets. There is one exception: while mobile support is on, your AI key is a part of
+  your cards, and so of complete backups. The add-on tells you so when it creates one.
 - The script of the Image Processor only accepts requests with your own ImgBB key.
 - The text sent to the AI no longer contains the timer and the labels of the buttons.
 
@@ -108,11 +132,24 @@ In these cases, notes were deleted and created again, and all their cards were n
   spreadsheet again, it continues with the same deck and its history.
 - If the automatic backup fails, the add-on asks whether to go on. If you decline to delete the
   data of a disabled student, the sync ends without changes.
+- If you say no to a large deletion, all notes stay, and the add-on asks before every deletion
+  in this deck, until the deck and the spreadsheet agree again.
+- A "Full Restore" leaves cards of your own alone if they are not in the backup. It deletes the
+  cards the add-on created since the backup, and the next sync creates them again. "Undo" cannot
+  take a restore back, but the safety backup that is created before it can.
 - A new deck is synchronized right after it was added. Its name is the title of the spreadsheet,
   and links that end with `/view` are accepted, too.
-- Each AI provider has its own API key. A question typed for "AI Ask" is kept if it fails. Your
-  AI settings, the position of the timer and the deck options take effect at once.
-- The summary tells when the next AnkiWeb sync cannot merge both sides, and what to do.
+- "Synchronize Decks" remembers your selection when you start the sync, not with every click.
+  "Auto-Discover Students" only stores what it finds when you save.
+- The summary lists up to 500 notes of each kind for each deck. It tells when the next AnkiWeb
+  sync cannot merge both sides, and what to do.
+- Options groups that are not used any more, for example after changing the mode from
+  "individual" to "shared", stay until AnkiWeb needs a one-way sync anyway. Deleting them would
+  cause one.
+- Each AI provider has its own API key. A question typed for "AI Ask" is kept if it fails, and
+  `Ctrl+Enter` sends it. Your AI settings, the position of the timer and the deck options take
+  effect at once.
+- The button "Config" in Anki's list of add-ons opens the menu of the add-on.
 - Unexpected errors are shown with details that can be copied for a report.
 
 ### ✅ Quality checks

@@ -33,10 +33,15 @@ Tooling is managed with [uv](https://docs.astral.sh/uv/) (Python 3.13 is pinned 
 
 ```bash
 uv sync --extra dev          # or: pip install -e ".[dev]"
+source .venv/bin/activate    # Windows: .venv\Scripts\activate
 ```
 
 This also installs Anki's libraries and Qt, which the tests and the type checker need. They
-do not interfere with an Anki that is already installed.
+do not interfere with an Anki that is already installed. All commands below need this
+environment. Instead of activating it, you can also put `uv run` before them.
+
+[`docs/README.md`](docs/README.md#development-setup) explains how to run the add-on from the
+repository inside Anki.
 
 ## Checks
 
@@ -61,14 +66,15 @@ switching the check off for that place.
 Optionally let git run the quick ones before each commit:
 
 ```bash
-pip install pre-commit
 pre-commit install
 ```
 
 ## Pull requests
 
 - Keep changes focused; describe the user-facing impact.
-- A correction needs a test that fails without it.
+- A correction needs a test that fails without it. Tests must not depend on the fonts of
+  your computer, since the CI has others: do not compare the sizes of texts with fixed
+  numbers.
 - Add what users notice to "Unreleased" in [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 - Changes to the JavaScript of the cards have to work on computers and on phones — see the
   card-JS note in [`CLAUDE.md`](CLAUDE.md).

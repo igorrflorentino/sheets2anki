@@ -77,22 +77,23 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 | A new row | A new note. |
 | A changed row | The note changes and keeps its review history. |
 | `SYNC` is no longer marked | The note stays as it is. |
-| A row is deleted, or a name is removed from `STUDENTS` | The note is deleted. If that would affect many notes at once, the add-on asks first. |
-| The spreadsheet is renamed | The deck is renamed. |
+| A row is deleted | The note is deleted. If that would affect many notes at once, the add-on asks first. |
+| A name is removed from `STUDENTS`, or `REVERSE` is emptied | The note stays as it is, unless you turned on the automatic removal in `Configure Students Globally`. |
+| The spreadsheet is renamed | The deck is renamed, unless you gave it a name of your own in Anki. |
 
-The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten. Your own tags stay, and so do cards that you moved to a deck outside of Sheets2Anki.
+The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay, and so do cards that you moved to a deck outside of Sheets2Anki. If you moved a card to another deck of Sheets2Anki, it goes back as soon as its row changes.
 
 To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck.
 
 ## Spreadsheet schema
 
-The template ships with a full set of columns, but only three are required in the header. Each row becomes one note (or several, when reverse cards or multiple students are involved).
+The template ships with a full set of columns, but only three are required in the header. Their names in the first row have to be spelled exactly as here, in capital letters. Each row becomes one note (or several, when reverse cards or multiple students are involved).
 
 ### Required columns
 
 | Column | Description | Example |
 | :--- | :--- | :--- |
-| `ID` | Stable unique identifier used to track each card across syncs. Do not edit or reuse it: a note with another ID is a new note, without review history. | `Q101` |
+| `ID` | Stable unique identifier used to track each card across syncs. Do not edit or reuse it: a note with another ID is a new note, without review history. If rows share an ID, each student only gets the last of them. | `Q101` |
 | `QUESTION` | Front of the card. With `{{c1::...}}` in it, the card becomes a cloze card. | `Capital of France?` |
 | `ANSWER` | Back of the card. | `Paris` |
 
@@ -129,15 +130,15 @@ Sheets2Anki can add AI-powered controls to your cards for explanations, follow-u
 2. Select a provider — Google Gemini, Anthropic Claude, or OpenAI — and enter your API key. Click **Fetch Models** and choose a model. The add-on remembers one key for each provider.
 3. After answering a card, use its **AI Help**, **AI Ask**, and **AI Checker** buttons.
 
-The text of the card is sent to the provider, which charges your account for the answer. You can change the prompts and their language in the same window.
+The text of the card is sent to the provider, which charges your account for the answer. You can change the prompts and their language in the same window. In **AI Ask**, `Ctrl+Enter` sends your question.
 
-> **Security note:** The keys are stored unencrypted in the folder of the add-on. Backups leave them out. Optional "mobile support" also writes your API key into the card templates, so that AnkiMobile and AnkiWeb can call the provider directly. The templates are part of your collection: the key goes to AnkiWeb, to every device of your account, and into every deck you export or share. Enable it only if you accept that, and prefer a key with a low limit that you can replace. If you disable it, the key is removed from your cards at once; sync with AnkiWeb to remove it there, too.
+> **Security note:** The keys are stored unencrypted in the folder of the add-on, and backups leave them out. Optional "mobile support" also writes your API key into the card templates, so that AnkiMobile and AnkiWeb can call the provider directly. The templates are part of your collection: the key goes to AnkiWeb, to every device of your account, into complete backups, and into every deck you export or share. Scripts in the spreadsheet or in decks of others can read it, too. Enable it only if you accept that, and prefer a key with a low limit that you can replace. If you disable it, the key is removed from your cards at once; sync with AnkiWeb to remove it there, too.
 
 ## Automatic image handling
 
 Sheets2Anki can upload images from your spreadsheet and embed them in cards, so they display on every device including AnkiMobile.
 
-1. Insert an image into a cell in the `IMAGE` column (`Insert → Image → Image in cell`).
+1. Insert an image into a cell in the `IMAGE` column (`Insert → Image → Image in cell`). The row needs an `ID`.
 2. Configure the processor once via `Tools → Sheets2Anki → Configure Image Processor` (`Ctrl+Shift+M`): provide a free [ImgBB](https://api.imgbb.com/) API key and the URL of a deployed Google Apps Script web app.
 3. Before each sync, new images are uploaded to ImgBB and the resulting `<img>` markup is written to the `HTML IMAGE` column, then synced like any other field.
 
@@ -198,7 +199,7 @@ All actions are available under `Tools → Sheets2Anki`. On macOS, press `⌘` i
 - **Verify sheet access.** A failed download usually means the sheet is not shared as "Anyone with the link – Viewer".
 - **The wrong tab is synchronized.** A deck uses the tab that was open when you copied its link. Decks added with version 3.0.3 or earlier use the first tab. To change it, disconnect the deck and add the link of the right tab.
 - **Anki asks whether to upload or download.** AnkiWeb cannot merge changes to note types. The summary of the sync says when that happens, and what to choose.
-- **Go back to an earlier state.** `Tools → Sheets2Anki → Remote Decks Backup` (`Ctrl+Shift+B`) creates and restores backups. Before each sync, one is created automatically in `Documents/Sheets2Anki/AutoBackups`. By default it only contains the settings: choose the type `Complete` to include your cards and their review history.
+- **Go back to an earlier state.** `Tools → Sheets2Anki → Remote Decks Backup` (`Ctrl+Shift+B`) creates and restores backups. Before each sync, one is created automatically in `Documents/Sheets2Anki/AutoBackups`. By default it only contains the settings: choose the type `Complete` to include your cards and their review history. A full restore replaces these cards with those of the backup. Cards of your own that are not in the backup stay.
 - **Inspect the log.** Turn on debug mode in `Tools → Sheets2Anki → Debug Mode` (`Ctrl+Shift+L`) and repeat what fails. The log is shown in the same window.
 
 If a problem persists, please open an issue at [github.com/igorrflorentino/sheets2anki/issues](https://github.com/igorrflorentino/sheets2anki/issues) and attach the relevant portion of the debug log.

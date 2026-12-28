@@ -11,7 +11,7 @@ Sheets2Anki is an **Anki add-on** (not a standalone app) that syncs flashcard de
 Tooling is managed with **uv** (`uv.lock`, Python 3.13 pinned in `.python-version`).
 
 ```bash
-# Install dev/test deps
+# Install dev/test deps. Activate .venv for the commands below, or put "uv run" before them.
 uv sync --extra dev          # or: pip install -e ".[dev]"
 
 # Run tests (with the real Anki libraries, which the dev deps contain — see Note below)
@@ -59,7 +59,7 @@ Preserve this pattern.
 
 ### Configuration: `config.json` vs `meta.json`
 - `config.json` (committed) — default settings only.
-- `meta.json` (gitignored, auto-created by Anki in the add-on dir) — **the source of truth** for user settings + all connected remote decks. Managed entirely through `config_manager.py` (`get_meta()` / `save_meta()`). Never read/write these files directly elsewhere. `meta_store.py`, which only `config_manager.py` uses, writes atomically and refuses to replace a damaged file (`MetaStoreError`).
+- `meta.json` (gitignored, auto-created by Anki in the add-on dir) — **the source of truth** for user settings + all connected remote decks. Managed entirely through `config_manager.py` (`get_meta()` / `save_meta()`). Never read/write these files directly elsewhere. `meta_store.py`, which only `config_manager.py` uses, writes atomically, keeps a copy in `user_files/meta.json.bak`, and refuses to replace a damaged file (`MetaStoreError`).
 - Change only your own settings, on a freshly read `meta` (`update_settings()`, `update_deck_info()`): writing back an older copy undoes what other steps of a sync stored.
 - `config.json` and `config_manager.DEFAULT_CONFIG` must be the same. Keys and passwords also belong in `SECRET_SETTINGS`, so that backups leave them out.
 
@@ -71,8 +71,10 @@ Preserve this pattern.
 
 ### Never lose the user's notes or review history
 - Find decks, notes and note types **by id**, with the helpers in `anki_ops.py`. In Anki's search, `_` and `*` in names are wildcards (`Bio_1` also finds `Bio 1`), and `col.decks.get(id)` returns the *Default* deck for an unknown id.
-- A sync only touches notes whose note type is registered for the deck in `meta.json` (`note_types.DeckNoteTypes`). It never touches other notes, whatever their deck is called.
-- Large deletions need the user's consent (`note_sync.is_mass_deletion`), and a sheet without valid rows deletes nothing.
+- A sync only touches notes whose note type is registered for the deck in `meta.json` (`note_types.DeckNoteTypes`) and whose `ID` starts with the name of a student. It never touches other notes, whatever their deck or note type is called.
+- Decks and note types that are not registered are only taken over if their notes come from the spreadsheet (`RemoteDeck.is_source_of`): the right name is no proof.
+- A note is deleted if its row is gone. If the row is just not marked for sync any more, it stays. If the row lost the student's name or its `REVERSE`, or the student was disabled, it is only deleted with `auto_remove_disabled_students`.
+- Large deletions need the user's consent (`note_sync.is_mass_deletion`), and so does every one after a refusal (`deletion_declined`). A sheet without valid rows deletes nothing.
 - Changing the type of a note, deleting a note type or options group, and adding fields force a one-way AnkiWeb sync, which loses one side: avoid it, or tell the user (`ankiweb_sync.one_way_sync_warning`, `one_way_sync_notice`).
 
 ### Threads
@@ -80,7 +82,7 @@ Anki's collection belongs to the main thread. Downloads and other network calls 
 
 ### Column model & note keying
 - Column names are centralized in `src/templates_and_definitions.py` (imported elsewhere as `cols`). Required headers: `ID`, `QUESTION`, `ANSWER`. `ID` is the stable per-row key — never regenerate it.
-- **Multi-student**: the `STUDENTS` column duplicates a row into per-student subdecks. Notes are matched/tracked by a composite **`{student}_{note_id}`** key, with `_REV` for reverse notes (`note_sync.split_key`). `[MISSING_STUDENT]` and other `[MISSING_*]` sentinels (defined in `templates_and_definitions.py`) are real values, handled specially.
+- **Multi-student**: the `STUDENTS` column duplicates a row into per-student subdecks. Notes are matched/tracked by a composite **`{student}_{note_id}`** key, with `_REV` for reverse notes (`naming.note_key`, `naming.split_key`). The last of several rows with the same key counts. `[MISSING_STUDENT]` and other `[MISSING_*]` sentinels (defined in `templates_and_definitions.py`) are real values, handled specially.
 - **Note types (models)** are created dynamically per `Sheets2Anki - {deck} - {student} - Basic|Cloze|Reverse` (`note_types.create_model`). Only `naming.py` builds and parses these names, because deck and student names may contain ` - ` themselves. `note_types.rename_deck_in_note_types` renames them with the deck.
 - **Cloze** cards are auto-detected from `{{c1::...}}` patterns in `QUESTION` (`cloze.has_cloze_deletion`).
 - Deck hierarchy: `Sheets2Anki::{deck}::{student}::{importance}::{topic}::{subtopic}::{concept}`. Tags: hierarchical `sheets2anki::...` (`remote_deck.create_tags_from_fields`); other tags belong to the user.
@@ -100,6 +102,9 @@ Defined `True` in `templates_and_definitions.py`. The build script **rewrites it
 ## Gotchas
 - Version is `3.0.3` in both `manifest.json` and `pyproject.toml` (keep them in sync on release, and run `uv lock`).
 - Card-template JS lives in `src/card_assets.py` as parts (`_AI_JS_*`) that make up two scripts. `AI_HELP_JS_DESKTOP` is `_AI_JS_CORE` + `_AI_JS_ADD_ON` + `_AI_JS_SEND_DESKTOP` + `_AI_JS_START`; `AI_HELP_JS_MOBILE_TEMPLATE` has `_AI_JS_PROVIDERS` + `_AI_JS_SEND_MOBILE` instead of `_AI_JS_SEND_DESKTOP`. In a template, `{{` starts a field and `</script>` ends the script, so settings only go into it through `_js_string` / `_js_base64`. **Verify any template edit with the rendered cards**: `tests/test_card_javascript.py` runs them in Anki's web engine, on a computer and on a phone.
-- AI answers are untrusted: `copySafely()` in the card JS only lets harmless elements and attributes through, and no images. Names, questions and error messages from spreadsheets are escaped before they become part of HTML.
+- AI answers are untrusted: `copySafely()` in the card JS only lets harmless elements and attributes through, and no images. MathJax only gets the formulas in its `.ai-formula` elements, without the commands in `UNSAFE_TEX`. Names, questions and error messages from spreadsheets are escaped before they become part of HTML.
+- Templates are only updated in the add-on's own card type (`note_types._own_card_type`): the user may have added others. The API key is removed from all of them.
+- Dialogs: put them together with `screen_fit.fill_dialog()`, so that the buttons stay visible on small screens. Call `setDefault(True)` only once the button is in the window, or Enter presses another one. Do not use `setAutoDefault(False)`, except for the Cancel button of a running sync. New dialogs belong in `DIALOGS` (`tests/test_ui_instantiate_smoke.py`) and `MAIN_BUTTONS` (`tests/test_keyboard.py`).
+- Tests must not depend on the fonts of the computer: the CI has others.
 - The message format `sheets2anki_ai_help/ask/checker:` must not change: cards that were not updated yet still send it.
 - Requires Anki **25.07+** / Qt6 / Python 3.13 — do not reintroduce version-detection or Qt5 fallbacks.
