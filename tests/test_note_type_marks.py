@@ -355,6 +355,25 @@ class TestBackups:
 
         assert [*now["disconnected_decks"]] == ["S1#0", "S1#3", "S1#7"]
 
+    @pytest.mark.parametrize("in_use", ["7", "8"])
+    def test_a_link_that_names_no_tab(self, col, add_type, in_use):
+        """
+        It only names the one that the marks tell if this one is connected here. Otherwise,
+        the next synchronization finds that out.
+        """
+
+        def entry(gid, *note_type_ids):
+            info = cm.create_deck_info("", None, "Biology", "Biology", sheet_gid=gid)
+            return {**info, "note_types": dict.fromkeys(map(str, note_type_ids), "")}
+
+        stored = cm.complete_meta({"decks": {"S1": entry(None, add_type("S1#7"))}})
+        current = cm.complete_meta({"decks": {"S1": entry(in_use)}})
+
+        now = with_present_tabs(stored, current, Marks(col))
+
+        expected = "7" if in_use == "7" else None
+        assert now["decks"]["S1"]["sheet_gid"] == expected
+
     @pytest.mark.parametrize(
         ("then", "stays"),
         [
