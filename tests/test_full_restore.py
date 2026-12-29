@@ -1554,8 +1554,14 @@ class TestLostCards:
 
     @pytest.mark.parametrize("question", ["Q?", "other"])
     def test_only_the_present_one_is_known(self, lost, nobody_knows, question):
-        expected = set() if question == "Q?" else {1}
-        assert lost(self.card(question=question), later=[1]) == expected
+        # Regression: with the same question, it counted as a copy, and was deleted without
+        # a word. But the one in the backup may be another spreadsheet's.
+        assert lost(self.card(question=question), later=[1]) == {1}
+
+    def test_only_the_one_in_the_backup_is_known(self, lost):
+        assert lost(self.card(None), later=[1]) == set()
+        assert lost(self.card(None, "other"), later=[1]) == {1}
+        assert lost(self.card("SHEET2#"), later=[1]) == {1}
 
 
 class TestPlanning:
@@ -1663,8 +1669,12 @@ class TestPlanning:
         # Nobody knows for certain that note 6 is not from the first one.
         cards += [made_card("S1#", note_id=6, is_certain=False)]
         cards += [made_card("S2#", note_id=6)]
+        # Only its mark tells whose note 7 is, so the backup may have the same one.
+        cards += [made_card("?#", note_id=7)]
 
-        found = backup_decks._notes_of_other_tabs(dict(enumerate(cards)), {"S1#"})
+        found = backup_decks._notes_of_other_tabs(
+            dict(enumerate(cards)), {"S1#"}, {"S1#", "S2#"}
+        )
 
         assert found == {"guid 2": 2, "guid 4": 4}
 
@@ -2182,6 +2192,99 @@ class TestCopyOfASpreadsheet:
         # They are the same cards, but the notes have another guid.
         now = {row[5]: row for row in state(col)}
         assert [now[row[5]][2:-1] for row in before] == [row[2:-1] for row in before]
+
+
+class TestOnlyTheMarksTell:
+    """
+    The settings do not know a spreadsheet: it was connected on another computer, or they
+    were lost. But the marks of its note types tell that its notes are not those of any one
+    that they know.
+    """
+
+    @pytest.fixture
+    def copy(self, connect, study):
+        """
+        Synchronizes a copy of the first spreadsheet, and studies its notes, which are
+        returned. The settings know nothing of that.
+        """
+
+        def synchronize(*rows, interval=99):
+            copy = connect("COPY", "Biology 2026")
+            copy.sync(*rows)
+            notes = copy.notes()
+            for note in notes.values():
+                study(note, interval=interval)
+            cm.forget_deck(cm.disconnect_deck(copy.url))
+            return notes
+
+        return synchronize
+
+    def test_it_was_connected_since(self, col, deck, copy, tmp_path):
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        copy(ROW, ROW_2)
+        before = state(col)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: its cards counted as copies of those in the backup. So they were
+        # deleted, and nobody told the user.
+        assert (restored.kept_cards, restored.deleted_cards) == (2, 0)
+        assert state(col) == before
+        assert deck.sync(ROW, ROW_2).unchanged == 2
+        assert state(col) == before
+
+    def test_the_backup_has_its_notes(self, col, deck, copy, tmp_path):
+        moved = copy(ROW, ROW_2)["Ana_2"]
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = {row[0]: row for row in state(col)}
+        new = copy(ROW, ROW_2, ROW_3, interval=5)["Ana_3"]
+        col.set_deck(moved.card_ids(), col.decks.id("Mine"))
+        since = {row[0]: row for row in state(col)}
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # A synchronization does not create the new card again, because the spreadsheet is
+        # not connected here. And the moved one is not in a deck that is restored.
+        assert (restored.kept_cards, restored.deleted_cards) == (1, 0)
+        stayed = {note.id: since[note.id] for note in (new, moved)}
+        assert {row[0]: row for row in state(col)} == {**before, **stayed}
+
+    def test_a_deck_somewhere_else(self, col, deck, copy, tmp_path):
+        """A backup is only about the decks that the settings know, and the root deck."""
+        note = copy(ROW)["Ana_1"]
+        deck_id = col.decks.id_for_name("Sheets2Anki::Biology 2026")
+        col.decks.rename(deck_id, "Uni::Biology 2026")
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        col.remove_notes([note.id])
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert state(col) == [row for row in before if row[0] != note.id]
+
+    def test_another_one_has_a_deck_with_that_name_now(
+        self, col, deck, connect, study, tmp_path
+    ):
+        """The settings only know this year's spreadsheet, not that of last year."""
+        last_year = cm.disconnect_deck(deck.url)
+        cm.forget_deck(last_year)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        col.decks.remove([col.decks.id_for_name("Sheets2Anki::Biology")])
+        copy = connect("COPY")
+        assert deck_name(col, copy) == "Sheets2Anki::Biology"
+        assert copy.sync(ROW, ROW_2).created == 2
+        for note in copy.notes().values():
+            study(note, interval=99)
+        since = state(col)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (2, 0)
+        assert deck_name(col, copy) == "Sheets2Anki::Biology_2"
+        assert copy.sync(ROW, ROW_2).unchanged == 2
+        assert state(col)[:2] == before
+        assert [row[:-1] for row in state(col)[2:]] == [row[:-1] for row in since]
 
 
 @pytest.mark.parametrize("before, now", [(None, "0"), ("0", None)])

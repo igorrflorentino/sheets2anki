@@ -80,6 +80,17 @@ class TestReading:
         }
         assert marks.tabs_of("S3") == {}
 
+    def test_what_was_made_for_an_unknown_tab(self, col, add_type):
+        first, seventh, eighth, other = map(add_type, ("S1#", "S1#7", "S1#8", "S2#7"))
+        marks = Marks(col)
+
+        assert marks.of_unknown(["S1#", "S2#7"]) == {}
+        assert marks.of_unknown(["S1#7", "S2#"]).keys() == {eighth}
+        assert marks.of_unknown(["S1#8"]).keys() == {seventh, other}
+        assert marks.of_unknown([]).keys() == {first, seventh, eighth, other}
+        assert len({*marks.of_unknown([]).values()}) == 4
+        assert add_type("S2#7") and len({*Marks(col).of_unknown([]).values()}) == 4
+
     @pytest.mark.parametrize(
         ("tab", "made_for", "expected"),
         [

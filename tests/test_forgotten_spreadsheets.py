@@ -883,6 +883,64 @@ def test_a_note_in_the_deck_of_another_one(col, sheet, connect, tmp_path):
     assert sheet.sync(*FIRST[1:]).unchanged == 4
 
 
+class TestACopyOfIt:
+    """
+    This year's spreadsheet is a copy of the first one, with another title. More and more of
+    its rows are marked for sync.
+    """
+
+    @pytest.fixture
+    def copy(self, sheet, connect):
+        sheet.forget()
+        copy = connect("COPY", "Biology 2026")
+        assert copy.sync(*FIRST[:2]).created == 2
+        return copy
+
+    def test_rows_were_added_since(self, col, copy, tmp_path):
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        assert copy.sync(*FIRST).created == 3
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: they counted as copies of the forgotten notes, so the message did not
+        # tell that they were deleted.
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 3)
+        assert notes_in(col) == studied(FIRST, 1)
+        assert copy.sync(*FIRST).created == 3
+
+    def test_it_was_disconnected_then(self, col, copy, connect, study, tmp_path):
+        """So the next synchronization does not create the notes again."""
+        cm.disconnect_deck(copy.url)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        copy = connect("COPY", "Biology 2026")
+        assert copy.sync(*FIRST).created == 3
+        for note in copy.notes().values():
+            study(note, reviews=9)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: the new ones were deleted.
+        assert (restored.kept_cards, restored.deleted_cards) == (3, 0)
+        now = [*studied(FIRST[:2], 0), *studied(FIRST[2:], 9)]
+        assert notes_in(col, copy.info["local_deck_name"]) == now
+        assert notes_in(col) == studied(FIRST, 1)
+
+    def test_the_user_moved_new_ones(self, col, copy, study, tmp_path):
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        copy.sync(*FIRST)
+        moved = [copy.notes()[f"Ana_{i}"] for i in (3, 4, 5)]
+        for note in moved:
+            study(note, reviews=9)
+            col.set_deck(note.card_ids(), col.decks.id("Sheets2Anki::Exam"))
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: they were deleted.
+        assert (restored.kept_cards, restored.deleted_cards) == (3, 0)
+        assert notes_in(col, "Sheets2Anki::Exam") == studied(FIRST[2:], 9)
+        assert copy.sync(*FIRST).unchanged == 5
+
+
 class TestTheirOwnNotes:
     """Version 3.0.3 also lost track of the note types of connected spreadsheets."""
 

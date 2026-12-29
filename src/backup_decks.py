@@ -42,6 +42,7 @@ from .decks import relink_local_decks
 from .later_notes import LaterNotes
 from .note_sync import FEW_NOTES
 from .note_type_marks import Mark
+from .note_type_marks import Marks
 from .note_type_marks import remove_later_marks
 from .note_types import added_card_types
 from .note_types import known_students
@@ -102,7 +103,7 @@ def export_decks(col: Any, tabs: Container[str], path: Path) -> bool:
 
     known = _cards_by_id(col, _prefixes(get_meta()))
     card_ids = _covered_cards(col, _decks_of(col, tabs))
-    card_ids.update(card_id for card_id, card in known.items() if card.certain_tab)
+    card_ids.update(i for i, card in known.items() if card.certain_tab in tabs)
     if not card_ids:
         return False
     col.export_anki_package(
@@ -123,7 +124,9 @@ def export_decks(col: Any, tabs: Container[str], path: Path) -> bool:
 class _Origin(NamedTuple):
     """What the add-on made a card from."""
 
-    tab: str | None  # None if it is not known
+    # None if it is not known. If only the mark of the note type tells that it is from none
+    # of those in the settings, this is no key of a tab (see ``Marks.of_unknown``).
+    tab: str | None
     key: str  # of the note
     number: int | str  # of the cloze, or the name of a card type that the user added
 
@@ -159,15 +162,17 @@ class _Card(NamedTuple):
 
 
 class _KnownTabs:
-    """What the settings tell about the tabs that the cards are from."""
+    """What the settings and the marks tell about the tabs that the cards are from."""
 
     def __init__(self, col: Any) -> None:
+        tabs = decks_by_tab(get_meta())
+        self._others = Marks(col).of_unknown(tabs)
         self._decks = deck_owners(col, in_use=True)
         self._unclear: dict[str, set[int]] = {}
         self._examined: dict[str, set[str]] = {}
         self._of_type: dict[int, set[str]] = defaultdict(set)
         self.foreign_notes: set[int] = set()
-        for tab, info in decks_by_tab(get_meta()).items():
+        for tab, info in tabs.items():
             self._unclear[tab] = unclear_notes(info)
             self._examined[tab] = info["unclear_notes"].keys() - {ANY_NOTE_TYPE}
             self.foreign_notes |= foreign_notes(info)
@@ -184,6 +189,8 @@ class _KnownTabs:
         Returns the tab a card is from, if it is known, and whether that is certain: version
         3.0.3 forgot spreadsheets, and gave their decks and note types to others.
         """
+        if other := self._others.get(note_type_id):
+            return other, True
         tabs, tab = self._of_type[note_type_id], self._decks.get(deck_id)
         is_certain = tab in tabs
         if tabs and not is_certain:
@@ -694,10 +701,20 @@ def _new_cards(
 
 
 def _notes_of_other_tabs(
-    cards: dict[int, _Card], tabs: Container[str]
+    cards: dict[int, _Card], tabs: Container[str], known_tabs: Container[str]
 ) -> dict[str, int]:
-    """Returns the notes that are from other tabs than these for certain, by guid."""
-    known = (card for card in cards.values() if card.certain_tab or card.is_foreign)
+    """
+    Returns the notes that are from other tabs than these for certain, by guid.
+
+    Args:
+        known_tabs: Those in the settings. If only a mark tells that a note is from another
+            one, the backup may have the same note, and not know it either.
+    """
+    known = (
+        card
+        for card in cards.values()
+        if card.certain_tab in known_tabs or card.is_foreign
+    )
     of_these = {card.note_id for card in cards.values() if card.origin.tab in tabs}
     others = (card for card in known if card.note_id not in of_these)
     return {card.guid: card.note_id for card in others}
@@ -767,7 +784,7 @@ def _plan(
         later_cards=later_cards,
         new_cards=_new_cards(present, stored, names, cards, later_cards, created),
         prefixes=prefixes,
-        later_notes=_notes_of_other_tabs(cards, tabs),
+        later_notes=_notes_of_other_tabs(cards, tabs, now),
         look_alikes=_look_alikes(col, local_decks, cards, stored),
     )
 
@@ -943,7 +960,7 @@ def _find_foreign_notes(
     meta = get_meta()
     tabs = decks_by_tab(meta)
     for (tab, *_), cards in _doubtful_cards(col, plan, stored, others).items():
-        if not _are_from(plan, tab, cards):
+        if tab in tabs and not _are_from(plan, tab, cards):
             add_foreign_notes(tabs[tab], (card.note_id for card in cards))
     save_meta(meta)
 
@@ -1027,11 +1044,11 @@ def _tabs_to_keep(
         others: The cards that existed before the import.
         now: See ``_cards_by_id``.
     """
-    owners = deck_owners(col)
+    owners, known = deck_owners(col), decks_by_tab(get_meta())
     imported = [card for card_id, card in now.items() if card_id not in others]
     unclear = defaultdict(list)
     for card in imported:
-        if card.origin.tab is None and card.deck_id in owners:
+        if card.origin.tab not in known and card.deck_id in owners:
             unclear[owners[card.deck_id]].append(card)
     # If a tab in the backup has no notes now, nothing would be lost, and those in the
     # backup may be its own after all. The next synchronization will tell.
@@ -1039,7 +1056,11 @@ def _tabs_to_keep(
     return {
         tab
         for tab, cards in unclear.items()
-        if tab not in plan.tabs or (tab in certain and not _are_from(plan, tab, cards))
+        if tab not in plan.tabs
+        or (
+            tab in certain
+            and not _are_from(plan, tab, (c for c in cards if c.origin.tab is None))
+        )
     }
 
 
@@ -1146,9 +1167,10 @@ def _missing_cards(
             tabs[card.content, card.answer].add(card.origin.tab)
 
     def is_copy(card: _Card) -> bool:
-        # Two spreadsheets may have the same row.
+        # Two spreadsheets may have the same row. If it is known which one the card is from,
+        # one in the backup that may be from any proves nothing.
         tab, found = card.origin.tab, tabs[card.content, card.answer]
-        return any(tab is None or other in (tab, None) for other in found)
+        return tab in found if tab else bool(found)
 
     return missing - {i for i in missing & plan.later_cards if is_copy(plan.known[i])}
 

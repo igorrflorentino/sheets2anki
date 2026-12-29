@@ -437,6 +437,9 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
 - All other cards that are not in the backup stay: those of the user, with the copies they
   changed and the card types they added, those of students that the backup turns off, and
   those that a backup of an older version left out. The user is told how many there are, too.
+  So do those of a spreadsheet that the settings do not know, for example because it was
+  connected on another computer: it may be a copy with the same rows, but the marks of its
+  note types tell that it is another one (`Marks.of_unknown()`).
 - Notes that are only in other decks of the user keep their content, tags and history, even if
   the backup has them. Anki would replace their content, too. If they do not exist any more,
   they come back.

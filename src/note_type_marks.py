@@ -122,6 +122,20 @@ class Marks:
         """Returns those that were made for another tab, or another spreadsheet."""
         return self._marked - self.of(tab).keys() - self.in_doubt(tab).keys()
 
+    def of_unknown(self, tabs: Iterable[str]) -> dict[int, str]:
+        """
+        Returns the note types that certainly were made for none of these tabs, each with
+        something that stands for its own tab. It only tells these tabs apart: the key of a
+        tab is not in the marks.
+        """
+        known = {i for tab in tabs for i in (*self.of(tab), *self.in_doubt(tab))}
+        return {
+            note_type_id: f"{spreadsheet}#{mark.gid}"
+            for spreadsheet, marks in self._by_spreadsheet.items()
+            for note_type_id, mark in marks.items()
+            if note_type_id not in known
+        }
+
     def named(self, tab: str, note_type_ids: Container[int]) -> str:
         """
         Returns the key of a tab with its gid, if only the marks of its note types tell that:
