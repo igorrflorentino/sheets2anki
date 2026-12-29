@@ -586,22 +586,23 @@ class TestFullRestore:
         assert not folder.exists()
 
     @pytest.mark.parametrize(
-        "step",
+        ("step", "has_begun"),
         [
-            "import_next_to",
-            "restore_meta",
-            "relink_local_decks",
-            "generate_missing_cards",
+            ("restore_meta", False),
+            ("import_next_to", True),
+            ("relink_local_decks", True),
+            ("generate_missing_cards", True),
         ],
     )
     def test_a_failure_half_way_changes_nothing(
-        self, col, deck, study, tmp_path, monkeypatch, step
+        self, col, deck, study, tmp_path, monkeypatch, step, has_begun
     ):
         path = tmp_path / "b.zip"
         bs.create_backup(path, with_deck=True)
         study(deck.notes()["Ana_1"], interval=77)
         cm.set_timer_position("hidden")
         before, meta = state(col), cm.get_meta()
+        last_step = col.undo_status().undo
 
         def fail(*_, **__):
             raise RuntimeError("something went wrong")
@@ -614,9 +615,40 @@ class TestFullRestore:
         assert state(col) == before
         assert cm.get_meta() == meta
         # Regression: these steps were undone already, and redoing them deleted all.
-        assert not col.undo_status().undo
+        assert col.undo_status().undo == ("" if has_begun else last_step)
         assert not col.undo_status().redo
         assert deck.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana")).unchanged == 2
+
+    @pytest.mark.parametrize(
+        ("failing", "is_restored"),
+        [(1, False), (2, True)],
+        ids=["with the decks", "at the end"],
+    )
+    def test_the_undo_history_cannot_be_dropped(
+        self, col, deck, study, tmp_path, monkeypatch, failing, is_restored
+    ):
+        path = tmp_path / "b.zip"
+        bs.create_backup(path, with_deck=True)
+        restored = state(col), cm.get_timer_position()
+        study(deck.notes()["Ana_1"], interval=77)
+        cm.set_timer_position("hidden")
+        changed = state(col), cm.get_timer_position()
+        forget, calls = anki_ops.forget_undo_history, itertools.count(1)
+
+        def fail_once(col):
+            if next(calls) == failing:
+                raise RuntimeError("something went wrong")
+            forget(col)
+
+        monkeypatch.setattr(anki_ops, "forget_undo_history", fail_once)
+        # Regression: afterwards, the decks were restored, but not the settings. Or both
+        # were, but the restore seemed to have failed.
+        fails = pytest.raises(RuntimeError)
+        with contextlib.nullcontext() if is_restored else fails:
+            bs.restore_backup(path)
+
+        now = state(col), cm.get_timer_position()
+        assert now == (restored if is_restored else changed)
 
     @pytest.mark.parametrize("restore", [bs.restore_backup, bs.restore_settings])
     def test_the_disk_becomes_full(self, col, deck, tmp_path, monkeypatch, restore):

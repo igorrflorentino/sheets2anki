@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,11 @@ KINDS = (AUTO, MANUAL, SAFETY)
 _PREFIX = "sheets2anki_backup_"
 
 
+# On Windows, a file stays as long as another program reads it, such as a virus scanner.
+# Then the folder is not removed, but a backup or a restore has succeeded all the same.
+_temporary_folder = partial(tempfile.TemporaryDirectory, ignore_cleanup_errors=True)
+
+
 def _log(message: str) -> None:
     add_debug_message(message, "BACKUP")
 
@@ -135,7 +141,7 @@ def create_backup(path: str | Path, with_deck: bool) -> bool:
     meta = get_meta()
     target = Path(path)
     unfinished = target.with_suffix(".tmp")
-    with tempfile.TemporaryDirectory() as folder:
+    with _temporary_folder() as folder:
         deck_path = Path(folder) / DECK_FILE
         has_deck = with_deck and export_decks(col, decks_by_tab(meta), deck_path)
         info = {
@@ -313,7 +319,7 @@ def _correct_deck_names(settings: dict[str, Any], path: str | Path) -> None:
 
 def _deck_names(path: str | Path) -> dict[int | None, str]:
     """Returns the names of the decks in a backup of an older version, by id."""
-    with tempfile.TemporaryDirectory() as folder:
+    with _temporary_folder() as folder:
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
         with zipfile.ZipFile(package) as archive:
@@ -538,7 +544,7 @@ def restore_backup(path: str | Path) -> Restored:
     marks = Marks(col)
     left_tabs = {tab for tab in decks_by_tab(settings) if not marks.of(tab)}
     known_tabs = decks_by_tab(before).keys() | left_tabs
-    with tempfile.TemporaryDirectory() as folder, undone_on_failure():
+    with _temporary_folder() as folder, undone_on_failure():
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
         stored, safety_backup = _prepare(col, contents, with_deck=True)
@@ -547,5 +553,8 @@ def restore_backup(path: str | Path) -> Restored:
         )
     _log(f"Backup restored from {path}: {replaced}")
     restored = _finish(col, settings, _tabs(before), Restored(safety_backup, *replaced))
-    anki_ops.forget_undo_history(col)
+    # Only the last changes of the card templates are left there. The next synchronization
+    # would make them again.
+    with contextlib.suppress(Exception):
+        anki_ops.forget_undo_history(col)
     return restored

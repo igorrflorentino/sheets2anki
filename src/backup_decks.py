@@ -835,6 +835,8 @@ def _replace_everything(
     deleted = _check_what_is_missing(col, plan, others, imported, marks, kept)
     generate_missing_cards(col, imported)
     anki_ops.force_one_way_sync_if_restored(col)
+    # "Undo" would only bring back the decks, without the settings they belong to.
+    anki_ops.forget_undo_history(col)
     return deleted
 
 
@@ -1296,7 +1298,12 @@ class Replaced(NamedTuple):
 def _in_transaction(col: Any, change: Callable[[], int]) -> int:
     """Undoes what a function changed in the collection if it raises something."""
     results: list[int] = []
-    col.db.transact(lambda: results.append(change()))
+    try:
+        col.db.transact(lambda: results.append(change()))
+    except BaseException:
+        # Anki would still offer to undo the steps, or to do them again.
+        anki_ops.forget_undo_history(col)
+        raise
     return results[0]
 
 
@@ -1357,6 +1364,3 @@ def replace_decks(
         restore_meta(present)
         stored = with_other_tab(stored, e.old, e.new)
         return replace_decks(col, stored, known_tabs, marks, created, package)
-    finally:
-        # "Undo" would only bring back the decks, without the settings they belong to.
-        anki_ops.forget_undo_history(col)

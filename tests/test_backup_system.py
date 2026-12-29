@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import tempfile
 import time
 import zipfile
 from datetime import datetime
@@ -59,6 +60,49 @@ class TestCreating:
     def test_there_may_be_no_decks_yet(self, col, tmp_path):
         assert bs.create_backup(tmp_path / "b.zip", with_deck=True) is False
         assert not bs.read_backup(tmp_path / "b.zip").has_deck
+
+    @pytest.fixture
+    def locked(self, tmp_path, monkeypatch):
+        """
+        The folder for temporary files. Another program reads the decks there, such as a
+        virus scanner. On Windows, nobody can delete them then.
+        """
+        folder = tmp_path / "temporary"
+        folder.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(folder))
+        delete = os.unlink
+
+        def delete_others(path, **options):
+            if Path(path).name == bs.DECK_FILE:
+                raise PermissionError(32, "used by another process", path)
+            delete(path, **options)
+
+        monkeypatch.setattr(os, "unlink", delete_others)
+        return folder
+
+    def test_another_program_reads_the_decks(self, col, deck, study, tmp_path, locked):
+        path = tmp_path / "b.zip"
+
+        assert bs.create_backup(path, with_deck=True)
+        before = state(col)
+        study(deck.notes()["Ana_1"], interval=77)
+        # Regression: this seemed to fail, although everything was restored.
+        bs.restore_backup(path)
+
+        assert state(col) == before
+        # The backup, the safety backup, and what was restored
+        assert len([*locked.rglob(bs.DECK_FILE)]) == 3
+
+    def test_another_program_reads_the_decks_of_an_old_backup(
+        self, col, deck, tmp_path, locked
+    ):
+        col.decks.rename(deck.deck_id, "Sheets2Anki::Renamed")
+        old_backup(col, tmp_path / "old.zip")
+
+        [info] = bs.read_backup(tmp_path / "old.zip").settings["decks"].values()
+
+        assert info["local_deck_name"] == "Sheets2Anki::Renamed"
+        assert len([*locked.rglob(bs.DECK_FILE)]) == 1
 
     @pytest.mark.parametrize("disconnected", [False, True])
     def test_a_deck_in_one_of_two_profiles(
