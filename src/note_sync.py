@@ -248,7 +248,6 @@ class NoteSync:
         wanted = self._wanted_notes()
         if not wanted:
             self._report_unknown_students()
-        self.synced_students = {note.student for note in wanted.values()}
         self._recognize_restored_notes()
         self._kept = self._kept_beside_rows(wanted)
         self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
@@ -257,6 +256,7 @@ class NoteSync:
         if not self._may_replace(existing, doomed):
             return self.stats
         self.note_types.save()
+        self.synced_students = {note.student for note in wanted.values()}
         for done, note in enumerate(wanted.values(), 1):
             self._apply(note, next(iter(existing.get(note.key, ())), None))
             self.progress(done, len(wanted))

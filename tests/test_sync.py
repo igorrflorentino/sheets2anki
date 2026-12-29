@@ -585,6 +585,8 @@ class TestOtherQuestions:
         assert report.total_stats.updated == (12 if reply else 0)
         assert len(report.deck_results[0].stats.warnings) == (not reply)
         assert report.is_complete
+        [history] = cm.get_global_student_config()["sync_history"].values()
+        assert history["total_syncs"] == (2 if reply else 1)
 
     def test_the_rows_were_numbered_again(self, deck, publish, asked):
         publish("SHEET1", *[(str(n), f"q{n - 1}", "a") for n in range(13)])
