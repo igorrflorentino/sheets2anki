@@ -686,24 +686,25 @@ class NoteSync:
         new note. To say that once is enough: in the first synchronization of the tab, or when
         the new note is created.
         """
-        if not self._tagged:
+        rows: dict[tuple[str, str], list[WantedNote]] = {}
+        for key, row in wanted.items() if self._tagged else ():
+            if self._is_first or key not in existing:
+                rows.setdefault(row.content, []).append(row)
+        if not rows:
             return
         types = self.note_types
         ours = anki_ops.note_ids_of_types(
             self.col, types.exclusive | types.of_other_tabs
         )
         in_use = {note.id for notes in existing.values() for note in notes}
-        kept = self._tagged.intersection(ours) - types.unclear_notes - in_use
-        rows: dict[tuple[str, str], list[WantedNote]] = {}
-        for key, row in wanted.items():
-            if self._is_first or key not in existing:
-                rows.setdefault(row.content, []).append(row)
         left_behind = set()
-        for note in map(self.col.get_note, kept):
-            key, reviews = self._key_of(note), _reviews_of(note)
+        for note_id in self._tagged.intersection(ours) - types.unclear_notes - in_use:
+            note = self.col.get_note(note_id)
+            key = self._key_of(note)
             for row in rows.get(_content_of(note), ()):
                 present = existing.get(row.key, ())
-                if row.is_like(key) and reviews > sum(map(_reviews_of, present)):
+                more = _reviews_of(note) - sum(map(_reviews_of, present))
+                if more > 0 and row.is_like(key):
                     left_behind.add(key)
         if left_behind:
             self.stats.warnings.append(
