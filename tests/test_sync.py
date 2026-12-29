@@ -612,7 +612,7 @@ class TestOtherQuestions:
 
         assert len(asked) == (2 if reply else 1)
         assert "Is This the Right Tab?" in asked[0]
-        assert "has none of the 12 notes in 'Sheets2Anki::Biology' any more" in asked[0]
+        assert "has almost none of the 12 notes in 'Sheets2Anki::Biology'" in asked[0]
         assert "another tab is the first one now, change nothing" in asked[0]
         assert "[SYNCHRONIZE ANYWAY]" in asked[0]
         total = report.total_stats

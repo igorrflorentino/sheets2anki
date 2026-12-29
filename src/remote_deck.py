@@ -183,6 +183,15 @@ class RemoteDeck:
             return 10 * known < len(matches)
         return count > 2 and not known and not is_right_tab
 
+    def has_other_rows_than(self, notes: Iterable[tuple[str, ...]]) -> bool:
+        """
+        Checks whether the rows of some notes were replaced, given their ID and QUESTION:
+        fewer than one of ten questions is left, and there are other rows.
+        """
+        matches = self._matches(notes)
+        left = [question for (_, question), is_left in matches.items() if is_left]
+        return 10 * len(left) < len(matches) and len({*left}) < len(self._questions)
+
     def has_other_questions(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
         Checks whether notes come from another tab, given their ID and QUESTION: fewer than

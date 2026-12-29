@@ -331,17 +331,20 @@ history:
     note have another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the
     first one now, and the link does not name any. If it does not, 3 questions are enough,
     provided that none of them is left.
-  - Nothing of more than 2 notes is in the spreadsheet any more, and the link names no tab
-    (`NoteSync._are_all_gone()`). If it does, the user has replaced all rows, and is only
+  - More than 2 notes are about to be deleted, fewer than a tenth of all questions is still
+    there, but there are other rows, and the link names no tab
+    (`NoteSync._has_other_rows()`). If it does, the user has replaced the rows, and is only
     asked before the old notes are deleted.
 
   Some notes stay as they are although no row asks for them: the user has moved them to
   another deck, or their row lost the name of the student. They may be outdated for long, so
-  they only count here if no other note has the question of its row.
-- If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes and
-  more than 2, the add-on asks first (`note_sync.is_mass_deletion()`). After a "no", it asks
-  before every deletion in this deck until there is nothing left to delete. This is stored
-  as `deletion_declined`.
+  they only count here if no other note has the question of its row. And if notes are where
+  the add-on puts them, but in another deck, another computer may have made them for another
+  tab. So they do not vouch for the notes in this deck.
+- If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes and more
+  than 2, the add-on asks first (`note_sync.is_mass_deletion()`). Those that the user moved to
+  other decks do not count for this. After a "no", it asks before every deletion in this deck
+  until there is nothing left to delete. This is stored as `deletion_declined`.
 - **The notes that the user kept get the tag `sheets2anki::kept`** (`KEPT_TAG`). It is in the
   collection, so other computers ask before they delete them, too, and so does this one if its
   settings are lost. New rows often get the number of a deleted one. So a row that has the ID

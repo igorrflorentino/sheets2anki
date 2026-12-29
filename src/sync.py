@@ -121,9 +121,9 @@ _REPLACEMENTS = {
     ),
     OTHER_ROWS: _Question(
         "Is This the Right Tab?",
-        "The spreadsheet has none of the {count} notes in '{deck}' any more. All of its "
-        "rows are new.\n\nSynchronize anyway?",
-        "This is right if you replaced all rows on purpose. You are asked about the old "
+        "The spreadsheet has almost none of the {count} notes in '{deck}' any more, but "
+        "other rows.\n\nSynchronize anyway?",
+        "This is right if you replaced the rows on purpose. You are asked about the old "
         "notes in the next step.\n\n" + _ANOTHER_TAB.format("change nothing"),
         "SYNCHRONIZE ANYWAY",
         "CHANGE NOTHING",

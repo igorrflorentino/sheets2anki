@@ -20,14 +20,19 @@ from src.note_sync import is_mass_deletion
 from src.note_sync import split_key
 from src.note_type_marks import Marks
 from src.note_type_marks import move_marks
+from src.note_type_marks import put_mark
 from tests.conftest import FULL
 from tests.conftest import counts
 
 pytestmark = pytest.mark.integration
 
 
+def kind_of_type(col, note_type_id):
+    return col.models.get(note_type_id)["name"].rsplit(" - ", 1)[1]
+
+
 def kind_of(note):
-    return note.note_type()["name"].rsplit(" - ", 1)[1]
+    return kind_of_type(note.col, note.mid)
 
 
 def deck_names(col, note):
@@ -882,6 +887,31 @@ class TestMassDeletion:
         assert asked == [("Sheets2Anki::Biology", 15, 20, [])]
         assert counts(stats) == {"created": 5, "deleted": 15, "unchanged": 5}
 
+    @pytest.mark.parametrize(
+        ("others", "change", "total"), [(29, "moved", 12), (28, "copied", 40)]
+    )
+    def test_other_notes_do_not_hide_it(self, col, deck, others, change, total):
+        """Those of the rows that are still there are not in danger."""
+        rows = self.rows(0, others + 12)
+        deck.sync(*rows)
+        notes = [deck.notes()[f"Ana_{number}"] for number in range(others)]
+        if change == "moved":
+            cards = [card_id for note in notes for card_id in note.card_ids()]
+            col.set_deck(cards, col.decks.id("Mine"))
+        else:
+            for note in notes:
+                copy_of_note = col.new_note(note.note_type())
+                copy_of_note.fields = note.fields
+                col.add_note(copy_of_note, note.cards()[0].did)
+        asked = []
+
+        # Regression: with all of these, twelve notes were less than 30 %. So they were
+        # deleted without a question, although the deck has fewer rows, or no other notes.
+        stats = deck.sync(*rows[:others], confirm_deletion=lambda *a: asked.append(a))
+
+        assert asked == [("Sheets2Anki::Biology", 12, total, [])]
+        assert counts(stats) == {"unchanged": others}
+
     def test_a_refusal_is_remembered(self, connect, deck):
         # Regression: after a refusal, the notes of the new rows counted too. The old ones
         # were a small part then, and the next sync deleted them without a question.
@@ -1365,9 +1395,11 @@ class TestOtherQuestions:
         [(2, 0, False), (1, 1, False), (1, 2, True), (0, 1, True)],
     )
     def test_most_rows_were_deleted(
-        self, deck, confirm, unchanged, corrected, is_asked
+        self, connect, students, confirm, unchanged, corrected, is_asked
     ):
         """There is another question about these."""
+        students("Ana")
+        deck = connect(gid="0")
         rows = self.rows("q", range(40))
         deck.sync(*rows)
         new = self.rows("new", range(unchanged, unchanged + corrected))
@@ -1380,6 +1412,34 @@ class TestOtherQuestions:
             "Nothing in this" if is_asked else f"no longer contains {gone} of 40 notes"
         )
         assert text in stats.warnings[0]
+
+    @pytest.mark.parametrize(
+        ("gid", "left", "new", "is_asked"),
+        [
+            (None, 1, 1, True),
+            (None, 3, 12, True),
+            (None, 4, 12, False),
+            (None, 3, 0, False),
+            ("0", 1, 12, False),
+        ],
+    )
+    def test_a_few_rows_are_in_both_tabs(
+        self, col, connect, students, confirm, gid, left, new, is_asked
+    ):
+        """Each tab begins with an example, and the link may lead to another one now."""
+        students("Ana")
+        deck = connect(gid=gid)
+        rows = self.rows("q", range(31))
+        deck.sync(*rows)
+        before = self.everything(col)
+        others = self.rows("new", range(40, 40 + new))
+
+        # Regression: the user was only asked if there were none.
+        stats = deck.sync(*rows[:left], *others, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 31, OTHER_ROWS)] * is_asked
+        assert (self.everything(col) == before) == is_asked
+        assert counts(stats).get("created", 0) == (0 if is_asked else new)
 
     @pytest.fixture
     def sync_new_rows(self, confirm):
@@ -1411,7 +1471,7 @@ class TestOtherQuestions:
 
         assert (changes, refused) == ({}, [])
         assert confirm == [(self.DECK, 12, OTHER_ROWS)]
-        assert "has none of the 12 notes any more. Nothing in this deck was" in warning
+        assert "almost none of the 12 notes any more. Nothing in this deck" in warning
         assert self.everything(col) == before
         confirm.reply = True
         assert sync_new_rows(deck)[:2] == ({"created": 12}, [12])
@@ -1465,14 +1525,58 @@ class TestOtherQuestions:
     def test_all_rows_are_for_another_student(
         self, deck, students, confirm, sync_new_rows
     ):
-        """No row asks for a note any more, but one still has the question of one."""
+        """No row asks for a note any more, but two still have the questions of some."""
         students("Ana", "Bia", auto_remove_disabled_students=True)
         deck.sync(*self.rows("old"))
 
-        changes, refused, _ = sync_new_rows(deck, *self.rows("old", [1], "Bia"))
+        changes, refused, _ = sync_new_rows(deck, *self.rows("old", [1, 2], "Bia"))
 
-        assert (changes, refused) == ({"created": 13}, [12])
+        assert (changes, refused) == ({"created": 14}, [12])
         assert not confirm
+
+    @pytest.fixture
+    def made_elsewhere(self, col, connect):
+        """
+        Makes notes as if another computer had added the spreadsheet: they are in a deck of
+        their own, and their note types have the same marks.
+        """
+
+        def make(*rows):
+            other = connect("OTHER", "Another title")
+            other.sync(*rows)
+            note_types = map(int, other.info["note_types"])
+            config_manager.forget_deck(config_manager.disconnect_deck(other.url))
+            for note_type_id in note_types:
+                kind = kind_of_type(col, note_type_id)
+                put_mark(col, note_type_id, "SHEET1#", "Ana", kind)
+            return col.find_cards('"deck:Sheets2Anki::Another title"')
+
+        return make
+
+    @pytest.mark.parametrize("is_moved", [False, True])
+    @pytest.mark.parametrize(("start", "reason"), [(1, OTHER_QUESTIONS), (31, None)])
+    def test_notes_that_another_computer_made(
+        self, col, deck, confirm, made_elsewhere, is_moved, start, reason
+    ):
+        """
+        The user has added another tab there, with the link of the button "Share", too. It
+        is the first one now.
+        """
+        deck.sync(*self.rows("old"))
+        new = self.rows("new", range(start, start + 32))
+        cards = made_elsewhere(*(new[12:] if reason else new[:16]))
+        if is_moved:
+            col.set_deck(cards, col.decks.id("Mine"))
+        before = self.everything(col)
+
+        # Regression: they have the questions of most rows. So nothing was asked, and the
+        # notes in this deck got other questions, or were deleted.
+        stats = deck.sync(*new, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, reason or OTHER_ROWS)] * (not is_moved)
+        assert (self.everything(col) == before) == (not is_moved)
+        # But those that the user moved there tell that it is the right tab.
+        assert bool(counts(stats)) == is_moved
 
     def test_the_warnings_after_a_refusal(self, deck, confirm):
         """What would happen to the notes does not matter then."""
