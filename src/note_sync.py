@@ -309,7 +309,7 @@ class NoteSync:
         if outdated and self.remote.valid_note_lines == 0:
             self._report_empty_sheet(len(outdated))
         else:
-            self._remove(doomed, moved, len(outdated) + in_use)
+            self._remove(wanted, doomed, moved, len(outdated) + in_use)
         self.note_types.mark()
         update_deck_info(self._deck_key, note_types_checked=True)
         return self.stats
@@ -949,20 +949,34 @@ class NoteSync:
 
     # -- creating and updating ------------------------------------------------
 
-    def _with_other_questions(
+    def _renumbered(
         self,
         wanted: Mapping[str, WantedNote],
         in_rows: list[KeyedNote],
-        others: Iterable[Any],
-    ) -> tuple[int, str] | None:
+        outdated: list[KeyedNote],
+    ) -> int:
         """
-        Finds out whether the reviews of many notes would end up with other questions. That
-        is the case if one of these is true:
+        Counts the notes whose questions have other IDs now, because the user has numbered the
+        rows again. If that does not matter now, returns 0 (see ``RemoteDeck.renumbered``).
 
-        - Their questions have other IDs now: the user has numbered the rows again.
-        - Almost no question in the deck is in the spreadsheet any more, and most rows that
-          have a note have another one. The link of the button "Share" leads to the first
-          tab, which may be another one now.
+        Args:
+            in_rows: The notes that a row asks for.
+            outdated: All notes that no row asks for.
+        """
+        return self.remote.renumbered(
+            _keyed_questions(in_rows),
+            _keyed_questions(_without_kept(outdated)),
+            ((note.student, note.question) for note in wanted.values()),
+        )
+
+    def _with_other_questions(
+        self, in_rows: list[KeyedNote], others: Iterable[Any]
+    ) -> int:
+        """
+        Counts the notes whose reviews would end up with other questions, if these are almost
+        all: almost no question in the deck is in the spreadsheet any more, and most rows that
+        have a note have another one. The link of the button "Share" leads to the first tab,
+        which may be another one now.
 
         If rows are only gone, ``_may_delete`` asks. Notes that the user wanted to keep then
         do not count here.
@@ -970,24 +984,15 @@ class NoteSync:
         Args:
             in_rows: The notes that a row asks for.
             others: Notes that no row asks for, with the key first.
-
-        Returns:
-            The number of notes and the reason, or None if nothing of that is true.
         """
         rows = _keyed_questions(in_rows)
         questions = rows + _keyed_questions(_without_kept(others))
-        by_student: dict[str, set[str]] = {}
-        for note in wanted.values():
-            question = note.row.get(cols.question, "")
-            by_student.setdefault(note.student, set()).add(question)
-        if renumbered := self.remote.renumbered(questions, by_student):
-            return len(renumbered), OTHER_IDS
         is_other_tab = (
             bool(rows)
             and not self.remote.is_source_of(rows)
             and self.remote.is_unrelated_to(questions, self._names_tab)
         )
-        return (len(questions), OTHER_QUESTIONS) if is_other_tab else None
+        return len(questions) if is_other_tab else 0
 
     def _has_other_rows(
         self,
@@ -1025,7 +1030,7 @@ class NoteSync:
     ) -> tuple[int, str] | None:
         """
         Finds out whether many reviews would end up with other questions, or get lost (see
-        ``_with_other_questions`` and ``_has_other_rows``).
+        ``_renumbered``, ``_with_other_questions`` and ``_has_other_rows``).
 
         Args:
             in_rows: The notes that a row asks for.
@@ -1034,15 +1039,18 @@ class NoteSync:
         Returns:
             The number of notes and the reason, or None.
         """
-        replaced = self._with_other_questions(wanted, in_rows, doomed)
-        rows = _keyed_questions(in_rows)
-        if not replaced and wanted and not self.remote.known(rows):
+        if count := self._renumbered(wanted, in_rows, outdated):
+            return count, OTHER_IDS
+        count = self._with_other_questions(in_rows, doomed)
+        if not (count or self.remote.known(_keyed_questions(in_rows))):
             # These may be outdated for long. So they only count if no other note tells that
             # this is still the same tab.
-            replaced = self._with_other_questions(wanted, in_rows, outdated)
-        if not replaced and self._has_other_rows(in_rows, doomed, outdated):
+            count = self._with_other_questions(in_rows, outdated)
+        if count:
+            return count, OTHER_QUESTIONS
+        if self._has_other_rows(in_rows, doomed, outdated):
             return len(in_rows) + len(_without_kept(doomed)), OTHER_ROWS
-        return replaced
+        return None
 
     def _may_replace(
         self,
@@ -1248,7 +1256,11 @@ class NoteSync:
         return doomed
 
     def _remove(
-        self, doomed: list[DoomedNote], moved: list[KeyedNote], total: int
+        self,
+        wanted: Mapping[str, WantedNote],
+        doomed: list[DoomedNote],
+        moved: list[KeyedNote],
+        total: int,
     ) -> None:
         """
         Deletes notes, if the user agrees. Those that stay although their row is gone get a
@@ -1265,8 +1277,10 @@ class NoteSync:
             if parts and reason == DISABLED_STUDENT
         }
         note_ids = [note.id for _, note, *_ in doomed]
-        is_risky = is_mass_deletion(len(doomed), total) or self._is_doubtful(
-            [(key, note) for key, note, *_ in doomed]
+        is_risky = (
+            is_mass_deletion(len(doomed), total)
+            or self._is_doubtful([(key, note) for key, note, *_ in doomed])
+            or self._have_other_ids(wanted, doomed)
         )
         if self._may_delete(len(doomed), total, sorted(disabled), is_risky):
             anki_ops.remove_notes_from_decks(self.col, note_ids, self._area)
@@ -1329,6 +1343,25 @@ class NoteSync:
             note.mid not in self._examined_types or note.has_tag(cols.KEPT_TAG)
             for _, note in doomed
         )
+
+    def _have_other_ids(
+        self, wanted: Mapping[str, WantedNote], doomed: list[DoomedNote]
+    ) -> bool:
+        """
+        Checks whether the questions of notes without a row are still in the spreadsheet, but
+        only in rows that lead to no note, because they are not marked for synchronization, or
+        for a student who is not enabled. The user may have given these other IDs. Without
+        that, the notes would have stayed.
+        """
+        questions = {
+            comparable(_question_of(note))
+            for _, note, reason, _ in doomed
+            if reason == OBSOLETE
+        }
+        questions &= self.remote.questions
+        if len(questions) >= FEW_NOTES:
+            questions -= {comparable(note.question) for note in wanted.values()}
+        return len(questions) >= FEW_NOTES
 
     def _may_delete(
         self, count: int, total: int, disabled: list[str], is_risky: bool

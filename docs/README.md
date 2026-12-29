@@ -329,16 +329,19 @@ history:
   ends up with other ones, and if the answer is "no", nothing in the deck changes
   (`NoteSync._may_replace()`). There are three cases:
   - At least 3 questions only have other IDs now (`RemoteDeck.renumbered()`): the user has
-    numbered the rows again, for example after they inserted one in the middle. Rows of other
-    students do not count, nor do those that are not synchronized.
-  - Of at least 10 questions, fewer than a tenth are still there, and most rows that have a
-    note have another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the
-    first one now, and the link does not name any. If it does not, 3 questions are enough,
-    provided that none of them is left.
-  - More than 2 notes are about to be deleted, fewer than a tenth of all questions is still
-    there, but there are other rows, and the link names no tab
-    (`NoteSync._has_other_rows()`). If it does, the user has replaced the rows, and is only
-    asked before the old notes are deleted.
+    numbered the rows again, for example after they inserted one in the middle. This includes
+    rows that are not synchronized any more, or are for another student now. Their notes stay
+    in Anki, but a new row that has their former ID would change them. If no row does that, and
+    the student gets no new note for one of the questions, nobody is asked: then the user may
+    only have deleted rows whose questions are also in a draft.
+  - Of at least 10 questions, almost none is still there: fewer than a tenth, or only one,
+    because all tabs may begin with the same example. And most rows that have a note have
+    another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the first one
+    now, and the link does not name any. If it does not, 3 questions are enough, or 4 if one of
+    them is left.
+  - More than 2 notes are about to be deleted, almost none of all questions is still there,
+    but there are other rows, and the link names no tab (`NoteSync._has_other_rows()`). If it
+    does, the user has replaced the rows, and is only asked before the old notes are deleted.
 
   Some notes stay as they are although no row asks for them: the user has moved them to
   another deck, or their row lost the name of the student. They may be outdated for long, so
@@ -371,7 +374,8 @@ history:
 - It also asks if the notes may be those of another spreadsheet, or a copy that the user made
   of a note: if a sync wants to delete notes whose note type this version has not examined
   before, if a tab only got its deck because of the questions, or if several notes with one ID
-  have different questions.
+  have different questions. And it asks if the questions of at least 3 of them are still in
+  rows that are not synchronized (`NoteSync._have_other_ids()`): these may only have other IDs.
 - A page that is not a TSV export with the required columns is an error, not an empty deck.
 
 ## Column model & note keying

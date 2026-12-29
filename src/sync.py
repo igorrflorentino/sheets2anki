@@ -496,8 +496,8 @@ class _SyncRun:
             f"Delete them, with their review history?",
             detailed_text=(
                 "This is right if you removed those rows, or students, on purpose.\n\n"
-                "If something went wrong in the spreadsheet, keep the notes, correct "
-                "the spreadsheet and synchronize again.\n\n"
+                "If something went wrong in the spreadsheet, or the rows only have other IDs "
+                "now, keep the notes, correct the spreadsheet and synchronize again.\n\n"
                 "If the rows are in another tab now, keep the notes, too. Then disconnect this "
                 "deck without deleting its local data, and add that tab. The notes go on there "
                 "with their review history, if the rows have the same IDs, and you have not "

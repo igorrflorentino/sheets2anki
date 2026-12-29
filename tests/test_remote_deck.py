@@ -230,15 +230,18 @@ class TestSource:
             # If there are only a few, the user may have rewritten all of them.
             (9, 0, True, False),
             (10, 0, True, True),
-            (10, 1, True, False),
-            (11, 1, True, True),
+            # Each tab may begin with the same example.
+            (10, 1, True, True),
+            (10, 2, True, False),
+            (20, 2, True, False),
+            (21, 2, True, True),
             # But if the link names no tab, another one may be the first one now.
             (2, 0, False, False),
             (3, 0, False, True),
             (3, 1, False, False),
-            (9, 0, False, True),
-            (10, 1, False, False),
-            (11, 1, False, True),
+            (4, 1, False, True),
+            (9, 1, False, True),
+            (9, 2, False, False),
         ],
     )
     def test_most_questions_are_others(
@@ -293,6 +296,14 @@ class TestSource:
 
         assert sheet.has_other_questions([*notes, ("by hand", "q")]) == expected
 
+    @pytest.mark.parametrize(("count", "expected"), [(3, False), (4, True)])
+    def test_whether_a_small_deck_is_another_tab(self, remote_deck, count, expected):
+        """One question may be in all tabs, but one of three may also be left."""
+        sheet = remote_deck(["0", "q0"], *([str(i), "x"] for i in range(1, count)))
+
+        notes = [(f"Ana_{i}", f"q{i}") for i in range(count)]
+        assert sheet.has_other_questions(notes) == expected
+
     @pytest.mark.parametrize("notes", [[], [("by hand", "q")]])
     def test_nothing_tells_whether_it_is_another_tab(self, sheet, notes):
         assert not sheet.has_other_questions(notes)
@@ -329,23 +340,19 @@ class TestSource:
             for name, suffix in (("Ana", ""), ("Ana", "_REV"), ("Bia", ""))
         ]
 
-        wanted = {name: [str(q) for q in rows] for name in ("Ana", "Bia")}
-
-        found = sheet.renumbered(iter(notes), wanted)
-
-        assert [question for _, question in found[::3]] == [*map(str, expected)]
-        assert len(found) == 3 * len(expected)
+        assert sheet.renumbered(iter(notes), [], []) == 3 * len(expected)
+        # No matter whether there are rows with their IDs now
+        wanted = [(name, str(q)) for q in rows for name in ("Ana", "Bia")]
+        assert sheet.renumbered([], iter(notes), wanted) == 3 * len(expected)
 
     @pytest.mark.parametrize(
         ("wanted", "expected"),
         [
-            ({"Ana": range(12)}, 6),
-            ({"ANA": range(12), "Bia": ()}, 6),
-            ({"Ana": range(3)}, 3),
-            ({"Ana": range(2)}, 0),
+            ([("Ana", 0), ("Ana", 1)], 6),
+            ([("ANA", 5)], 6),
             # The rows with these questions are for another student, or not synchronized.
-            ({"Bia": range(12)}, 0),
-            ({}, 0),
+            ([("Ana", 6), ("Bia", 0)], 0),
+            ([], 0),
         ],
     )
     def test_the_same_questions_for_another_student(
@@ -355,9 +362,18 @@ class TestSource:
         sheet = remote_deck(*([str(20 + i), f"q{i}"] for i in range(12)))
         notes = [(f"Ana_{i}", f"q{i}") for i in range(6)]
         notes += [(f"Bia_{20 + i}", f"q{i}") for i in range(12)]
-        questions = {who: [f"q {i}" for i in found] for who, found in wanted.items()}
+        wanted = [(who, f"q {i}") for who, i in wanted]
 
-        assert sheet.renumbered(notes, questions) == notes[:expected]
+        assert sheet.renumbered(notes[6:], notes[:6], wanted) == expected
+
+    def test_notes_that_stay_tell_that_the_rows_have_other_ids(self, remote_deck):
+        """If one row is new, only one of them gets another text now."""
+        sheet = remote_deck(*([str(i), f"q{i - 1}"] for i in range(12)))
+        notes = [(f"Ana_{i}", f"q{i}") for i in range(11)]
+
+        assert sheet.renumbered(notes[:1], notes[1:], []) == 11
+        assert sheet.renumbered(notes[:1], notes[1:3], []) == 3
+        assert sheet.renumbered(notes[:1], notes[1:2], []) == 0
 
     @pytest.mark.parametrize(
         ("notes", "similarity"),

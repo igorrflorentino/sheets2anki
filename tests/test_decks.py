@@ -966,7 +966,8 @@ class TestNewComputer:
         assert (deck.deck_id, self.notes(col)) == (deck_id, before)
 
         content[:corrected] = rows("corrected", corrected)
-        assert deck.sync(*content).updated == corrected
+        stats = deck.sync(*content, confirm_replacement=lambda *_: True)
+        assert stats.updated == corrected
         assert self.notes(col).keys() == before.keys()
 
     @pytest.mark.parametrize(

@@ -1153,7 +1153,8 @@ class TestTheNoteTypeOfAnotherOne:
         first = connect("SHEET1", content=remote_deck(*FIRST))
         assert deck_name(col, first) == self.LAST_YEAR
         assert first.sync(*FIRST).created == 0
-        assert first.sync(*rows).created == 0
+        stats = first.sync(*rows, confirm_replacement=lambda *_: True)
+        assert (stats.created, stats.refused) == (0, 0)
         for note in first.notes().values():
             study(note, reviews=9)
         own = {note.mid for note in first.notes().values()}
@@ -1344,7 +1345,9 @@ class TestTheirOwnNotes:
         sheet.as_in_303(note_types={})
         old_backup(col, tmp_path / "b.zip")
         register(sheet, note_type_id)
-        sheet.sync(*CORRECTED[:corrected], *FIRST[corrected:count])
+        now = CORRECTED[:corrected] + FIRST[corrected:count]
+        stats = sheet.sync(*now, confirm_replacement=lambda *_: True)
+        assert stats.updated == corrected
 
         foreign = self.restore(sheet, tmp_path / "b.zip")
 

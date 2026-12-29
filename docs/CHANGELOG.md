@@ -60,10 +60,12 @@ review history, and introduces automatic checks for every change to the code.
   damaged file is never overwritten.
 - **New:** the add-on asks before a sync deletes a large part of a deck, or notes that may be
   those of another spreadsheet. The latter is the case when it deletes notes of an earlier
-  version for the first time. Those that you keep get the tag `sheets2anki::kept`. They stay
-  as they are, even if a new row gets their ID, and your other computers ask before they
-  delete them, too. If you add another tab of the spreadsheet that has their rows now, with
-  the same IDs, they go on there. A sheet without any valid row deletes nothing.
+  version for the first time. It also asks if several of their questions are still in rows
+  that are not synchronized, because these may only have other IDs now. Notes that you keep
+  get the tag `sheets2anki::kept`. They stay as they are, even if a new row gets their ID, and
+  your other computers ask before they delete them, too. If you add another tab of the
+  spreadsheet that has their rows now, with the same IDs, they go on there. A sheet without
+  any valid row deletes nothing.
 
 ### 🧠 Review history that was reset
 In these cases, notes were deleted and created again, and all their cards were new:

@@ -286,23 +286,26 @@ class TestPreview:
             assert before.items() <= now.items()
 
     @pytest.mark.parametrize(
-        ("count", "is_title_taken"), [(12, False), (12, True), (3, False)]
+        ("count", "in_both", "is_title_taken"),
+        [(12, 0, False), (12, 0, True), (3, 0, False), (4, 1, False), (10, 1, False)],
     )
-    def test_all_questions_are_others(
-        self, dialog, web, connect, count, is_title_taken
+    def test_almost_all_questions_are_others(
+        self, dialog, web, connect, count, in_both, is_title_taken
     ):
         """
         Only the user knows whether the tab is the same as before: they may have put another
         one in front. So the window tells them what to do if it is wrong.
         """
-        last_year, this_year = self.many("last year"), self.many("this year")
+        last_year = self.many("last year")[:count]
+        # Regression: one example in both was enough to go on with the deck.
+        this_year = last_year[:in_both] + self.many("this year")[in_both:count]
         deck = connect("S1", "Biology")
-        deck.sync(*last_year[:count])
+        deck.sync(*last_year)
         cm.disconnect_deck(deck.url)
         if is_title_taken:
             connect("S2", "Biology")
-        url = web.sheet("S1", [HEADERS, *this_year[:count]], title="Biology")
-        web.sheet("S1", [HEADERS, *this_year[:count]], gid="0")
+        url = web.sheet("S1", [HEADERS, *this_year], title="Biology")
+        web.sheet("S1", [HEADERS, *this_year], gid="0")
 
         enter(dialog, url.replace("?usp=sharing", "#gid=0"))
 

@@ -6,8 +6,8 @@ Nothing here touches Anki's collection, so all of it can run on a worker thread.
 import csv
 import io
 import re
+from collections.abc import Collection
 from collections.abc import Iterable
-from collections.abc import Mapping
 from typing import Any
 
 from . import templates_and_definitions as cols
@@ -65,6 +65,32 @@ def has_reverse(row: Row) -> bool:
 def comparable(question: str) -> str:
     """Returns a question without what a sync may have changed in it."""
     return "".join(nfc(clean_cloze_formatting(question)).split())
+
+
+def _is_almost_none(left: Collection[str], questions: Collection[str]) -> bool:
+    """
+    Checks whether almost none of some questions is left: fewer than a tenth, or a single one.
+    Each tab of a spreadsheet may begin with the same example.
+    """
+    is_single = len(left) == 1 and len(questions) > FEW_NOTES
+    return is_single or 10 * len(left) < len(questions)
+
+
+class _Students:
+    """Tells which students have a question."""
+
+    def __init__(self, questions: Iterable[tuple[str, str]]) -> None:
+        """
+        Args:
+            questions: Each student with one of their questions, as ``comparable`` returns it.
+        """
+        self._prefixes: dict[str, set[str]] = {}
+        for student, question in questions:
+            self._prefixes.setdefault(question, set()).add(key_prefix(student))
+
+    def include(self, key: str, question: str) -> bool:
+        """Checks whether the student has the question whose note has this ID."""
+        return folded(key).startswith((*self._prefixes.get(question, ()),))
 
 
 def row_students(row: Row) -> list[str]:
@@ -177,38 +203,33 @@ class RemoteDeck:
         """
         Checks whether notes come from something else, given their ID and QUESTION. This is
         not the opposite of ``is_source_of``: the user may have corrected most questions
-        since then, but not more than nine of ten, unless there are only a few.
+        since then, but not almost all of them, unless there are only a few.
 
         Args:
             is_right_tab: The link names the tab. If it does not, another one may be the
-                first one now. Then a few questions are enough, if none of them is left.
+                first one now. Then a few questions are enough.
         """
-        matches = self._matches(notes)
-        count, known = len({text for _, text in matches}), sum(matches.values())
-        if count >= 10:
-            return 10 * known < len(matches)
-        return count >= FEW_NOTES and not known and not is_right_tab
+        left, questions = self._left(notes)
+        enough = 10 if is_right_tab else FEW_NOTES
+        return len(questions) >= enough and _is_almost_none(left, questions)
 
     def has_other_rows_than(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
         Checks whether the rows of some notes were replaced, given their ID and QUESTION:
-        fewer than one of ten questions is left, and there are other rows.
+        almost no question is left, and there are other rows.
         """
-        matches = self._matches(notes)
-        left = [question for (_, question), is_left in matches.items() if is_left]
-        return 10 * len(left) < len(matches) and len({*left}) < len(self._questions)
+        left, questions = self._left(notes)
+        return _is_almost_none(left, questions) and len(left) < len(self._questions)
 
     def has_other_questions(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
-        Checks whether notes come from another tab, given their ID and QUESTION: fewer than
-        one of ten is in this one, and fewer than half of the questions have another ID now.
-        That is what the user would have done by numbering the rows again.
+        Checks whether notes come from another tab, given their ID and QUESTION: almost no
+        question is in this one, and fewer than half have another ID now. That is what the user
+        would have done by numbering the rows again.
         """
-        matches = self._matches(notes)
-        questions = {question for _, question in matches}
-        known = {text for texts in self._questions.values() for text in texts}
-        return 10 * sum(matches.values()) < len(matches) and (
-            2 * len(questions & known) < len(questions)
+        left, questions = self._left(notes)
+        return _is_almost_none(left, questions) and (
+            2 * len(questions & self.questions) < len(questions)
         )
 
     def known(self, notes: Iterable[tuple[str, ...]]) -> int:
@@ -216,32 +237,70 @@ class RemoteDeck:
         return sum(self._matches(notes).values())
 
     def renumbered(
-        self, notes: Iterable[tuple[str, ...]], wanted: Mapping[str, Iterable[str]]
-    ) -> list[tuple[str, str]]:
+        self,
+        in_rows: Iterable[tuple[str, ...]],
+        others: Iterable[tuple[str, ...]],
+        wanted: Iterable[tuple[str, str]],
+    ) -> int:
         """
-        Returns those of the notes, given their ID and QUESTION, whose question only has
-        another ID now. That is what is left if the user has numbered the rows again.
-
-        That does not include a note if another one of the student still has the ID of its
-        question: there were several rows with this question, and the user removed one, or
-        changed it. If there are only one or two such questions, none are returned.
+        Counts the notes, given their ID and QUESTION, whose question only has another ID now.
+        That is what is left if the user has numbered the rows again.
 
         Args:
-            wanted: By student, the questions that they get notes of now. The rows of others,
-                or those that are not synchronized, may have the question of a deleted one.
+            in_rows: The notes that a row asks for. They get the question it has now.
+            others: Those that no row asks for. They may stay as they are, for example because
+                their rows are not marked for synchronization any more.
+            wanted: Each student with a question that they get a note of now.
+
+        Returns:
+            0 if there are only one or two such questions, or if these notes stay, or are
+            deleted, and their students do not get new ones for them. Then the user may only
+            have deleted rows whose questions another student has, too, or a draft.
         """
-        content = [(key, comparable(question)) for key, question in notes]
-        gone = {note for note in content if not self._has_question(*note)}
-        found = set()
-        for student, questions in wanted.items() if gone else ():
-            prefix = key_prefix(student)
-            own = {note for note in content if folded(note[0]).startswith(prefix)}
-            still_there = {question for _, question in own - gone} | {""}
-            moved = {*map(comparable, questions)} - still_there
-            found |= {note for note in own & gone if note[1] in moved}
-        if len({question for _, question in found}) < FEW_NOTES:
-            return []
-        return [note for note in content if note in found]
+        replaced = [(key, comparable(question)) for key, question in in_rows]
+        content = replaced + [(key, comparable(question)) for key, question in others]
+        moved = self._with_other_ids({*content})
+        if len({question for _, question in moved}) < FEW_NOTES:
+            return 0
+        students = _Students((who, comparable(question)) for who, question in wanted)
+        is_affected = not moved.isdisjoint(replaced) or any(
+            students.include(*note) for note in moved
+        )
+        return sum(note in moved for note in content) if is_affected else 0
+
+    def _with_other_ids(self, notes: set[tuple[str, str]]) -> set[tuple[str, str]]:
+        """
+        Returns those of the notes whose question only has another ID now.
+
+        If another note of the student still has the ID of the question, there were several
+        rows with this one, and the user has removed one, or changed it.
+        """
+        gone = {note for note in notes if not self._has_question(*note)}
+        questions = {question for _, question in gone} & (self.questions - {""})
+        still_there = _Students(
+            (parts.student, question)
+            for key, question in notes - gone
+            if question in questions
+            for parts in split_key(key, self._questions)
+        )
+        return {
+            note
+            for note in gone
+            if note[1] in questions and not still_there.include(*note)
+        }
+
+    @property
+    def questions(self) -> set[str]:
+        """All questions in rows with an ID, as ``comparable`` returns them."""
+        return {question for texts in self._questions.values() for question in texts}
+
+    def _left(self, notes: Iterable[tuple[str, ...]]) -> tuple[set[str], set[str]]:
+        """
+        Returns which questions of these notes are still in a row with the same ID, and all.
+        """
+        matches = self._matches(notes)
+        left = {question for (_, question), is_left in matches.items() if is_left}
+        return left, {question for _, question in matches}
 
     def _matches(self, notes: Iterable[tuple[str, ...]]) -> dict[tuple[str, str], bool]:
         """Checks for each distinct question of these notes whether a row has it."""
