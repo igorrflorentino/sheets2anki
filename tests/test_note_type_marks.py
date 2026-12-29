@@ -47,6 +47,21 @@ def no_one_way_sync(col):
 
 
 class TestReading:
+    def test_what_is_stored(self, col, add_type):
+        """
+        This must never change: other computers, shared decks and backups have it, too.
+        """
+        note_type_id = add_type("S1#7", CLOZE)
+        mark = {
+            "spreadsheet": "3696ad59777e09d5",
+            "gid": "7",
+            "student": "Ana",
+            "kind": "Cloze",
+        }
+
+        assert col.models.get(note_type_id)[KEY] == {"id": note_type_id, **mark}
+        assert Marks(col).to_save() == {str(note_type_id): mark}
+
     def test_links_with_and_without_the_tab(self, col, add_type):
         first, seventh, eighth, other = map(add_type, ("S1#", "S1#7", "S1#8", "S2#7"))
         marks = Marks(col)
