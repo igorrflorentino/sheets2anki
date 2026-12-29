@@ -17,6 +17,7 @@ from src.note_sync import NoteSync
 from src.sheet_url import RemoteDeckError
 from src.sync import syncDecks
 from src.ui.sync_progress_dialog import SyncProgressDialog
+from tests.conftest import counts
 
 pytestmark = pytest.mark.integration
 
@@ -253,8 +254,9 @@ class TestDecks:
         add_basic("Default")
         col.decks.remove([deck.deck_id])
 
-        assert syncDecks().is_complete
+        report = syncDecks()
 
+        assert report.is_complete and not report.total_stats.warnings
         assert own_deck(col, deck.deck_id)["name"] == "Sheets2Anki::Biology"
         assert len(deck.notes()) == 1
         assert col.decks.card_count(1, include_subdecks=False) == 1
@@ -507,11 +509,14 @@ class TestDeckOfAForgottenSpreadsheet:
             from cards c join notes n on c.nid = n.id order by c.id"""
         before = col.db.all(query)
 
-        for created, unchanged in ((3, 0), (0, 3)):
-            stats = syncDecks().total_stats
-            assert (stats.created, stats.unchanged) == (created, unchanged)
-            assert (stats.deleted, stats.warnings) == (0, [])
+        [first_sync] = syncDecks().deck_results
+        [second_sync] = syncDecks().deck_results
 
+        assert counts(first_sync.stats) == {"created": 3}
+        [warning] = first_sync.stats.warnings
+        assert "'Sheets2Anki::Biology' is not the deck of this spreadsheet" in warning
+        assert counts(second_sync.stats) == {"unchanged": 3}
+        assert not second_sync.stats.warnings
         assert second.info["local_deck_name"] == "Sheets2Anki::Biology_2"
         assert col.db.all(query)[:3] == before
 

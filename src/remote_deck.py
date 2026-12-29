@@ -142,6 +142,17 @@ class RemoteDeck:
                 self.potential_student_notes += per_student
                 self.unique_students.add(student)
 
+    def content(self) -> list[list[str]]:
+        """
+        Returns what the notes are made of, row by row. Two links with the same content lead to
+        the same tab.
+
+        Columns that the add-on does not use do not count. They may have the time or random
+        numbers in them, which are others in each download.
+        """
+        columns = cols.ALL_AVAILABLE_COLUMNS
+        return [[row.get(name, "") for name in columns] for row in self.notes]
+
     def is_source_of(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
         Checks whether notes come from this spreadsheet, given their ID and QUESTION.

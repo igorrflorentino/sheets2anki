@@ -50,6 +50,10 @@ class RemoteDeckError(Exception):
     """A remote deck could not be downloaded or understood."""
 
 
+class NoReplyError(RemoteDeckError):
+    """The download may work later. The error tells nothing about the spreadsheet."""
+
+
 # =============================================================================
 # LINKS
 # =============================================================================
@@ -223,8 +227,10 @@ def download_tsv_data(
             body, content_type, _ = _fetch(tsv_url, timeout)
             break
         except _NETWORK_ERRORS as e:
-            if attempt == attempts or not _is_temporary(e):
+            if not _is_temporary(e):
                 raise RemoteDeckError(_describe(e, tsv_url, timeout)) from e
+            if attempt == attempts:
+                raise NoReplyError(_describe(e, tsv_url, timeout)) from e
             time.sleep(_RETRY_WAIT_SECONDS * attempt)
 
     if not any(kind in content_type for kind in _TSV_TYPES):

@@ -363,9 +363,15 @@ class _SyncRun:
     def _sync_notes(self, deck: _Deck, bar_start: int) -> None:
         self._process_images(deck)
         remote_deck = self._download_deck(deck)
+        former = deck.name
         _, deck.name, was_created = ensure_local_deck(self.col, deck.key, remote_deck)
         if was_created:
             self._log(f"♻️ Deck created again: '{deck.name}'")
+            if self.col.decks.by_name(former) and former != deck.name:
+                deck.stats.warnings.append(
+                    f"'{former}' is not the deck of this spreadsheet any more. So it has "
+                    f"one of its own now, '{deck.name}'."
+                )
 
         self._log(f"⚙️ {deck.name}: Processing data...")
 

@@ -8,6 +8,7 @@ import pytest
 
 from src import config_manager
 from src import sheet_url
+from src.sheet_url import NoReplyError
 from src.sheet_url import RemoteDeckError
 from src.sheet_url import convert_edit_url_to_tsv
 from src.sheet_url import download_tsv_data
@@ -140,6 +141,25 @@ class TestDownload:
 
         with pytest.raises(RemoteDeckError, match=message):
             download_tsv_data(URL)
+
+    @pytest.mark.parametrize(
+        ("reply", "is_temporary"),
+        [
+            (http_error(400), False),
+            (http_error(404), False),
+            (http_error(429), True),
+            (http_error(500), True),
+            (TimeoutError(), True),
+            (urllib.error.URLError("no route"), True),
+        ],
+    )
+    def test_whether_it_may_work_later(self, web, reply, is_temporary):
+        web.respond(reply)
+
+        with pytest.raises(RemoteDeckError) as error:
+            download_tsv_data(URL)
+
+        assert isinstance(error.value, NoReplyError) == is_temporary
 
     @pytest.mark.parametrize("gid", [None, "7"])
     def test_a_tab_that_may_have_been_deleted(self, web, gid):

@@ -592,8 +592,9 @@ def _same_tab(
     other_tabs: Mapping[str, RemoteDeck],
 ) -> str | None:
     """Returns the disconnected tab that has the same content as the connected one now."""
+    content = remote_deck.content()
     for key, info in remembered.items():
-        is_same = key in other_tabs and other_tabs[key].notes == remote_deck.notes
+        is_same = key in other_tabs and other_tabs[key].content() == content
         if is_same and not _led_elsewhere(col, remote_deck, info):
             return key
     return None

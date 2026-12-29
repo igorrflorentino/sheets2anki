@@ -322,8 +322,7 @@ class TestPreview:
 
         content = web.sheet("S1", [HEADERS, *self.CORRECTED])
         if is_deleted:
-            tsv = "\n".join("\t".join(row) for row in (HEADERS, *self.CORRECTED))
-            web.respond(web.response(tsv, "text/tab-separated-values"))
+            web.respond(self.tsv(web, HEADERS, *self.CORRECTED))
             web.respond(web.response("<title>Biology - Google</title>", "text/html"))
             web.respond(web.response("<html>Error</html>", "text/html"))
         enter(dialog, content)
@@ -396,6 +395,64 @@ class TestPreview:
             f"S1#{gid}": deck_id for gid, deck_id in deck_ids.items()
         }
         assert {info["remote_deck_name"] for info in known.values()} == {"Biology"}
+
+    @staticmethod
+    def tsv(web, *rows):
+        text = "\n".join("\t".join(row) for row in rows)
+        return web.response(text, "text/tab-separated-values")
+
+    @pytest.mark.parametrize(
+        ("name", "goes_on"), [("UPDATED AT", True), ("ANSWER", False)]
+    )
+    def test_a_cell_that_changes_with_each_download(
+        self, dialog, web, disconnected, name, goes_on
+    ):
+        # Regression: a column with the time, which the add-on does not use, made the tab
+        # look like another one than itself, and it started from zero.
+        disconnected(None)
+        url = web.sheet("S1", [HEADERS], title="Biology")
+
+        def download(time):
+            rows = [[*row[:2], "a", *row[3:], "x"] for row in self.CORRECTED]
+            headers = [*HEADERS, "UPDATED AT"]
+            rows[0][headers.index(name)] = time
+            return self.tsv(web, headers, *rows)
+
+        web.respond(download("10:00:00"))
+        web.respond(web.response("<title>Biology - Google</title>", "text/html"))
+        web.respond(download("10:00:01"))
+
+        enter(dialog, url.replace("?usp=sharing", "#gid=0"))
+
+        label = "Continues with your existing" if goes_on else "Deck will be created as"
+        assert label in dialog.name_label.text()
+
+    @pytest.mark.parametrize("problem", [None, TimeoutError(), "not a deck"])
+    def test_no_reply_about_the_other_link(self, dialog, web, connect, problem):
+        """Whether both links lead to the same tab is not certain then."""
+        # Regression: nobody told the user. The tab is a copy, and overwrote a note.
+        rows = self.many("q")
+        web.sheet("S1", [HEADERS, *rows], title="Biology")
+        deck = connect("S1", "Biology")
+        deck.sync(*rows)
+        cm.disconnect_deck(deck.url)
+        rows[0][1] = "corrected"
+        url = web.sheet("S1", [HEADERS, *rows], title="Biology", gid="7")
+        cm.update_settings(max_sync_retries=1)
+        if problem:
+            web.respond(self.tsv(web, HEADERS, *rows))
+            web.respond(web.response("<title>Biology - Google</title>", "text/html"))
+            web.respond(problem if problem != "not a deck" else self.tsv(web, "xy"))
+
+        enter(dialog, url.replace("?usp=sharing", "#gid=7"))
+
+        is_unknown = isinstance(problem, TimeoutError)
+        text = dialog.status_label.text()
+        assert ("cannot compare the two (Timeout of " in text) == is_unknown
+        assert ("validated successfully" in text) != is_unknown
+        assert dialog.status_indicator.text() == ("⚠️" if is_unknown else "✅")
+        assert ("Continues" in dialog.name_label.text()) == bool(problem)
+        assert dialog.add_button.isEnabled()
 
     def test_the_other_link_without_any_row(self, dialog, web, disconnected):
         """Two empty tabs do not have the same content."""

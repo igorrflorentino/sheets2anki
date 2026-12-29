@@ -516,7 +516,13 @@ class TestAnotherSpreadsheet:
         assert len(before) == 16
 
         use("B")
-        assert sync() == {"created": 12}
+        [result] = syncDecks().deck_results
+        assert result.stats.created == 12
+        # Regression: nobody told the user why.
+        assert result.stats.warnings == [
+            f"'{FIRST}' is not the deck of this spreadsheet any more. So it has one of its "
+            f"own now, '{SECOND}'."
+        ]
 
         assert content().items() >= before.items()
         use("A")

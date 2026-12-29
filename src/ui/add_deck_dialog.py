@@ -4,7 +4,6 @@ The link is checked while the user types: the spreadsheet is downloaded in the b
 and its content is shown before anything is created.
 """
 
-import contextlib
 from typing import Any
 
 from ..background import OperationCancelled
@@ -41,6 +40,7 @@ from ..remote_deck import getRemoteDeck
 from ..screen_fit import fill_dialog
 from ..screen_fit import move_into_screen
 from ..screen_fit import resize_to_contents
+from ..sheet_url import NoReplyError
 from ..sheet_url import RemoteDeckError
 from ..sheet_url import extract_gid
 from ..sheet_url import extract_spreadsheet_id_from_url
@@ -57,6 +57,11 @@ _OTHER_TAB = (
     "\n\nThe link points to one tab of the spreadsheet. If your questions are in "
     "another one, open that tab and copy the link again."
 )
+_NOT_COMPARED = (
+    "This spreadsheet was connected with another link before. What that one leads to could "
+    "not be downloaded, so the add-on cannot compare the two ({}). Check below whether it "
+    "goes on with the right deck, or paste the link again for another try."
+)
 
 
 def _download(
@@ -69,16 +74,24 @@ def _download(
 
 def _download_others(
     url: str, timeout: int, attempts: int, in_doubt: dict[str, str | None]
-) -> dict[str, RemoteDeck]:
+) -> tuple[dict[str, RemoteDeck], str]:
     """
-    Returns what is in the ``tabs_in_doubt``. Those that cannot be downloaded are missing.
-    Runs on a worker thread.
+    Downloads the ``tabs_in_doubt``. Runs on a worker thread.
+
+    Returns:
+        ``(tabs, problem)``. Those that do not exist any more, or have no deck, are missing.
+        So are those without a reply, but then ``problem`` tells why.
     """
     found = {}
+    problem = ""
     for key, gid in in_doubt.items():
-        with contextlib.suppress(RemoteDeckError):
+        try:
             found[key] = getRemoteDeck(url, timeout, attempts, gid)
-    return found
+        except NoReplyError as e:
+            problem = str(e)
+        except RemoteDeckError:
+            pass
+    return found, problem
 
 
 class AddDeckDialog(QDialog):
@@ -478,12 +491,15 @@ class AddDeckDialog(QDialog):
                 _download, *where, gid, is_cancelled=is_outdated
             )
             in_doubt = tabs_in_doubt(mw.col, url, self.remote_deck)
-            self.other_tabs = run_off_thread(
+            self.other_tabs, problem = run_off_thread(
                 _download_others, *where, in_doubt, is_cancelled=is_outdated
             )
             self.title = known_title(url, title)
             self._show_deck_preview(self.remote_deck)
-            self._show_status("URL validated successfully!", "success")
+            if problem:
+                self._show_status(_NOT_COMPARED.format(problem), "warning")
+            else:
+                self._show_status("URL validated successfully!", "success")
             self.add_button.setEnabled(True)
         except OperationCancelled:
             pass  # the link was edited meanwhile, or the dialog closed
@@ -505,6 +521,7 @@ class AddDeckDialog(QDialog):
             "waiting": ("⚪", "text_secondary", "background_secondary"),
             "validating": ("🔄", "primary", "primary_light"),
             "success": ("✅", "success", "success_light"),
+            "warning": ("⚠️", "text_primary", "warning_light"),
             "error": ("❌", "error", "error_light"),
         }[status]
         self.status_indicator.setText(icon)
@@ -518,7 +535,7 @@ class AddDeckDialog(QDialog):
             font-size: 12px;
             color: {colors[color]};
             padding: 4px 0;
-            font-weight: {'bold' if status in ('success', 'error') else 'normal'};
+            font-weight: {'normal' if status in ('waiting', 'validating') else 'bold'};
         """)
 
     # -- preview --------------------------------------------------------------
