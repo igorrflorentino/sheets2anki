@@ -193,6 +193,16 @@ class TestFullRestore:
         card.load()
         assert col.decks.name(card.did) == "Sheets2Anki::Biology::Mine"
 
+    def test_empty_decks_of_the_user(self, col, deck, tmp_path):
+        """They stay, also those that the backup does not know."""
+        col.decks.id("Mine::Old")
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        col.decks.id("Mine::New")
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert {"Mine", "Mine::Old", "Mine::New"} <= deck_names(col)
+
     def test_a_deck_that_was_created_since(self, col, deck, connect, study, tmp_path):
         """The user had deleted it before the backup, which has another one."""
         connect("SHEET2", "Physics").sync(ROW)
@@ -338,6 +348,38 @@ class TestFullRestore:
         assert [card.ivl for card in col.get_note(copy.id).cards()] == [99]
         assert col.card_count() == 3
 
+    @pytest.mark.parametrize("row", ["2", "3"])
+    def test_a_copy_the_user_did_not_change(self, col, deck, tmp_path, row):
+        """It would stay next to the note of its row."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        deck.sync(ROW, ROW_2, ROW_3)
+        original = deck.notes()[f"Ana_{row}"]
+        copy = col.new_note(original.note_type())
+        copy.fields, copy.tags = [*original.fields], [*original.tags]
+        col.add_note(copy, original.cards()[0].did)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (state(col), restored.kept_cards) == (before, 0)
+        assert restored.deleted_cards == (2 if row == "3" else 1)
+
+    def test_a_cloze_added_since(self, col, deck, tmp_path):
+        """The note is older, but the next synchronization creates its card again."""
+        old = ("1", "{{c1::one}} and two", "", "true", "Ana")
+        new = ("1", "{{c1::one}} and {{c2::two}}", "", "true", "Ana")
+        deck.sync(old, ROW_2)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        deck.sync(new, ROW_2)
+        assert len(deck.notes()["Ana_1"].cards()) == 2
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (state(col), restored.kept_cards) == (before, 0)
+        deck.sync(new, ROW_2)
+        assert len(deck.notes()["Ana_1"].cards()) == 2
+
     @pytest.mark.parametrize("is_first", [False, True])
     def test_a_card_type_added_since(self, col, deck, tmp_path, is_first):
         """
@@ -372,6 +414,28 @@ class TestFullRestore:
         assert [30] == [c.ivl for c in deck.notes()["Ana_1"].cards() if c.ivl < 80]
         assert deck.sync(ROW, ROW_2, ROW_3).created == 1
         assert len(deck.notes()["Ana_3"].cards()) == 2
+
+    def test_card_types_that_replaced_ours(self, col, deck, tmp_path):
+        """Their cards stay, although the notes do not have an older one any more."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        note_type = deck.notes()["Ana_1"].note_type()
+        for name, field in (("Mine", "ANSWER"), ("Mine too", "ID")):
+            added = col.models.new_template(name)
+            added["qfmt"], added["afmt"] = f"{{{{{field}}}}}", "{{QUESTION}}"
+            col.models.add_template(note_type, added)
+        col.models.update_dict(note_type)
+        note_type = col.models.get(note_type["id"])
+        col.models.remove_template(note_type, note_type["tmpls"][0])
+        col.models.update_dict(note_type)
+        mine = sorted(col.find_cards("card:Mine*"))
+        assert len(mine) == col.card_count() == 4
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (4, 0)
+        assert sorted(col.find_cards("card:Mine*")) == mine
+        assert [c.ivl for c in deck.notes()["Ana_1"].cards()].count(30) == 1
+        assert col.card_count() == 6
 
     def test_a_copy_has_a_card_type_added_since(self, col, deck, tmp_path):
         """
@@ -434,6 +498,23 @@ class TestFullRestore:
         assert (restored.kept_cards, restored.deleted_cards) == (1, 1)
         assert deck.sync(*rows).created == 1
         assert deck.notes()[f"{student}_4"].cards()[0].ivl == 99
+
+    def test_the_name_of_the_note_type_tells_no_student(self, col, deck, tmp_path):
+        """Versions before 3.0.0 made such ones."""
+        note_type_id = str(deck.notes()["Ana_1"].mid)
+        note_types = {note_type_id: "Sheets2Anki - Biology - Basic"}
+        deck.as_in_303(note_types=note_types)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        new = col.new_note(deck.notes()["Ana_1"].note_type())
+        new.fields = [*deck.notes()["Ana_1"].fields]
+        new["ID"], new["QUESTION"] = "Ana_3", "Q3?"
+        col.add_note(new, deck.notes()["Ana_1"].cards()[0].did)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 1)
+        assert state(col) == before
 
     def test_a_note_the_user_kept(self, col, deck, study, tmp_path):
         """Its row is gone, but the user refused to delete it."""
@@ -1777,6 +1858,16 @@ class TestPlanning:
 
         numbers = {(card.origin.key, card.origin.number) for card in cards}
         assert numbers == {("Ana_1", "Mine"), ("Ana_1", 0), ("Ana_2", 0), ("Ana_2", 2)}
+
+    def test_the_first_note_of_a_row(self, deck):
+        """That is the oldest one, in whatever order the cards come."""
+        tab, settings = f"{deck.key}#", cm.get_meta()
+        first = made_card(tab, note_id=1000, tags=["exam"])
+        cards = {3: made_card(tab, note_id=1002), 2: first}
+
+        new = backup_decks._new_cards(settings, settings, {tab}, cards, {2, 3}, 0.5)
+
+        assert new == {2, 3}
 
     def test_students_only_one_of_both_knows(self):
         """Their notes are also those of the add-on."""

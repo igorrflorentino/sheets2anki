@@ -667,8 +667,7 @@ def _new_cards(
             return False
         if isinstance(card.origin.number, str) and not is_of_new_note(card):
             return False
-        original = first[card.certain_tab, card.origin.key]
-        return card.note_id == original.note_id or card.is_unchanged_copy(original)
+        return card.is_unchanged_copy(first[card.certain_tab, card.origin.key])
 
     made_again = {i for i in later_cards if is_made_again(cards[i])}
     staying = {
