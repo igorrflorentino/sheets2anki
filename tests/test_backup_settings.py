@@ -8,6 +8,7 @@ import pytest
 from src import config_manager as cm
 from src.backup_settings import learn_decks
 from src.backup_settings import settings_to_restore
+from src.backup_settings import tell_tabs_apart
 from src.backup_settings import unite_tabs
 from src.backup_settings import with_present_tabs
 from src.note_type_marks import Marks
@@ -160,6 +161,79 @@ class TestTheSameTabUnderAnotherLink:
         [info] = cm.known_decks(meta).values()
         link = "https://docs.google.com/spreadsheets/d/S1/edit?gid=0#gid=0"
         assert (info["remote_deck_url"], info["followed_gid"]) == (link, None)
+
+
+class TestAnotherTabUnderTheSameLink:
+    """A link that names no tab may lead to another one now, or on another computer."""
+
+    def test_the_first_one_is_known(self):
+        """The one that the backup is about was connected with its own link since."""
+        stored = settings({"S1": entry(10, 1, followed_gid="5")})
+        now = entry(20, 2, followed_gid="5")
+        current = settings({"S1": now}, {"S1": entry(10, 1, gid="0")})
+        before = copy.deepcopy(stored)
+
+        then, now = tell_tabs_apart(stored, current, NO_MARKS)
+
+        assert (now, stored) == (current, before)
+        link = "https://docs.google.com/spreadsheets/d/S1/edit?gid=0#gid=0"
+        expected = entry(10, 1, gid="0", remote_deck_url=link)
+        assert then["decks"] == cm.complete_meta({"decks": {"S1": expected}})["decks"]
+
+    @pytest.mark.parametrize("is_connected", [True, False])
+    def test_the_backup_is_from_another_computer(self, is_connected):
+        """The present settings only know one of the tabs, and the backup knows both."""
+        stored = settings({"S1": entry(20, 2)}, {"S1#0": entry(10, 1, gid="0")})
+        mine = entry(10, 1)
+        current = settings({"S1": mine}) if is_connected else settings({}, {"S1": mine})
+
+        then, now = tell_tabs_apart(stored, current, NO_MARKS)
+
+        assert then == stored
+        assert [*cm.decks_by_tab(now)] == ["S1#0"]
+        assert ("S1" in now["decks"]) == is_connected
+
+    def test_it_led_to_each_of_both(self):
+        stored = settings({"S1": entry(10, 1)}, {"S1#5": entry(20, 2, gid="5")})
+        current = settings({"S1": entry(20, 2)}, {"S1#0": entry(10, 1, gid="0")})
+
+        then, now = tell_tabs_apart(stored, current, NO_MARKS)
+
+        decks = {
+            tab: info["local_deck_id"] for tab, info in cm.decks_by_tab(then).items()
+        }
+        assert decks == {"S1#0": 10, "S1#5": 20}
+        decks = {
+            tab: info["local_deck_id"] for tab, info in cm.decks_by_tab(now).items()
+        }
+        assert decks == {"S1#0": 10, "S1#5": 20}
+
+    @pytest.mark.parametrize(
+        ("now", "others"),
+        [
+            # Nothing tells that it is another one.
+            (entry(20, 2), {}),
+            (entry(20, 2), {"S1#0": entry(10, 3, gid="0")}),
+            (entry(20, 2), {"S1#0": entry(30, 1, gid="0")}),
+            (entry(20, 2), {"S2": entry(10, 1, gid="0")}),
+            # It has the same notes, whatever the others have.
+            (entry(10, 1), {"S1#0": entry(10, 1, gid="0")}),
+            (entry(20, 1, 2, others=[10]), {"S1#0": entry(10, 1, gid="0")}),
+        ],
+    )
+    def test_it_is_the_same_one(self, now, others):
+        stored, current = settings({"S1": entry(10, 1)}), settings({"S1": now}, others)
+
+        assert tell_tabs_apart(stored, current, NO_MARKS) == (stored, current)
+        assert tell_tabs_apart(current, stored, NO_MARKS) == (current, stored)
+
+    def test_a_link_that_names_the_tab(self):
+        """Then it is certain, whatever has happened to its deck."""
+        stored = settings({"S1": entry(10, 1, gid="5")})
+        now = {"S1#0": entry(10, 1, gid="0")}
+        current = settings({"S1": entry(20, 2, gid="5")}, now)
+
+        assert tell_tabs_apart(stored, current, NO_MARKS) == (stored, current)
 
 
 class TestLearning:

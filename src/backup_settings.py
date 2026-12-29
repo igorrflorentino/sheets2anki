@@ -21,10 +21,66 @@ from .config_manager import local_deck_candidates
 from .config_manager import remove_local_decks
 from .config_manager import spreadsheet_of
 from .config_manager import tab_in_use
+from .config_manager import tab_key
 from .config_manager import tab_of
 from .config_manager import what_is_remembered
 from .note_type_marks import Marks
 from .sheet_url import link_to
+
+
+def tell_tabs_apart(
+    stored: dict[str, Any], current: dict[str, Any], marks: Marks
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Returns the settings of a backup and the present ones, with the same tab for the same
+    link.
+
+    A link that names no tab leads to the first one. That may have been another one when the
+    backup was made, or on the computer where it was made. Then one that names the tab
+    replaces it, as far as the decks, the note types and their marks tell which one it is.
+    """
+    now, then = decks_by_tab(current), decks_by_tab(stored)
+    for tab in [tab for tab in then if tab in now and tab.endswith("#")]:
+        if _have_same_notes(now[tab], then[tab]):
+            continue
+        here = _tab_of_notes(tab, now[tab], then, marks)
+        there = _tab_of_notes(tab, then[tab], now, marks)
+        # If nothing tells it for one of them, both count as the same, except if the tab of
+        # the other one has a deck of its own there.
+        if here is None:
+            here = tab if there in now else there
+        if there is None:
+            there = tab if here in then else here
+        if here and there and here != there:
+            if here not in now:
+                current = with_other_tab(current, tab, here)
+            if there not in then:
+                stored = with_other_tab(stored, tab, there)
+    return stored, current
+
+
+def _tab_of_notes(
+    tab: str, info: dict[str, Any], others: dict[str, dict[str, Any]], marks: Marks
+) -> str | None:
+    """
+    Returns the key of the tab that the notes of a deck come from, whose link names none, or
+    None if nothing tells it.
+
+    Args:
+        others: The decks in the other settings. One of them may have these notes.
+    """
+    gid = marks.gid_of(tab, dict.fromkeys(map(int, info["note_types"]), 1))
+    if gid:
+        return tab_key(tab, gid)
+    for other, its in others.items():
+        if spreadsheet_of(other) == spreadsheet_of(tab) and _have_same_notes(info, its):
+            return other
+    return None if gid is None else tab
+
+
+def _have_same_notes(info: dict[str, Any], other: dict[str, Any]) -> bool:
+    decks = {*local_deck_candidates(info)} & {*local_deck_candidates(other)}
+    return bool(decks and info["note_types"].keys() & other["note_types"].keys())
 
 
 def with_present_tabs(
@@ -61,13 +117,12 @@ def _is_continued(
 ) -> bool:
     if tab_in_use(old, old_info) == tab_in_use(tab, info):
         return True  # Only one of both links names the tab.
-    decks = {*local_deck_candidates(old_info)} & {*local_deck_candidates(info)}
-    note_types = old_info["note_types"].keys() & info["note_types"].keys()
-    return spreadsheet_of(old) == spreadsheet_of(tab) and bool(decks and note_types)
+    is_same_spreadsheet = spreadsheet_of(old) == spreadsheet_of(tab)
+    return is_same_spreadsheet and _have_same_notes(old_info, info)
 
 
 def with_other_tab(stored: dict[str, Any], old: str, new: str) -> dict[str, Any]:
-    """Returns the settings of a backup with the link of another tab for one of the tabs."""
+    """Returns settings with the link of another tab for one of the tabs."""
     stored = copy.deepcopy(stored)
     decks_by_tab(stored)[old].update(_link_of(new))
     disconnected = stored["disconnected_decks"]

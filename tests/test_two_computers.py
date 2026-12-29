@@ -811,8 +811,20 @@ class TestATabInFront:
     link that names it, as the add-on advises, and the new one with that of the button.
     """
 
+    @pytest.fixture
+    def back_up(self, use, tmp_path):
+        """Makes a complete backup on both computers: ``A1.zip`` and ``B1.zip``."""
+
+        def create(number):
+            for computer in "AB":
+                use(computer)
+                path = tmp_path / f"{computer}{number}.zip"
+                backup_system.create_backup(path, with_deck=True)
+
+        return create
+
     @pytest.fixture(autouse=True)
-    def connect(self, use, publish, add_deck, content, asked):
+    def connect(self, use, publish, add_deck, content, asked, back_up):
         """Gives this computer the link of a tab."""
 
         def connect_tab(questions, gid=None):
@@ -825,14 +837,17 @@ class TestATabInFront:
             assert connect_tab(rows("old")) == FIRST
             sync()
         content()
+        back_up(1)
         publish("S1", rows("new", 20), "Ana, Bia")
         asked.reply = False
         assert sync() == {}
         assert "Replace Questions" in asked.pop()
         assert connect_tab(rows("old"), "0") == FIRST
         assert sync() == {"unchanged": 24}
+        back_up(2)
         assert connect_tab(rows("new", 20)) == SECOND
         assert sync() == {"created": 40}
+        back_up(3)
         return connect_tab
 
     def test_new_rows(self, use, publish, content, asked):
@@ -864,6 +879,31 @@ class TestATabInFront:
         assert connect(rows("old"), "0") == FIRST
         assert sync() == {"unchanged": 24}
 
+        assert content() == before
+        assert not asked
+
+    @pytest.mark.parametrize("is_complete", [True, False])
+    @pytest.mark.parametrize(
+        "backup, computer", [("B1", "B"), ("A2", "B"), ("B3", "A")]
+    )
+    def test_a_backup(
+        self, use, content, asked, tmp_path, backup, computer, is_complete
+    ):
+        # Regression: the link of the button counted as the same tab as in the backup. So
+        # the notes of one tab were replaced with those of the other.
+        before = content()
+        use(computer)
+        restore = (
+            backup_system.restore_backup
+            if is_complete
+            else backup_system.restore_settings
+        )
+
+        restore(tmp_path / f"{backup}.zip")
+
+        for name in "ABAB":
+            use(name)
+            assert sync().keys() == {"unchanged"}
         assert content() == before
         assert not asked
 

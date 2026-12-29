@@ -35,6 +35,7 @@ from .backup_import import BackupError
 from .backup_settings import is_key_in_cards
 from .backup_settings import learn_decks
 from .backup_settings import settings_to_restore
+from .backup_settings import tell_tabs_apart
 from .backup_settings import with_present_tabs
 from .compat import mw
 from .decks import apply_marks
@@ -428,7 +429,7 @@ class Restored:
 
 def _prepare(
     col: Any, contents: Contents, with_deck: bool
-) -> tuple[dict[str, Any], str]:
+) -> tuple[dict[str, Any], dict[str, Any], str]:
     """
     Tells the present settings about all decks in a backup, and saves the present state.
 
@@ -436,17 +437,20 @@ def _prepare(
         with_deck: The decks are about to be replaced, too.
 
     Returns:
-        ``(stored, path)``: the settings in the backup with the tabs of today (see
-        ``with_present_tabs``), and the path of the safety backup.
+        ``(stored, before, path)``: the settings in the backup with the tabs of today (see
+        ``with_present_tabs``), the present ones as they were before, and the path of the
+        safety backup.
     """
+    marks = Marks(col)
     # Settings that are damaged beyond repair are what a restore has to fix. From here on,
     # they count as the defaults.
-    meta = get_meta_or_defaults()
+    stored, before = tell_tabs_apart(contents.settings, get_meta_or_defaults(), marks)
     # Then, or if the add-on was installed again, only the backup knows which decks in
     # Anki are those of a spreadsheet.
-    stored = with_present_tabs(contents.settings, meta, Marks(col))
-    restore_meta(meta)
-    later_notes = LaterNotes(col, meta, stored, contents.created)
+    stored = with_present_tabs(stored, before, marks)
+    restore_meta(before)
+    later_notes = LaterNotes(col, before, stored, contents.created)
+    meta = get_meta()
     learn_decks(meta, later_notes.without_replaced())
     restore_meta(meta)
     relink_local_decks(
@@ -459,7 +463,7 @@ def _prepare(
             f"Nothing was restored, because the current state could not be saved "
             f"first: {e}"
         ) from e
-    return stored, path
+    return stored, before, path
 
 
 def _tabs(settings: dict[str, Any]) -> dict[str, str | None]:
@@ -511,16 +515,14 @@ def restore_settings(path: str | Path) -> Restored:
     """
     col = _collection()
     contents = read_backup(path)
-    settings = contents.settings
-    tabs_before = _tabs(get_meta_or_defaults())
     with undone_on_failure():
-        stored, safety_backup = _prepare(col, contents, with_deck=False)
+        stored, before, safety_backup = _prepare(col, contents, with_deck=False)
         meta = settings_to_restore(get_meta(), stored, with_decks=False)
         restore_meta(meta)
         later_notes = LaterNotes(col, meta, stored, contents.created)
         relink_local_decks(col, is_replaced=later_notes.have_replaced)
     _log(f"Settings restored from {path}")
-    return _finish(col, settings, tabs_before, Restored(safety_backup))
+    return _finish(col, contents.settings, _tabs(before), Restored(safety_backup))
 
 
 def restore_backup(path: str | Path) -> Restored:
@@ -539,15 +541,14 @@ def restore_backup(path: str | Path) -> Restored:
             "This backup contains only settings, no decks. Nothing was changed. Use "
             "'Restore Settings' to restore it."
         )
-    before = get_meta_or_defaults()
     # If the marks name a tab, some computer uses it. So does this one if its link names none.
     marks = Marks(col)
     left_tabs = {tab for tab in decks_by_tab(settings) if not marks.of(tab)}
-    known_tabs = decks_by_tab(before).keys() | left_tabs
     with _temporary_folder() as folder, undone_on_failure():
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
-        stored, safety_backup = _prepare(col, contents, with_deck=True)
+        stored, before, safety_backup = _prepare(col, contents, with_deck=True)
+        known_tabs = decks_by_tab(before).keys() | left_tabs
         replaced = replace_decks(
             col, stored, known_tabs, contents.marks, contents.created, package
         )

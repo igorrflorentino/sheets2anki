@@ -293,9 +293,38 @@ class TestACopyOfTheTab:
         )
 
     @pytest.mark.parametrize("is_connected", [False, True])
-    @pytest.mark.parametrize(
-        ("gid", "is_lost"), [(None, False), ("0", False), ("0", True)]
-    )
+    @pytest.mark.parametrize(("gid", "is_lost"), [(None, False)])
+    @pytest.mark.parametrize("is_complete", [True, False])
+    def test_the_link_does_not_tell_which_one_it_was(
+        self, publish, connect_again, restore, intervals, is_complete, is_connected
+    ):
+        """
+        The first tab was connected again since, and maybe the copy after that. But the deck
+        in the backup is the one that the copy has now.
+        """
+        first_tab = publish(None, rows("q"))
+        assert connect_again(first_tab) == (SECOND, {"created": 12})
+        intervals(50, SECOND)
+        if is_connected:
+            corrected = {**rows("q"), 1: "corrected 1", 13: "new 13"}
+            again = connect_again(publish("7", corrected))
+            assert again == (FIRST, {"unchanged": 13})
+
+        restored = restore()
+
+        assert restored.kept_links == ("Biology",)
+        assert (restored.kept_cards, restored.deleted_cards) == (
+            (12, 1) if is_complete else (0, 0)
+        )
+        changes = {"created": 1, "updated": 1, "unchanged": 11}
+        assert sync() == (changes if is_complete else {"unchanged": 13})
+        then = dict.fromkeys(range(1, 13), 30)
+        assert intervals(40) == {**then, 13: 40}
+        assert connect_again(first_tab) == (SECOND, {"unchanged": 12})
+        assert intervals(60, SECOND) == dict.fromkeys(range(1, 13), 50)
+
+    @pytest.mark.parametrize("is_connected", [False, True])
+    @pytest.mark.parametrize(("gid", "is_lost"), [("0", False), ("0", True)])
     @pytest.mark.parametrize("is_complete", [True, False])
     def test_both_have_a_deck(
         self,

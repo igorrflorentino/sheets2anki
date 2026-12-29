@@ -12,6 +12,7 @@ from src import anki_ops
 from src import config_manager as cm
 from src import decks
 from src import note_types
+from src.backup_settings import tell_tabs_apart
 from src.backup_settings import with_present_tabs
 from src.naming import BASIC
 from src.naming import CLOZE
@@ -354,6 +355,37 @@ class TestBackups:
         now = with_present_tabs(stored, cm.complete_meta({}), Marks(col))
 
         assert [*now["disconnected_decks"]] == ["S1#0", "S1#3", "S1#7"]
+
+    @pytest.mark.parametrize(
+        ("then", "now", "expected"),
+        [
+            ("S1#7", "S1#", ("7", None)),
+            ("S1#", "S1#7", (None, "7")),
+            ("S1#8", "S1#7", ("8", "7")),
+            # It is the same tab, or nothing tells that it is another one.
+            ("S1#7", "S1#7", (None, None)),
+            ("S1#", "S1#", (None, None)),
+            ("S1#7", "S2#", (None, None)),
+            ("S2#", "S1#7", (None, None)),
+            # The backup already has another deck for it.
+            ("S1#9", "S1#", (None, None)),
+        ],
+    )
+    def test_a_link_that_led_to_another_tab(self, col, add_type, then, now, expected):
+        def entry(tab, gid=None):
+            info = cm.create_deck_info("", None, "Biology", "Biology", sheet_gid=gid)
+            return {**info, "note_types": {str(add_type(tab)): "Biology"}}
+
+        other = {"S1#9": entry("S1#9", "9")}
+        stored = {"decks": {"S1": entry(then)}, "disconnected_decks": other}
+        current = {"decks": {"S1": entry(now)}}
+
+        found = tell_tabs_apart(
+            cm.complete_meta(stored), cm.complete_meta(current), Marks(col)
+        )
+
+        gids = tuple(meta["decks"]["S1"]["sheet_gid"] for meta in found)
+        assert gids == expected
 
     @pytest.mark.parametrize("in_use", ["7", "8"])
     def test_a_link_that_names_no_tab(self, col, add_type, in_use):
