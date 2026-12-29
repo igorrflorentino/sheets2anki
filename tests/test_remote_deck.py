@@ -329,10 +329,35 @@ class TestSource:
             for name, suffix in (("Ana", ""), ("Ana", "_REV"), ("Bia", ""))
         ]
 
-        found = sheet.renumbered(iter(notes))
+        wanted = {name: [str(q) for q in rows] for name in ("Ana", "Bia")}
+
+        found = sheet.renumbered(iter(notes), wanted)
 
         assert [question for _, question in found[::3]] == [*map(str, expected)]
         assert len(found) == 3 * len(expected)
+
+    @pytest.mark.parametrize(
+        ("wanted", "expected"),
+        [
+            ({"Ana": range(12)}, 6),
+            ({"ANA": range(12), "Bia": ()}, 6),
+            ({"Ana": range(3)}, 3),
+            ({"Ana": range(2)}, 0),
+            # The rows with these questions are for another student, or not synchronized.
+            ({"Bia": range(12)}, 0),
+            ({}, 0),
+        ],
+    )
+    def test_the_same_questions_for_another_student(
+        self, remote_deck, wanted, expected
+    ):
+        """The rows of one may have the questions of those that were deleted."""
+        sheet = remote_deck(*([str(20 + i), f"q{i}"] for i in range(12)))
+        notes = [(f"Ana_{i}", f"q{i}") for i in range(6)]
+        notes += [(f"Bia_{20 + i}", f"q{i}") for i in range(12)]
+        questions = {who: [f"q {i}" for i in found] for who, found in wanted.items()}
+
+        assert sheet.renumbered(notes, questions) == notes[:expected]
 
     @pytest.mark.parametrize(
         ("notes", "similarity"),

@@ -57,6 +57,7 @@ from .naming import split_key
 from .note_types import DeckNoteTypes
 from .note_types import add_fields_of
 from .note_types import known_students
+from .remote_deck import FEW_NOTES
 from .remote_deck import RemoteDeck
 from .remote_deck import comparable
 from .remote_deck import has_reverse
@@ -70,10 +71,6 @@ from .templates_and_definitions import DEFAULT_STUDENT
 # whole deck, is more likely a mistake in the spreadsheet than an intention.
 MASS_DELETION_MIN = 10
 MASS_DELETION_SHARE = 0.3
-
-# Whether notes come from a spreadsheet is decided by the questions of most of them. That
-# takes at least this many.
-FEW_NOTES = 3
 
 # Why no row asks for a note that exists
 OBSOLETE = "obsolete"  # The row was deleted.
@@ -835,7 +832,10 @@ class NoteSync:
     # -- creating and updating ------------------------------------------------
 
     def _with_other_questions(
-        self, in_rows: list[KeyedNote], others: Iterable[Any]
+        self,
+        wanted: Mapping[str, WantedNote],
+        in_rows: list[KeyedNote],
+        others: Iterable[Any],
     ) -> tuple[int, str] | None:
         """
         Finds out whether the reviews of many notes would end up with other questions. That
@@ -858,7 +858,11 @@ class NoteSync:
         """
         rows = _keyed_questions(in_rows)
         questions = rows + _keyed_questions(_without_kept(others))
-        if renumbered := self.remote.renumbered(questions):
+        by_student: dict[str, set[str]] = {}
+        for note in wanted.values():
+            question = note.row.get(cols.question, "")
+            by_student.setdefault(note.student, set()).add(question)
+        if renumbered := self.remote.renumbered(questions, by_student):
             return len(renumbered), OTHER_IDS
         is_other_tab = (
             bool(rows)
@@ -879,15 +883,19 @@ class NoteSync:
         may be the first one now. ``_may_delete`` would only ask about the old notes, and the
         new ones would already be in the same deck.
 
+        Notes whose rows were gone before, and that the user has kept or moved to another
+        deck, tell nothing about that.
+
         Args:
             in_rows: The notes that a row asks for.
             outdated: All notes that no row asks for.
         """
         new = len(_without_kept(doomed))
+        notes = in_rows + _without_kept(outdated)
         return (
             not self._names_tab
             and is_mass_deletion(new, new)
-            and self.remote.has_other_rows_than(_keyed_questions(in_rows + outdated))
+            and self.remote.has_other_rows_than(_keyed_questions(notes))
         )
 
     def _replaced(
@@ -908,14 +916,14 @@ class NoteSync:
         Returns:
             The number of notes and the reason, or None.
         """
-        replaced = self._with_other_questions(in_rows, doomed)
+        replaced = self._with_other_questions(wanted, in_rows, doomed)
         rows = _keyed_questions(in_rows)
         if not replaced and wanted and not self.remote.known(rows):
             # These may be outdated for long. So they only count if no other note tells that
             # this is still the same tab.
-            replaced = self._with_other_questions(in_rows, outdated)
+            replaced = self._with_other_questions(wanted, in_rows, outdated)
         if not replaced and self._has_other_rows(in_rows, doomed, outdated):
-            return len(in_rows) + len(doomed), OTHER_ROWS
+            return len(in_rows) + len(_without_kept(doomed)), OTHER_ROWS
         return replaced
 
     def _may_replace(
@@ -934,14 +942,18 @@ class NoteSync:
         """
         in_rows = [(key, notes[0]) for key, notes in existing.items()]
         replaced = self._replaced(wanted, in_rows, doomed, outdated)
+        notes = [note for _, note in in_rows + outdated]
+        in_deck = {note.mid for note in notes if note.id in self._in_area}
         of_other_decks = {
             note.id
-            for _, note in in_rows + outdated
-            if note.id not in self._in_area and self._is_in_place(note)
+            for note in notes
+            if note.id not in self._in_area
+            and note.mid not in in_deck
+            and self._is_in_place(note)
         }
         if not replaced and of_other_decks:
-            # Another computer may have made these for another tab. So they do not tell
-            # whether the notes in this deck come from this one.
+            # Another computer may have made these for another tab: it has note types of its
+            # own. So they do not tell whether the notes in this deck come from this one.
             in_rows, outdated = (
                 [(key, note) for key, note in notes if note.id not in of_other_decks]
                 for notes in (in_rows, outdated)

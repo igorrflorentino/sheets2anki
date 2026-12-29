@@ -7,6 +7,7 @@ import csv
 import io
 import re
 from collections.abc import Iterable
+from collections.abc import Mapping
 from typing import Any
 
 from . import templates_and_definitions as cols
@@ -14,6 +15,8 @@ from .cloze import clean_cloze_formatting
 from .naming import BASIC
 from .naming import REVERSE
 from .naming import REVERSE_SUFFIX
+from .naming import folded
+from .naming import key_prefix
 from .naming import nfc
 from .naming import note_key
 from .naming import split_key
@@ -25,6 +28,9 @@ from .templates_and_definitions import DEFAULT_STUDENT
 _SYNC_TRUE_VALUES = frozenset(
     {"true", "1", "yes", "sim", "verdadeiro", "verdadero", "vrai", "vero", "wahr"}
 )
+# Whether notes come from a spreadsheet is decided by the questions of most of them. That
+# takes at least this many.
+FEW_NOTES = 3
 # Characters Anki removes from fields. They have to go here too, or the field would look
 # changed in every sync.
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -181,7 +187,7 @@ class RemoteDeck:
         count, known = len({text for _, text in matches}), sum(matches.values())
         if count >= 10:
             return 10 * known < len(matches)
-        return count > 2 and not known and not is_right_tab
+        return count >= FEW_NOTES and not known and not is_right_tab
 
     def has_other_rows_than(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
@@ -209,21 +215,33 @@ class RemoteDeck:
         """Counts the questions of these notes that are still in a row with the same ID."""
         return sum(self._matches(notes).values())
 
-    def renumbered(self, notes: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    def renumbered(
+        self, notes: Iterable[tuple[str, ...]], wanted: Mapping[str, Iterable[str]]
+    ) -> list[tuple[str, str]]:
         """
         Returns those of the notes, given their ID and QUESTION, whose question only has
         another ID now. That is what is left if the user has numbered the rows again.
 
-        That does not include a note if another one still has the ID of its question: there
-        were several rows with this question, and the user removed one, or changed it. If
-        there are only one or two such questions, none are returned.
+        That does not include a note if another one of the student still has the ID of its
+        question: there were several rows with this question, and the user removed one, or
+        changed it. If there are only one or two such questions, none are returned.
+
+        Args:
+            wanted: By student, the questions that they get notes of now. The rows of others,
+                or those that are not synchronized, may have the question of a deleted one.
         """
-        notes = [(key, comparable(question)) for key, question in notes]
-        gone = [note for note in notes if not self._has_question(*note)]
-        questions = {text for texts in self._questions.values() for text in texts}
-        questions -= {question for _, question in {*notes} - {*gone}} | {""}
-        found = [note for note in gone if note[1] in questions]
-        return found if len({question for _, question in found}) > 2 else []
+        content = [(key, comparable(question)) for key, question in notes]
+        gone = {note for note in content if not self._has_question(*note)}
+        found = set()
+        for student, questions in wanted.items() if gone else ():
+            prefix = key_prefix(student)
+            own = {note for note in content if folded(note[0]).startswith(prefix)}
+            still_there = {question for _, question in own - gone} | {""}
+            moved = {*map(comparable, questions)} - still_there
+            found |= {note for note in own & gone if note[1] in moved}
+        if len({question for _, question in found}) < FEW_NOTES:
+            return []
+        return [note for note in content if note in found]
 
     def _matches(self, notes: Iterable[tuple[str, ...]]) -> dict[tuple[str, str], bool]:
         """Checks for each distinct question of these notes whether a row has it."""

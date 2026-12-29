@@ -53,7 +53,6 @@ from .decks import local_deck
 from .decks import local_deck_ids
 from .decks import relink_local_decks
 from .later_notes import LaterNotes
-from .note_sync import FEW_NOTES
 from .note_sync import is_managed_tag
 from .note_type_marks import Mark
 from .note_type_marks import Marks
@@ -65,6 +64,7 @@ from .note_types import added_card_types
 from .note_types import known_students
 from .note_types import note_type_kinds
 from .note_types import note_type_owners
+from .remote_deck import FEW_NOTES
 from .remote_deck import comparable
 from .templates_and_definitions import DEFAULT_STUDENT
 from .templates_and_definitions import KEPT_TAG

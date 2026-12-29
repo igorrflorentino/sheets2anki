@@ -329,7 +329,8 @@ history:
   ends up with other ones, and if the answer is "no", nothing in the deck changes
   (`NoteSync._may_replace()`). There are three cases:
   - At least 3 questions only have other IDs now (`RemoteDeck.renumbered()`): the user has
-    numbered the rows again, for example after they inserted one in the middle.
+    numbered the rows again, for example after they inserted one in the middle. Rows of other
+    students do not count, nor do those that are not synchronized.
   - Of at least 10 questions, fewer than a tenth are still there, and most rows that have a
     note have another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the
     first one now, and the link does not name any. If it does not, 3 questions are enough,
@@ -341,9 +342,11 @@ history:
 
   Some notes stay as they are although no row asks for them: the user has moved them to
   another deck, or their row lost the name of the student. They may be outdated for long, so
-  they only count here if no other note has the question of its row. And if notes are where
-  the add-on puts them, but in another deck, another computer may have made them for another
-  tab. So they do not vouch for the notes in this deck.
+  they only count here if no other note has the question of its row. Those that have the tag
+  `sheets2anki::kept` (see below) never do. And if notes are where the add-on puts them, but in
+  another deck, another computer may have made them for another tab, with note types of its
+  own. So they do not vouch for the notes in this deck, unless it has some with these, too:
+  then the user has only moved a subdeck.
 - If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes and more
   than 2, the add-on asks first (`note_sync.is_mass_deletion()`). Those that the user moved to
   other decks do not count for this. After a "no", it asks before every deletion in this deck
