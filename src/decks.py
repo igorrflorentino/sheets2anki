@@ -411,9 +411,15 @@ def _deck_with_notes_of(
     """
     rows = remote_deck.notes if remote_deck else ()
     students = {student for row in rows for student in row_students(row)}
-    marked = Marks(col).of(_tab_of(deck_key))
+    marks, tab = Marks(col), _tab_of(deck_key)
+    marked = marks.of(tab)
+    note_types = {*(marked or note_types_by_title(col, remote_name, students))}
+    if not marked:
+        # Perhaps they come from a computer that has the other kind of link, and the title
+        # has changed since. ``_can_adopt`` compares the questions.
+        marked = marks.in_doubt(tab)
+        note_types |= marked.keys()
     students.update(mark.student for mark in marked.values())
-    note_types = marked or note_types_by_title(col, remote_name, students)
     found: Counter[str] = Counter()
     for deck_id, cards in anki_ops.card_counts(col, note_types).items():
         if main := main_deck_name(col.decks.name(deck_id), students):

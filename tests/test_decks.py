@@ -1147,6 +1147,82 @@ class TestLocalDeck:
 
         assert found == (deck_id, "Medicine::Bio", False)
 
+    @pytest.fixture
+    def came_later(self, col, connect):
+        """
+        Synchronizes a spreadsheet on another computer. Here, it was connected before the
+        collection came from there, so its deck here does not exist any more.
+        """
+
+        def prepare(gid_there, gid, title="Biology 2027"):
+            there = connect("S1", gid=gid_there)
+            there.sync(ROW)
+            deck_id = there.deck_id
+            cm.forget_deck(cm.disconnect_deck(there.url))
+            url = there.url.partition("#")[0] + (f"#gid={gid}" if gid else "")
+            name = f"Sheets2Anki::{title}"
+            info = cm.create_deck_info(url, 12345, name, title, sheet_gid=gid)
+            cm.add_remote_deck(url, info)
+            return deck_id
+
+        return prepare
+
+    @pytest.mark.parametrize("gids", [(None, None), (None, "0"), ("0", None)])
+    @pytest.mark.parametrize("title", ["Biology", "Biology 2027"])
+    def test_the_collection_came_later(
+        self, col, came_later, remote_deck, students, gids, title
+    ):
+        # Regression: if the title had changed, and only one of the links named the tab, it
+        # got a second deck, and all notes were made again.
+        deck_id = came_later(*gids, title)
+
+        found = ensure_local_deck(col, "S1", remote_deck(ROW))
+
+        assert found == (deck_id, "Sheets2Anki::Biology", False)
+
+    @pytest.mark.parametrize(
+        ("gids", "row", "is_known"),
+        [
+            ((None, "0"), OTHER_ROW, False),
+            (("7", "8"), ROW, False),
+            ((None, "0"), ROW, True),
+        ],
+    )
+    def test_another_tab_came_later(
+        self, col, came_later, remote_deck, gids, row, is_known
+    ):
+        """If the settings know the other one, the notes are its own."""
+        deck_id = came_later(*gids)
+        if is_known:
+            [note_type_id] = Marks(col).of(f"S1#{gids[0] or ''}")
+            meta = cm.get_meta()
+            other = cm.create_deck_info("", None, "Gone", "Biology", sheet_gid=gids[0])
+            meta["disconnected_decks"]["S2#"] = other | {
+                "note_types": {str(note_type_id): "x"}
+            }
+            cm.save_meta(meta)
+
+        found_id, name, was_created = ensure_local_deck(col, "S1", remote_deck(row))
+
+        assert (name, was_created) == ("Sheets2Anki::Biology 2027", True)
+        assert found_id != deck_id
+
+    def test_a_copy_with_the_other_kind_of_link(
+        self, col, came_later, connect, remote_deck
+    ):
+        """A mark that names the tab tells more than one that does not."""
+        deck_id = came_later("7", "7", "Biology")
+        col.decks.rename(deck_id, "Medicine::Bio")
+        other = connect("S2")
+        other.sync(ROW)
+        [note_type_id] = map(int, other.info["note_types"])
+        put_mark(col, note_type_id, "S1#", "Ana", "Basic")
+        cm.forget_deck(cm.disconnect_deck(other.url))
+
+        found = ensure_local_deck(col, "S1", remote_deck(ROW))
+
+        assert found == (deck_id, "Medicine::Bio", False)
+
     @pytest.mark.parametrize("name", ["Sheets2Anki::Biology", "Medicine::Bio"])
     def test_the_tab_that_is_followed(self, col, connect, remote_deck, name):
         """
