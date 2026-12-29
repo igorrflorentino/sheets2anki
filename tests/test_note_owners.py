@@ -559,12 +559,13 @@ class TestTheDeckOfLastYear:
         assert this_year.notes()["Ana_1"]["QUESTION"] == "?"
         assert not stats.warnings
 
-    def test_a_new_student(self, this_year, unchanged):
+    @pytest.mark.parametrize("question", ["new 9", "old 9"])
+    def test_a_new_student(self, this_year, unchanged, question):
         """The notes of the others tell where those of the student come from."""
-        stats = this_year.sync(*self.NEW, self.NEW_BIA)
+        stats = this_year.sync(*self.NEW, ["9", question, "b", "true", "Bia"])
 
         assert counts(stats) == {"unchanged": 3, "created": 1}
-        assert this_year.notes()["Bia_9"]["QUESTION"] == "new 9"
+        assert this_year.notes()["Bia_9"]["QUESTION"] == question
 
     def test_each_student_counts_alone(self, this_year, unchanged):
         """All together, few notes have a counterpart in the deck of last year."""

@@ -7,6 +7,7 @@ from src import backup_system as bs
 from src import config_manager as cm
 from src import decks
 from src.note_type_marks import Marks
+from src.note_type_marks import move_marks
 from tests import tabs
 from tests.backups import ROW
 from tests.backups import ROW_2
@@ -393,3 +394,43 @@ class TestACopyOfTheTab:
         }
         first_tab = (30 if is_complete else 50,) * 12
         assert found == {tuple(copy.values()), first_tab}
+
+
+def test_the_tab_has_a_deck_of_its_own_now(col, web, add_deck, students, tmp_path):
+    """
+    The link in the backup names no tab, but the mark does, because another computer uses the
+    one of the tab. Since then, the user has done so here, too, with a new deck, and has put
+    another tab in front. So the restored notes only belong to the first link.
+    """
+
+    def disconnect():
+        [info] = cm.get_remote_decks().values()
+        return cm.disconnect_deck(info["remote_deck_url"])
+
+    students("Ana")
+    cm.set_auto_backup_config(enabled=False)
+    add_deck(tabs.publish(web, "S1", rows("q")))
+    assert sync() == {"created": 12}
+    [note_type_id] = Marks(col).of("S1#")
+    move_marks(col, [note_type_id], "S1#7")
+    bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    anki_ops.remove_decks(col, decks.own_area(col, tab := disconnect()))
+    cm.forget_deck(tab)
+    col.models.remove(note_type_id)
+    link = tabs.publish(web, "S1", rows("q"), gid="7")
+    add_deck(link)
+    assert sync() == {"created": 12}
+    disconnect()
+    add_deck(tabs.publish(web, "S1", rows("first tab")))
+    assert sync() == {"created": 12}
+
+    assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 12
+
+    # Both have the same content. But a change of the tab only changes its own notes.
+    disconnect()
+    add_deck(link)
+    assert sync() == {"unchanged": 12}
+    tabs.publish(web, "S1", rows("q", 10), gid="7")
+    assert sync() == {"deleted": 2, "unchanged": 10}
+    assert [*cm.get_disconnected_decks()] == ["S1#"]
+    assert len(col.find_notes(f"deck:{FIRST}")) == 12

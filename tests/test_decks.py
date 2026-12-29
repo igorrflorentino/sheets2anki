@@ -245,7 +245,10 @@ class TestReconnecting:
 
         assert deck_name(col, again) == f"Sheets2Anki::{name}"
 
-    def test_the_deck_is_gone_but_not_its_notes(self, col, connect, study):
+    @pytest.mark.parametrize("gid", [None, "0"])
+    def test_the_deck_is_gone_but_not_its_notes(
+        self, col, connect, remote_deck, study, gid
+    ):
         # Regression: the note types were forgotten as well, so the notes the user had
         # moved elsewhere were not recognized. The next sync made a copy of each.
         deck = connect()
@@ -256,9 +259,10 @@ class TestReconnecting:
         col.set_deck([card.id for card in note.cards()], col.decks.id("Mine"))
         col.decks.remove([deck_id_of(cm.get_disconnected_decks()["SHEET1#"])])
 
-        again = connect(name="Biology 2")
+        again = connect(name="Biology 2", gid=gid, content=remote_deck(ROW))
 
         assert deck_name(col, again) == "Sheets2Anki::Biology 2"
+        assert not cm.get_disconnected_decks()
         assert again.sync(ROW).unchanged == 1
         assert col.note_count() == 1
         [name] = again.info["note_types"].values()
@@ -650,6 +654,22 @@ class TestReconnecting:
         assert (again.info["sheet_gid"], again.info["followed_gid"]) == (None, "7")
         assert Marks(col).tabs_of("S1").keys() == {"S1#7"}
 
+    def test_all_notes_are_in_a_deck_of_the_user(
+        self, col, connect, marked, remote_deck
+    ):
+        """
+        On another computer, the link names the tab. So the marks tell that it is the same
+        one, although all questions are others now.
+        """
+        deck_id = (deck := marked(Ana="S1#7", Bia="S1#7")).deck_id
+        col.set_deck(col.find_cards(""), col.decks.id("Mine"))
+        cm.disconnect_deck(deck.url)
+
+        again = connect("S1", gid="7", content=remote_deck(*self.TAB_8))
+
+        assert again.deck_id == deck_id
+        assert cm.get_disconnected_decks() == {}
+
     def test_a_subdeck_of_another_link(self, col, connect, marked, remote_deck):
         """The user has moved the notes for which the other link had made a note type."""
         deck_id = (deck := marked(Ana="S1#7", Bia="S1#")).deck_id
@@ -687,6 +707,18 @@ class TestReconnecting:
             col.decks.rename(subdeck, f"Mine::{student}")
 
         assert decks.gid_in_use(col, deck.key) == gid
+
+    def test_the_notes_that_tell_whose_the_note_types_are(self, col, marked):
+        """Those that the user has moved out of the deck do not, although they are more."""
+        rows = [[str(n), f"q{n}", "a", "true", "Ana"] for n in (2, 3)]
+        rows.append(["4", "q4", "a", "true", "Caio"])
+        deck = marked(*rows, Ana="S1#7", Bia="S1#", Caio="S1#8")
+        subdeck = col.decks.by_name("Sheets2Anki::Biology::Ana")
+        col.decks.rename(subdeck, "Mine::Ana")
+
+        decks.apply_marks(col)
+
+        assert len(deck.info["note_types"]) == 3
 
     def test_a_deck_without_notes(self, col, marked):
         """The marks of its note types still tell which tab it is for."""
