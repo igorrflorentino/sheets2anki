@@ -326,6 +326,32 @@ class TestTheSameSpreadsheet:
         use("B")
         assert sync() == {"unchanged": 24}
 
+    @pytest.mark.parametrize("links", [(None, "0"), ("0", None)])
+    def test_a_new_note_type_with_a_name_of_the_user(
+        self, col, use, publish, add_deck, content, links
+    ):
+        """
+        This computer has no other notes in the deck that tell that both links lead to the
+        same tab.
+        """
+        questions = rows("q")
+        for name, gid in zip("AB", links, strict=True):
+            use(name)
+            add_deck(publish("S1", questions, gid=gid))
+            sync()
+        col.set_deck(col.find_cards(""), col.decks.id("Mine"))
+        for gid in links:
+            publish("S1", questions, "Ana, Bia", gid=gid)
+        assert sync() == {"created": 12, "unchanged": 12}
+        note_type_id = col.models.id_for_name("Sheets2Anki - Biology - Bia - Basic")
+        col.models.update_dict({**col.models.get(note_type_id), "name": "Mine"})
+        before = content()
+
+        use("A")
+
+        assert sync() == {"unchanged": 24}
+        assert content().keys() == before.keys()
+
     @pytest.mark.parametrize("link", ["share", "tab"])
     @pytest.mark.parametrize("name", ["A", "C"])
     def test_a_new_student_before_it_is_connected(

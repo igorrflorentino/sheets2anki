@@ -902,9 +902,13 @@ class TestLocalDeck:
         assert found == [f"Sheets2Anki::{name}", row != ROW]
         assert (deck_id == in_anki) == (row == ROW)
 
-    def test_a_deck_that_was_imported_again(self, col, connect, remote_deck):
-        """It has another id then. The user may have renamed its note types."""
-        deck = connect()
+    @pytest.mark.parametrize("row", [ROW, OTHER_ROW])
+    def test_a_deck_that_was_imported_again(self, col, connect, remote_deck, row):
+        """
+        It has another id then. The user may have renamed its note types, and corrected all
+        questions: the marks tell.
+        """
+        deck = connect(gid="7")
         deck.sync(ROW)
         [note] = deck.notes().values()
         note_type = note.note_type()
@@ -912,11 +916,12 @@ class TestLocalDeck:
         col.models.update_dict(note_type)
         old_id = deck.deck_id
         col.decks.rename(old_id, "Exported")
+        subdeck = get_subdeck_name("Sheets2Anki::Biology", {}, "Ana")
+        col.set_deck([card.id for card in note.cards()], col.decks.id(subdeck))
         new_id = col.decks.id("Sheets2Anki::Biology")
-        col.set_deck([card.id for card in note.cards()], new_id)
         col.decks.remove([old_id])
 
-        found = ensure_local_deck(col, deck.key, remote_deck(ROW))
+        found = ensure_local_deck(col, deck.key, remote_deck(row))
 
         assert found == (new_id, "Sheets2Anki::Biology", False)
 
@@ -1548,6 +1553,20 @@ class TestDeckOfAnotherOne:
         # Nothing else changes. The next synchronization makes a deck for it.
         assert biology.info == {**before, "local_deck_id": None}
         assert before["local_deck_id"] and not before["other_deck_ids"]
+
+    def test_only_the_others_notes_are_certain(
+        self, col, connect, biology, students, remote_deck
+    ):
+        """Then the questions of the rest prove nothing: one may be a copy of the other."""
+        deck_id = biology.deck_id
+        self.move_others(col, connect, self.IN_PLACE)
+        unmarked = [*map(int, cm.get_remote_decks()["S2"]["note_types"])]
+        remove_later_marks(col, unmarked, {})
+        cm.save_meta(cm.complete_meta({}))
+        students("Ana")
+
+        assert connect("S2", content=remote_deck(ROW)).deck_id != deck_id
+        assert connect("S1", content=remote_deck(ROW)).deck_id == deck_id
 
     def test_the_user_moved_them_there(self, col, connect, biology):
         """The add-on does not put cards directly into a local deck."""

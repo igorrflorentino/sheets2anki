@@ -357,6 +357,20 @@ class TestSettings:
 
         assert Marks(col).of("S1#").keys() == {note_type_id}
 
+    def test_a_name_that_tells_no_student(self, col, connect):
+        """The settings are damaged."""
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        without_marks(col)
+        [note_type_id] = map(int, deck.info["note_types"])
+        cm.update_deck_info("S1", note_types={str(note_type_id): "Nothing"})
+        types = note_types.DeckNoteTypes(col, deck.url, [deck.deck_id])
+        types.examined({note_type_id: set()})
+
+        types.mark()
+
+        assert KEY not in col.models.get(note_type_id)
+
     def test_a_sheet_without_a_row_that_counts(self, col, connect):
         """Then nobody looks at the notes that they have in other decks."""
         deck = connect("S1")

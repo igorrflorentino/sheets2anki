@@ -153,7 +153,7 @@ def main_deck_name(deck_name: str, students: Iterable[str]) -> str:
     names = deck_name.split("::")
     main = names[:-_SUBDECK_LEVELS]
     levels = {_student_level(student).casefold() for student in students}
-    return "::".join(main) if main and names[len(main)].casefold() in levels else ""
+    return "::".join(main) if names[len(main)].casefold() in levels else ""
 
 
 def existing_local_decks(col: Any, deck_info: dict[str, Any]) -> list[dict[str, Any]]:

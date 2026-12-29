@@ -1103,6 +1103,17 @@ class TestOtherQuestions:
         assert deck.sync(*moved, confirm_replacement=confirm).unchanged == 12
         assert len(confirm) == 2
 
+    def test_a_note_that_stays_does_not_hide_the_others(self, deck, confirm):
+        """All that have a row were numbered again, but these are only a few."""
+        rows = self.rows("q", range(1, 5))
+        deck.sync(*rows, ["9", "old", "a", "true", "Ana"])
+        moved = [[str(n % 4 + 1), *row[1:]] for n, row in enumerate(rows, 1)]
+        moved.append(["9", "new", "a", "false", "Ana"])
+
+        deck.sync(*moved, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 4, True)]
+
     @pytest.mark.parametrize("change", ["students", "rows"])
     def test_nothing_is_synchronized(self, deck, students, confirm, change):
         """Then no question ends up with other reviews."""
