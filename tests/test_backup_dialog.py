@@ -317,6 +317,7 @@ class TestRestoring:
         question, result = dialogs.texts
         warning = "Restoring decks keeps the next AnkiWeb sync from merging"
         assert (warning in question) == is_logged_in
+        assert question.endswith("in the safety backup afterwards.") != is_logged_in
         assert "Restore Complete" in result
         notice = "The decks were replaced, so the next AnkiWeb sync cannot merge"
         assert (notice in result) == is_logged_in

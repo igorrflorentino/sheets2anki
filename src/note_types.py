@@ -139,7 +139,7 @@ def register_marked(
     for note_type_id, mark in marks.of(tab).items():
         if is_named or note_type_id not in of_others:
             name = naming.note_type_name(deck_info["remote_deck_name"], *mark.owner)
-            registered.setdefault(str(note_type_id), name)
+            registered[str(note_type_id)] = name
             # Whoever marked it has examined its notes.
             deck_info["unclear_notes"].setdefault(str(note_type_id), [])
 
@@ -300,9 +300,8 @@ class DeckNoteTypes:
         certain = {*self._examined_now, *self._marked, *self._in_doubt}
         for note_type_id in self.exclusive & self._unclear.keys() & certain:
             student, kind = self.owners.get(note_type_id, (None, ""))
-            if not student or not self._col.models.get(note_type_id):
-                continue
-            if unclear.isdisjoint(note_ids_of_types(self._col, [note_type_id])):
+            notes = note_ids_of_types(self._col, [note_type_id])
+            if student and unclear.isdisjoint(notes):
                 put_mark(self._col, note_type_id, self._tab, student, kind)
 
     def _use(self, note_type_id: int, owner: Owner) -> None:
@@ -354,13 +353,11 @@ class DeckNoteTypes:
         an old backup. Version 3.0.3 also lost track of them when a deck was connected
         again: it registered new ones, without a single note.
 
+        Those that are marked for this tab are registered already (see ``register_marked``).
+
         Args:
-            is_ours: Looks at the notes of a note type, because the name is no proof. Its
-                mark is one.
+            is_ours: Looks at the notes of a note type, because the name is no proof.
         """
-        for note_type_id in self._marked.keys() - self.registered - self._foreign:
-            # Whoever marked it has examined its notes.
-            self._remember(*self._marked[note_type_id].owner, note_type_id, True)
         found = note_types_by_title(self._col, self._deck, known_students())
         found |= {i: mark.owner for i, mark in self._in_doubt.items()}
         candidates = found.keys() - self.registered - self._foreign

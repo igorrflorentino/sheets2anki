@@ -679,13 +679,18 @@ class TestErrors:
             assert dialog.add_button.isEnabled()
 
     def test_the_dialog_is_closed_during_the_download(self, dialog, web, monkeypatch):
-        released = threading.Event()
-        monkeypatch.setattr(add_deck_dialog, "_download", lambda *_: released.wait(10))
+        released, replies = threading.Event(), []
+
+        def wait(*_):
+            replies.append(released.wait(10))
+
+        monkeypatch.setattr(add_deck_dialog, "_download", wait)
         QTimer.singleShot(0, dialog.reject)
 
         enter(dialog, web.url("S1"))
-        released.set()
 
+        assert not replies  # Nobody waits for it any more.
+        released.set()
         assert not dialog.isVisible()
         assert not dialog.add_button.isEnabled()
 

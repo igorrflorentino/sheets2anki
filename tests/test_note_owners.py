@@ -1076,6 +1076,7 @@ class TestNoteTypesOfVersion303:
         card = study(note)
         name = "Sheets2Anki - Biology - Ana - Basic"
         config_manager.register_note_types(deck.url, {note.mid: name})
+        without_marks(col)
 
         assert counts(deck.sync(row, headers=FULL)) == {"updated": 1, "unchanged": 1}
         assert counts(deck.sync(row, headers=FULL)) == {"unchanged": 2}

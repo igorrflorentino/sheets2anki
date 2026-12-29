@@ -24,6 +24,7 @@ from src.note_type_marks import put_mark
 from src.note_type_marks import read_marks
 from src.note_type_marks import remove_later_marks
 from src.note_type_marks import remove_wrong_marks
+from tests.conftest import counts
 from tests.conftest import without_marks
 
 pytestmark = pytest.mark.integration
@@ -482,6 +483,8 @@ class TestBackups:
 
         flag_restored(col, [marked, unmarked])
 
+        # This must never change, either.
+        assert col.models.get(unmarked)[KEY] == {"restored": True}
         assert Marks(col).restored == {unmarked}
         assert Marks(col).of("S1#7").keys() == {marked}
         put_mark(col, unmarked, "S1#7", "Ana", BASIC)
@@ -547,6 +550,39 @@ class TestSettings:
         deck.sync(*self.ROWS)
         assert Marks(col).of("S1#")
 
+    def test_a_sheet_without_a_row_and_the_other_link(self, col, connect):
+        """The mark names no tab, so nobody knows yet whether it was made for this one."""
+        deck = connect("S1", gid="7")
+        deck.sync(*self.ROWS)
+        [note_type_id] = map(int, deck.info["note_types"])
+        without_marks(col)
+        put_mark(col, note_type_id, "S1#", "Ana", BASIC)
+        cm.update_deck_info(deck.key, unclear_notes={})
+
+        deck.sync(*((*row[:3], "false", "Ana") for row in self.ROWS))
+
+        assert Marks(col).of("S1#").keys() == {note_type_id}
+        deck.sync(*self.ROWS)
+        assert Marks(col).of("S1#7").keys() == {note_type_id}
+
+    def test_a_renamed_type_that_was_made_for_the_other_link(self, col, connect):
+        """Only the mark tells for which student and kind it is."""
+        deck = connect("S1", gid="7")
+        deck.sync(*self.ROWS)
+        notes = deck.notes()
+        note_type = notes["Ana_1"].note_type()
+        note_type["name"] = "My favourite"
+        col.models.update_dict(note_type)
+        without_marks(col)
+        put_mark(col, note_type["id"], "S1#", "Ana", BASIC)
+        cm.update_deck_info(deck.key, note_types={}, unclear_notes={})
+        col.set_deck(notes["Ana_1"].card_ids(), col.decks.id("Mine"))
+
+        stats = deck.sync(*self.ROWS, ("3", "q3", "a", "true", "Ana"))
+
+        assert counts(stats) == {"created": 1, "unchanged": 3}
+        assert {note.mid for note in deck.notes().values()} == {note_type["id"]}
+
     @pytest.mark.parametrize("is_connected", [True, False])
     def test_they_win_over_the_settings(self, col, connect, is_connected):
         first, second = connect("S1"), connect("S2", "Physics")
@@ -567,6 +603,25 @@ class TestSettings:
         assert known["Physics"]["note_types"] == others
         # Whoever marked it has looked at all its notes.
         assert known["Physics"]["unclear_notes"] == {i: [] for i in others}
+
+    @pytest.mark.parametrize(
+        "name", ["Nothing", "Sheets2Anki - Biology - Bia - Cloze", "Mine - Basic"]
+    )
+    def test_they_tell_the_student_and_the_kind(self, col, connect, name):
+        """Whatever the settings say, and even if the user has renamed the note type."""
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        note_type = deck.notes()["Ana_1"].note_type()
+        note_type["name"] = "Mine"
+        col.models.update_dict(note_type)
+        cm.update_deck_info("S1", note_types={str(note_type["id"]): name})
+
+        stats = deck.sync(*self.ROWS, ("3", "q3", "a", "true", "Ana"))
+
+        assert counts(stats) == {"created": 1, "unchanged": 3}
+        assert {note.mid for note in deck.notes().values()} == {note_type["id"]}
+        name = "Sheets2Anki - Biology - Ana - Basic"
+        assert deck.info["note_types"] == {str(note_type["id"]): name}
 
     def test_a_deck_with_notes_of_the_user(self, col, connect, add_basic):
         """There are no others, but they do not tell that it is another one's."""
