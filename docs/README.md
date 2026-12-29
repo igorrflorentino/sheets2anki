@@ -477,9 +477,9 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   the backup turns off, and those that a backup of an older version left out. So do those of a
   spreadsheet that the settings do not know, for example because it was connected on another
   computer: it may be a copy with the same rows, but the marks of its note types tell that it
-  is another one (`Marks.of_unknown()`). If one card of a new note stays, for example because
-  the user moved it to another deck, all of them do: a sync only creates whole notes. The user
-  is told how many there are, too.
+  is another one (`Marks.of_unknown()`). If one card of a new note or of a copy stays, for
+  example because the user moved it to another deck, all of them do: a sync only creates whole
+  notes. The user is told how many there are, too.
 - Notes that are only in other decks of the user keep their content, tags and history, even if
   the backup has them. If they do not exist any more, they come back.
 - So the backup may have notes that still exist, because some of their cards stay. Anki's

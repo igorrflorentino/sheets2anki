@@ -1409,7 +1409,12 @@ def _missing_cards(
             for original in in_backup[card.content]
         )
 
-    return missing - {i for i in missing & plan.later_cards if is_copy(plan.known[i])}
+    copies = {i for i in missing & plan.later_cards if is_copy(plan.known[i])}
+    # If one card of a note stays, all of them do (see ``_new_cards``).
+    staying = (plan.known.keys() - plan.cards) | same | (missing - copies)
+    staying = (staying - plan.new_cards) & plan.known.keys()
+    notes = {plan.known[card_id].note_id for card_id in staying}
+    return missing - {i for i in copies if plan.known[i].note_id not in notes}
 
 
 def _forget_backup(

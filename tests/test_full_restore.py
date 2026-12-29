@@ -68,6 +68,22 @@ def move_to_filtered_deck(col, search):
     return deck_id
 
 
+def add_card_type(col, note, name="Mine", field="ANSWER"):
+    """Adds a card type to the note type of a note, as the user can do."""
+    note_type, added = note.note_type(), col.models.new_template(name)
+    added["qfmt"], added["afmt"] = f"{{{{{field}}}}}", "{{QUESTION}}"
+    col.models.add_template(note_type, added)
+    col.models.update_dict(note_type)
+
+
+def add_copy(col, note, deck_name):
+    """Adds a copy of a note, like "Create Copy" in Anki."""
+    copy = col.new_note(note.note_type())
+    copy.fields, copy.tags = [*note.fields], [*note.tags]
+    col.add_note(copy, col.decks.id(deck_name))
+    return copy
+
+
 def made_card(
     tab,
     question="Q?",
@@ -358,9 +374,7 @@ class TestFullRestore:
         before = state(col)
         deck.sync(ROW, ROW_2, ROW_3)
         original = deck.notes()[f"Ana_{row}"]
-        copy = col.new_note(original.note_type())
-        copy.fields, copy.tags = [*original.fields], [*original.tags]
-        col.add_note(copy, original.cards()[0].did)
+        add_copy(col, original, col.decks.name(original.cards()[0].did))
 
         restored = bs.restore_backup(tmp_path / "b.zip")
 
@@ -391,13 +405,11 @@ class TestFullRestore:
         card if another one of the note has its number.
         """
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
-        note_type = deck.notes()["Ana_1"].note_type()
-        added = col.models.new_template("Mine")
-        added["qfmt"], added["afmt"] = "{{ANSWER}}", "{{QUESTION}}"
-        col.models.add_template(note_type, added)
+        add_card_type(col, deck.notes()["Ana_1"])
         if is_first:
-            col.models.reposition_template(note_type, added, 0)
-        col.models.update_dict(note_type)
+            note_type = deck.notes()["Ana_1"].note_type()
+            col.models.reposition_template(note_type, note_type["tmpls"][1], 0)
+            col.models.update_dict(note_type)
         assert deck.sync(ROW, ROW_2, ROW_3).created == 1
 
         def mine():
@@ -421,13 +433,9 @@ class TestFullRestore:
     def test_card_types_that_replaced_ours(self, col, deck, tmp_path):
         """Their cards stay, although the notes do not have an older one any more."""
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
-        note_type = deck.notes()["Ana_1"].note_type()
         for name, field in (("Mine", "ANSWER"), ("Mine too", "ID")):
-            added = col.models.new_template(name)
-            added["qfmt"], added["afmt"] = f"{{{{{field}}}}}", "{{QUESTION}}"
-            col.models.add_template(note_type, added)
-        col.models.update_dict(note_type)
-        note_type = col.models.get(note_type["id"])
+            add_card_type(col, deck.notes()["Ana_1"], name, field)
+        note_type = deck.notes()["Ana_1"].note_type()
         col.models.remove_template(note_type, note_type["tmpls"][0])
         col.models.update_dict(note_type)
         mine = sorted(col.find_cards("card:Mine*"))
@@ -446,15 +454,9 @@ class TestFullRestore:
         copy, which is in a deck of the user, but not its new card.
         """
         original = deck.notes()["Ana_1"]
-        copy = col.new_note(original.note_type())
-        copy.fields = [*original.fields]
-        col.add_note(copy, col.decks.id("Medicine"))
+        add_copy(col, original, "Medicine")
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
-        note_type = original.note_type()
-        added = col.models.new_template("Mine")
-        added["qfmt"], added["afmt"] = "{{ANSWER}}", "{{QUESTION}}"
-        col.models.add_template(note_type, added)
-        col.models.update_dict(note_type)
+        add_card_type(col, original)
         mine = sorted(col.find_cards("card:Mine"))
         assert len(mine) == 3
 
@@ -462,6 +464,23 @@ class TestFullRestore:
 
         assert (restored.kept_cards, restored.deleted_cards) == (2, 0)
         assert sorted(col.find_cards("card:Mine")) == mine
+
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Exam", "Exam"])
+    def test_a_later_copy_has_a_card_type_added_since(self, col, deck, tmp_path, name):
+        """The backup has the same note, but not this card of it."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        original = deck.notes()["Ana_1"]
+        add_card_type(col, original)
+        copy = add_copy(col, original, "Sheets2Anki::Exam")
+        cards = copy.card_ids()
+        col.set_deck(cards[1:], col.decks.id(name))
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: only the added card of the copy stayed, and nobody said so.
+        assert col.get_note(copy.id).card_ids() == cards
+        in_root_deck = {"Sheets2Anki::Exam": 4, "Exam": 3}[name]
+        assert (restored.kept_cards, restored.deleted_cards) == (in_root_deck, 0)
 
     @pytest.mark.parametrize("moved", [[], [1], [2], [1, 2]])
     def test_a_new_note_with_two_cards(self, col, deck, tmp_path, moved):
@@ -1819,7 +1838,7 @@ class TestLostCards:
             assert lost(certain, certain, uncertain, restored=both) == {3}
 
     def test_unknown_ones_are_compared_by_question(self, lost, nobody_knows):
-        same, other = self.card(None), self.card(None, "other")
+        same, other = self.card(None), self.card(None, "other", note_id=1)
         # Both may be the user's if they are not newer than the backup.
         assert lost(same, other) == {1, 2}
         assert lost(same, other, later=[1, 2]) == {2}
