@@ -485,8 +485,12 @@ def _learn_from_marks(col: Any, url: str) -> None:
     they were connected on another computer, or the settings were lost.
     """
     check_note_types(col)
+    remembered = _remembered_tabs(url)
+    known = {int(i) for info in remembered.values() for i in info["note_types"]}
     for tab, marks in Marks(col).tabs_of(get_deck_id(url)).items():
-        if tab in get_disconnected_decks():
+        # If one that is remembered has the same note types, it is the other kind of link to
+        # the same tab (see ``Marks.in_doubt``).
+        if tab in remembered or marks.keys() & known:
             continue
         found = (
             naming.title_in(col.models.get(note_type_id)["name"], *mark.owner)

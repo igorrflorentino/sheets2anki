@@ -203,6 +203,28 @@ class TestPreview:
         assert cm.get_remote_decks()["S1"]["local_deck_id"] == deck_id
         assert cm.get_disconnected_decks() == {}
 
+    @pytest.mark.parametrize(
+        "gids", [("0", None, None), ("0", None, "0"), (None, "0", None, "0")]
+    )
+    def test_both_links_of_the_first_tab_in_turns(self, col, web, gids):
+        # Regression: the marks of the note types go on naming the tab, so the deck was
+        # taken for the one of another tab. The spreadsheet got a second, empty one.
+        web.sheet("S1", [HEADERS, *ROWS[:2]], title="Biology", gid="0")
+        url = web.sheet("S1", [HEADERS, *ROWS[:2]], title="Biology")
+        deck_ids, note_ids = set(), set()
+        for gid in gids:
+            dialog = AddDeckDialog()
+            dialog.show()
+            enter(dialog, url.replace("?usp=sharing", f"#gid={gid}") if gid else url)
+            dialog.add_button.click()
+            syncDecks()
+            deck_ids.add(cm.get_remote_decks()["S1"]["local_deck_id"])
+            note_ids.update(col.find_notes(""))
+            assert cm.get_disconnected_decks() == {}
+            cm.disconnect_deck(url)
+
+        assert (len(deck_ids), len(note_ids)) == (1, 1)
+
     @pytest.mark.parametrize("is_deleted", [False, True])
     def test_a_link_of_another_tab(self, dialog, web, disconnected, is_deleted):
         disconnected("0")
