@@ -22,6 +22,7 @@ from src.backup_system import BackupError
 from src.deck_options import apply_automatic_deck_options_system
 from src.note_type_marks import Marks
 from src.note_types import update_existing_note_type_templates
+from src.remote_deck import comparable
 from src.templates_and_definitions import KEPT_TAG
 from tests.backups import ROW
 from tests.backups import ROW_2
@@ -1928,7 +1929,7 @@ class TestPlanning:
         # Versions differ in how they write clozes and spaces.
         content = {(f"Ana_{n}", f"Q{n}x") for n in present}
         alike = {("SHEET1#", "SHEET1#0"): content}
-        plan = types.SimpleNamespace(look_alikes=alike, other_questions={})
+        plan = types.SimpleNamespace(look_alikes=alike, rows_in_other_decks={})
         found = {"SHEET1#": deck.deck_id}
 
         expected = pytest.raises(backup_decks._SameTab)
@@ -1951,41 +1952,64 @@ class TestPlanning:
         ],
     )
     def test_whether_a_tab_has_other_questions_now(
-        self, col, connect, students, present, in_both, restored, are_others
+        self, present, in_both, restored, are_others
     ):
         """The rows may have other IDs, and there may be a note of each row for two."""
-        students("Ana", "Bia")
-        deck = connect()
-        questions = [f"q{n}" for n in range(restored)]
-        deck.sync(
-            *([str(n), q, "a", "true", "Ana, Bia"] for n, q in enumerate(questions))
-        )
-        new = [f"new {n}" for n in range(present - in_both)]
-        now = dict.fromkeys([*questions[:in_both], *new], {"guid"})
-        plan = types.SimpleNamespace(look_alikes={}, other_questions={"SHEET1#": now})
-        found = {"SHEET1#": deck.deck_id}
+        students = ("Ana", "Bia")
+        then = {(f"{name}_{n}", f"q{n}") for name in students for n in range(restored)}
+        questions = [f"{'q' if n < in_both else 'new '}{n}" for n in range(present)]
+        now = {
+            (f"{name}_{n + 1}", text): {f"guid of {name} {n}"}
+            for name in students
+            for n, text in enumerate(questions)
+        }
 
-        expected = pytest.raises(backup_decks._OtherNotes)
-        with expected if are_others else contextlib.nullcontext():
-            backup_decks._compare_with_backup(col, plan, found)
+        assert backup_decks._has_other_notes(now, then, {"guid"}) == are_others
 
     @pytest.mark.parametrize(("in_both", "are_others"), [(1, True), (2, False)])
-    def test_whether_a_tab_has_other_notes_now(
-        self, col, connect, students, in_both, are_others
-    ):
+    def test_whether_a_tab_has_other_notes_now(self, in_both, are_others):
         """All questions are others. But if a backup is from another computer, the user may
         have replaced those of the same notes there."""
-        students("Ana")
-        deck = connect()
-        deck.sync(*([str(n), f"q{n}", "a", "true", "Ana"] for n in range(11)))
-        guids = [note.guid for note in deck.notes().values()][:in_both]
-        now = {f"new {n}": {f"guid {n}"} | {*guids[n : n + 1]} for n in range(11)}
-        plan = types.SimpleNamespace(look_alikes={}, other_questions={"SHEET1#": now})
-        found = {"SHEET1#": deck.deck_id}
+        then = {(f"Ana_{n}", f"q{n}") for n in range(11)}
+        now = {(f"Ana_{n}", f"new {n}"): {f"guid {n}", f"copy {n}"} for n in range(11)}
+        guids = {"guid of another note", *(f"guid {n}" for n in range(in_both))}
 
-        expected = pytest.raises(backup_decks._OtherNotes)
-        with expected if are_others else contextlib.nullcontext():
-            backup_decks._compare_with_backup(col, plan, found)
+        assert backup_decks._has_other_notes(now, then, guids) == are_others
+
+    @pytest.mark.parametrize(
+        ("before", "after", "are_others"),
+        [
+            ("Where is {}?", "<b>Where is {}?</b>", False),
+            ("Where is {}?", '<div class="big">where&nbsp;is<br>{}</div>', False),
+            ("<i>Where</i> is {}", "Where is {}.", False),
+            ("Where is {}?", "Where was {}?", True),
+            # Only the picture tells what the question is.
+            ('What is it? <img src="a{}">', 'What is it? <img src="b{}">', True),
+            (
+                'What is it? <img src="a{}">',
+                '<b>What is it?</b> <img src="a{}">',
+                False,
+            ),
+        ],
+    )
+    def test_questions_with_another_format(self, before, after, are_others):
+        """The rows are the same ones, but almost none has exactly the same question."""
+        then = {(f"Ana_{n}", comparable(before.format(n))) for n in range(20)}
+        now = {(f"Ana_{n}", comparable(after.format(n))): {"guid"} for n in range(20)}
+        renumbered = {(f"Bia_{n}", text): {"guid"} for n, (_, text) in enumerate(now)}
+
+        assert backup_decks._has_other_notes(now, then, set()) == are_others
+        assert backup_decks._has_other_notes(renumbered, then, set())
+
+    def test_questions_without_words(self):
+        """There are decks about symbols."""
+        first, second = (
+            {(f"Ana_{n}", symbol): {"guid"} for n, symbol in enumerate(symbols)}
+            for symbols in ("+-*/", "<=>%")
+        )
+
+        assert backup_decks._has_other_notes(second, {*first}, set())
+        assert not backup_decks._has_other_notes(first, {*first}, set())
 
     def test_which_questions_are_compared(self):
         """If the local deck is the same, a restore takes its notes back in any case."""
@@ -2001,11 +2025,11 @@ class TestPlanning:
             made_card(None, "c"),
         ]
 
-        found = backup_decks._other_questions(
+        found = backup_decks._rows_in_other_decks(
             {"S1#": [5], "S2#": [6, 2]}, dict(enumerate(cards)), stored
         )
 
-        assert found == {"S1#": {"a": {"guid 1", "guid 2"}}}
+        assert found == {"S1#": {cards[0].row: {"guid 1", "guid 2"}}}
 
     def test_what_tells_the_cards_of_a_note_apart(self, col, deck):
         """It must not depend on the order that the user has given the card types."""

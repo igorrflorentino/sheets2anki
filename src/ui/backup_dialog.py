@@ -900,7 +900,10 @@ class BackupDialog(QDialog):
                 "they keep their present deck, and the one from the backup is next to it, "
                 "but not connected. To go on with that one, add the link of the tab that has "
                 "its questions now. If that is in the same spreadsheet, disconnect the "
-                f"present tab first:\n{titles}"
+                "present tab first. If the questions were only reworded, disconnect the "
+                "spreadsheet, and also delete its local data. Then restore this backup once "
+                "more, and let the next synchronization replace the questions:\n"
+                f"{titles}"
             )
         if restored.lacks_mobile_support:
             details.append(

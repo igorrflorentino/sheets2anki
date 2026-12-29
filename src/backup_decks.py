@@ -6,6 +6,8 @@ not in the package: then all is undone and done again, without touching those ca
 """
 
 import copy
+import html
+import re
 from collections import defaultdict
 from collections.abc import Container
 from collections.abc import Iterable
@@ -506,9 +508,9 @@ class _Plan:
     later_notes: dict[str, int]
     # The content of tabs that may be the same as one in the backup: ``{(old, new): …}``
     look_alikes: dict[tuple[str, str], set[tuple[str, str]]]
-    # The questions of tabs that have another local deck than in the backup, with the guids
-    # of the notes: ``{tab: {question: {guid, …}}}``
-    other_questions: dict[str, dict[str, set[str]]]
+    # The rows of tabs that have another local deck than in the backup, with the guids of
+    # their notes: ``{tab: {(key, question): {guid, …}}}``
+    rows_in_other_decks: dict[str, dict[tuple[str, str], set[str]]]
 
 
 @dataclass(frozen=True)
@@ -612,22 +614,22 @@ def _look_alikes(
     }
 
 
-def _other_questions(
+def _rows_in_other_decks(
     local_decks: dict[str, list[int]], cards: dict[int, _Card], stored: dict[str, Any]
-) -> dict[str, dict[str, set[str]]]:
+) -> dict[str, dict[tuple[str, str], set[str]]]:
     """
-    Returns the questions of tabs that have another local deck than in the backup, without
-    those that the user kept when their rows were gone. See ``_Plan``.
+    Returns the rows of tabs that have another local deck than in the backup, without those
+    that the user kept when they were gone. See ``_Plan``.
     """
     then = decks_by_tab(stored)
-    found: dict[str, dict[str, set[str]]] = {
+    found: dict[str, dict[tuple[str, str], set[str]]] = {
         tab: defaultdict(set)
         for tab, deck_ids in local_decks.items()
         if then[tab]["local_deck_id"] not in deck_ids
     }
     for card in cards.values():
         if card.certain_tab in found and card.is_at_home and not card.is_kept:
-            found[card.certain_tab][card.question].add(card.guid)
+            found[card.certain_tab][card.row].add(card.guid)
     return found
 
 
@@ -794,7 +796,7 @@ def _plan(
         prefixes=prefixes,
         later_notes=_notes_of_other_tabs(cards, tabs, now),
         look_alikes=_look_alikes(col, local_decks, cards, stored),
-        other_questions=_other_questions(local_decks, cards, stored),
+        rows_in_other_decks=_rows_in_other_decks(local_decks, cards, stored),
     )
 
 
@@ -897,18 +899,47 @@ def _compare_with_backup(col: Any, plan: _Plan, found: dict[str, int]) -> None:
         raise _SameTab([*pairs.values()])
     all_guids = dict(col.db.all("select id, guid from notes"))
     others = []
-    for tab, now in plan.other_questions.items():
+    for tab, now in plan.rows_in_other_decks.items():
         note_ids = restored(tab)
-        before = {text for _, text in _contents(col, note_ids)}
-        # Another computer has decks with other ids. If the user takes a backup from there,
-        # the notes may be the same ones, although their rows were replaced.
         guids = {all_guids[note_id] for note_id in note_ids}
-        same = [q for q in now if q in before or not guids.isdisjoint(now[q])]
-        fewer = min(len(now), len(before))
-        if fewer >= FEW_NOTES and 10 * len(same) < fewer:
+        if _has_other_notes(now, _contents(col, note_ids), guids):
             others.append(tab)
     if others:
         raise _OtherNotes(others)
+
+
+def _has_other_notes(
+    now: dict[tuple[str, str], set[str]], then: set[tuple[str, str]], guids: set[str]
+) -> bool:
+    """
+    Checks whether fewer than a tenth of the questions in a deck are in the backup, too. A
+    row with the same words may have another format now.
+
+    Another computer has decks with other ids. If the user takes a backup from there, the
+    notes may be the same ones, although their rows were replaced.
+
+    Args:
+        now: See ``_Plan.rows_in_other_decks``.
+        then: The rows in the backup.
+        guids: Those of the notes in the backup.
+    """
+    before, words = {text for _, text in then}, {(i, _words(text)) for i, text in then}
+    same = {
+        text
+        for (key, text), having in now.items()
+        if text in before or (key, _words(text)) in words or having & guids
+    }
+    fewer = min(len({text for _, text in now}), len(before))
+    return fewer >= FEW_NOTES and 10 * len(same) < fewer
+
+
+def _words(text: str) -> str:
+    """
+    Returns a question without what only is its format: HTML that shows no file, capital
+    letters and punctuation.
+    """
+    text = html.unescape(re.sub(r"<(?![^>]*src=)[^>]*>", "", text)).casefold()
+    return "".join(filter(str.isalnum, text)) or text
 
 
 def _remove_empty_decks(col: Any, plan: _Plan, new_decks: set[int]) -> None:

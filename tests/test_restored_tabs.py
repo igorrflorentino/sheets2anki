@@ -7,6 +7,7 @@ from src import anki_ops
 from src import backup_decks
 from src import backup_system as bs
 from src import config_manager as cm
+from src import deck_manager
 from src import decks
 from src import paths
 from src.backup_import import import_next_to
@@ -26,6 +27,28 @@ from tests.tabs import sync
 pytestmark = pytest.mark.integration
 
 FIRST, SECOND = "Sheets2Anki::Biology", "Sheets2Anki::Biology_2"
+
+
+@pytest.fixture
+def intervals(col):
+    """Returns the intervals of all notes, or of those in a deck, by question."""
+
+    def find(deck_name="*"):
+        notes = map(col.get_note, col.find_notes(f'"deck:{deck_name}"'))
+        return {note["QUESTION"]: note.cards()[0].ivl for note in notes}
+
+    return find
+
+
+@pytest.fixture
+def study_new(col, study):
+    """Studies all new notes."""
+
+    def study_all(interval):
+        for note in map(col.get_note, col.find_notes("is:new")):
+            study(note, interval)
+
+    return study_all
 
 
 @pytest.mark.parametrize("before, now", [(None, "0"), ("0", None)])
@@ -491,24 +514,6 @@ class TestAnotherUnit:
     UNIT_1, UNIT_2 = rows("unit 1"), rows("unit 2")
 
     @pytest.fixture
-    def intervals(self, col):
-        """Returns the intervals of all notes, by question."""
-
-        def find():
-            notes = map(col.get_note, col.find_notes(""))
-            return {note["QUESTION"]: note.cards()[0].ivl for note in notes}
-
-        return find
-
-    @pytest.fixture
-    def study_new(self, col, study):
-        def study_all(interval):
-            for note in map(col.get_note, col.find_notes("is:new")):
-                study(note, interval)
-
-        return study_all
-
-    @pytest.fixture
     def connect_again(self, web, add_deck):
         """Connects a tab instead of the present one, and returns the name of its deck."""
 
@@ -576,6 +581,20 @@ class TestAnotherUnit:
             assert sum(sync().values()) == 12
             assert sync() == {"unchanged": 12}
             assert intervals() == both
+
+    @pytest.mark.parametrize("is_old", [False, True])
+    @pytest.mark.parametrize("before", ["deck deleted", "disconnected"])
+    def test_the_questions_were_only_reworded(self, web, dialogs, restore, intervals):
+        """The window tells how the present notes get the history of those in the backup."""
+        assert restore().separate_decks == ("Biology",)
+
+        deck_manager._disconnect(web.url("S1"), delete_local_data=True)
+        assert restore().separate_decks == ()
+
+        dialogs.answer(True)
+        assert sync() == {"updated": 12}
+        assert "Replace Questions?" in dialogs.text
+        assert intervals() == dict.fromkeys(self.UNIT_2.values(), 30)
 
     @pytest.mark.parametrize("is_old", [False, True])
     def test_a_backup_from_another_computer(
