@@ -1018,6 +1018,17 @@ class TestKeptNotes:
         assert len(stats.warnings) == len(warnings[1:])
         assert self.tagged(col) == ["Ana_1", "Ana_2", "Ana_3"]
 
+    def test_two_spreadsheets_have_their_note_type(self, deck, kept, connect):
+        """Version 3.0.3 may have registered it for both. But they are in this deck."""
+        connect("SHEET2", "Chemistry")
+        note_types = deck.info["note_types"]
+        config_manager.update_deck_info("SHEET2", note_types=note_types)
+
+        stats = deck.sync(*self.ROWS, ["2", "new", "b", "true", "Ana"])
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        assert "another question: Ana_2." in stats.warnings[0]
+
     def test_their_rows_are_back_with_other_ids(self, deck, kept, study):
         """
         The ID tells which note belongs to a row. But if its question and answer are the same
