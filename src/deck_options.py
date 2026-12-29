@@ -14,6 +14,7 @@ from .config_manager import get_known_decks
 from .config_manager import get_options_groups
 from .config_manager import get_remote_decks
 from .debug import add_debug_message
+from .decks import local_deck
 from .decks import own_area
 from .options_groups import get_or_create_options_group
 
@@ -106,13 +107,17 @@ def cleanup_orphaned_deck_option_groups() -> int:
     Removes options groups created by the add-on that no deck uses any more.
 
     Removing one makes the next AnkiWeb sync a one-way sync, which is too high a price
-    for tidiness. So this only happens when such a sync is due anyway.
+    for tidiness. So this only happens when such a sync is due anyway. It does not happen
+    either while the local deck of a spreadsheet is missing: the next synchronization
+    creates it again, and it then gets its options group back.
 
     Returns:
         Number of groups removed.
     """
     col = _col()
     if not col or not col.schema_changed():
+        return 0
+    if not all(local_deck(col, info) for info in get_remote_decks().values()):
         return 0
     in_use = {int(deck["conf"]) for deck in col.decks.all() if deck.get("conf")}
     orphans = [g for g in _created_groups(col) if int(g["id"]) not in in_use]

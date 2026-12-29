@@ -270,6 +270,27 @@ class TestUnusedGroups:
 
         assert set(groups(col)) == {"Default", ROOT, SHARED, "My settings"}
 
+    @pytest.mark.parametrize(
+        "mode, name", [("individual", "Sheets2Anki - Physics"), ("shared", SHARED)]
+    )
+    def test_the_deck_will_be_created_again(self, col, connect, mode, name):
+        # Regression: if a deck had been deleted, and only others were synchronized, or
+        # nothing could be downloaded, what the user had set for it was lost.
+        deck = connect("S1", "Physics")
+        cm.set_deck_options_mode(mode)
+        apply_automatic_deck_options_system()
+        group = groups(col)[name]
+        group["new"]["perDay"] = 7
+        col.decks.update_config(group)
+        col.decks.remove([deck.deck_id])
+
+        assert apply_automatic_deck_options_system()["cleaned_groups"] == 0
+
+        decks.ensure_local_deck(col, deck.key)
+        apply_automatic_deck_options_system()
+        options = col.decks.config_dict_for_deck_id(deck.deck_id)
+        assert (options["name"], options["new"]["perDay"]) == (name, 7)
+
     def test_never_cause_a_one_way_sync(self, col, connect, synced):
         connect()
         cm.set_deck_options_mode("individual")
