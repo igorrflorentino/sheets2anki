@@ -4,10 +4,12 @@ import pytest
 from anki.collection import Collection
 
 from src import anki_ops
+from src import backup_decks
 from src import backup_system as bs
 from src import config_manager as cm
 from src import decks
 from src import paths
+from src.backup_import import import_next_to
 from src.note_type_marks import Marks
 from src.note_type_marks import move_marks
 from tests import tabs
@@ -624,3 +626,46 @@ class TestAnotherUnit:
         assert (info["sheet_gid"], info["local_deck_name"]) == ("0", FIRST)
         assert restored.kept_cards == 12
         assert len(intervals()) == 24
+
+
+@pytest.mark.parametrize(("text", "gid"), [("q", "0"), ("other", None)])
+def test_several_spreadsheets(
+    col, web, add_deck, students, folder, tmp_path, monkeypatch, text, gid
+):
+    """
+    Since the backup, all of them got new decks, and another kind of link or other rows. Each
+    attempt to restore them imports the whole package, so one has to find that out for all.
+    """
+    titles = ("Biology", "Chemistry", "Physics")
+    attempts = []
+
+    def connect_all(text, gid=None):
+        for title in titles:
+            questions = rows(f"{title} {text}")
+            add_deck(tabs.publish(web, title, questions, title=title, gid=gid))
+        assert sync() == {"created": 36}
+
+    def import_package(*args):
+        attempts.append(args)
+        return import_next_to(*args)
+
+    students("Ana")
+    cm.set_auto_backup_config(enabled=False)
+    connect_all("q")
+    bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    for title in titles:
+        area, info = decks.own_area(col, title), cm.get_remote_decks()[title]
+        cm.forget_deck(cm.disconnect_deck(web.url(title)))
+        anki_ops.remove_decks(col, area)
+        anki_ops.remove_unused_note_types(col, info["note_types"])
+    connect_all(text, gid)
+    monkeypatch.setattr(backup_decks, "import_next_to", import_package)
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    # Regression: it began again for each of them. With many decks, this took minutes.
+    assert len(attempts) == (2 if gid else 4)
+    assert restored.kept_links == (titles if gid else ())
+    assert restored.separate_decks == (() if gid else titles)
+    assert restored.kept_cards == (0 if gid else 36)
+    assert sync() == {"unchanged": 36}

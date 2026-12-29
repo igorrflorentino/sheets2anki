@@ -547,20 +547,19 @@ class _NotInBackup(BackupError):
 
 
 class _SameTab(Exception):
-    """A tab in the backup turned out to be one that the present settings know, too."""
+    """Tabs in the backup turned out to be some that the present settings know, too."""
 
-    def __init__(self, old: str, new: str) -> None:
-        super().__init__(old, new)
-        self.old = old
-        self.new = new
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        super().__init__(pairs)
+        self.pairs = pairs  # Both names, first the one in the backup
 
 
 class _OtherNotes(Exception):
-    """The notes of a tab in the backup have nothing in common with the present ones."""
+    """The notes of some tabs in the backup have nothing in common with the present ones."""
 
-    def __init__(self, tab: str) -> None:
-        super().__init__(tab)
-        self.tab = tab
+    def __init__(self, tabs: list[str]) -> None:
+        super().__init__(tabs)
+        self.tabs = tabs
 
 
 def _prefixes(*settings: dict[str, Any]) -> tuple[str, ...]:
@@ -878,31 +877,38 @@ def _compare_with_backup(col: Any, plan: _Plan, found: dict[str, int]) -> None:
         found: The restored local decks, by tab.
 
     Raises:
-        _SameTab: One of the ``look_alikes`` has at least half of the notes.
-        _OtherNotes: A tab has almost none of these notes and questions any more.
+        _SameTab: Some of the ``look_alikes`` have at least half of the notes. There is at
+            most one pair for each spreadsheet.
+        _OtherNotes: Some tabs have almost none of these notes and questions any more.
     """
 
     def restored(tab: str) -> set[int]:
         tree = anki_ops.deck_tree_ids(col, found[tab])
         return {*anki_ops.note_ids_in_decks(col, tree)}
 
+    # Every attempt imports the whole package again, so none must stop at the first one.
+    pairs: dict[str, tuple[str, str]] = {}
     for (old, new), present in plan.look_alikes.items():
         then = _contents(col, restored(old))
         common = len(present & then)
         if common and 2 * common >= min(len(present), len(then)):
-            raise _SameTab(old, new)
+            pairs.setdefault(spreadsheet_of(old), (old, new))
+    if pairs:
+        raise _SameTab([*pairs.values()])
+    all_guids = dict(col.db.all("select id, guid from notes"))
+    others = []
     for tab, now in plan.other_questions.items():
         note_ids = restored(tab)
         before = {text for _, text in _contents(col, note_ids)}
         # Another computer has decks with other ids. If the user takes a backup from there,
         # the notes may be the same ones, although their rows were replaced.
-        guids = {
-            g for i, g in col.db.all("select id, guid from notes") if i in note_ids
-        }
+        guids = {all_guids[note_id] for note_id in note_ids}
         same = [q for q in now if q in before or not guids.isdisjoint(now[q])]
         fewer = min(len(now), len(before))
         if fewer >= FEW_NOTES and 10 * len(same) < fewer:
-            raise _OtherNotes(tab)
+            others.append(tab)
+    if others:
+        raise _OtherNotes(others)
 
 
 def _remove_empty_decks(col: Any, plan: _Plan, new_decks: set[int]) -> None:
@@ -1507,15 +1513,17 @@ def replace_decks(
                     raise
                 merge = False
     except _SameTab as e:
-        unite_tabs(present, e.old, e.new)
+        for old, new in e.pairs:
+            unite_tabs(present, old, new)
+            stored = with_other_tab(stored, old, new)
         restore_meta(present)
-        stored = with_other_tab(stored, e.old, e.new)
         return replace_decks(col, stored, known_tabs, marks, created, package)
     except _OtherNotes as e:
-        _forget_backup(present, stored, plan, e.tab)
+        for tab in e.tabs:
+            _forget_backup(present, stored, plan, tab)
+            stored = without_notes(stored, tab)
+            # In the backup, they are about the tab that its link led to then.
+            marks = {i: mark for i, mark in marks.items() if not mark.is_of(tab)}
         restore_meta(present)
-        stored = without_notes(stored, e.tab)
-        # In the backup, they are about the tab that its link led to then.
-        marks = {i: mark for i, mark in marks.items() if not mark.is_of(e.tab)}
         replaced = replace_decks(col, stored, known_tabs, marks, created, package)
-        return replaced._replace(separate=replaced.separate | {e.tab})
+        return replaced._replace(separate=replaced.separate | {*e.tabs})
