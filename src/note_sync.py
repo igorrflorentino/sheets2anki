@@ -263,7 +263,7 @@ class NoteSync:
         self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
         existing, outdated, moved = self._existing_notes(wanted)
         doomed = self._doomed(outdated)
-        if not self._may_replace(wanted, existing, doomed, [*outdated, *moved]):
+        if not self._may_replace(wanted, existing, doomed, outdated + moved):
             self.stats.refused = 1
             return self.stats
         self.stats.warnings.extend(self._remarks)
@@ -276,7 +276,8 @@ class NoteSync:
         if outdated and self.remote.valid_note_lines == 0:
             self._report_empty_sheet(len(outdated))
         else:
-            self._remove(doomed, len(outdated) + sum(map(len, existing.values())))
+            total = len(outdated) + sum(map(len, existing.values()))
+            self._remove(doomed, moved, total)
         self.note_types.mark()
         update_deck_info(self._deck_key, note_types_checked=True)
         return self.stats
@@ -437,8 +438,9 @@ class NoteSync:
 
     def _kept_beside_rows(self, wanted: Mapping[str, WantedNote]) -> set[int]:
         """
-        Returns the notes that the user refused to delete, and that now have the ID of a row
-        with another question: a new row often gets the number of a deleted one.
+        Returns the notes that the user refused to delete, or had in another deck when their
+        row was deleted (see ``_remove``), and that now have the ID of a row with another
+        question: a new row often gets the number of a deleted one.
 
         They stay as they are, wherever they are, and the row gets a note of its own. But if
         a row is back with the question of such a note, it goes on with it.
@@ -535,7 +537,7 @@ class NoteSync:
 
     def _existing_notes(
         self, wanted: Mapping[str, WantedNote]
-    ) -> tuple[dict[str, list[Any]], list[KeyedNote], Iterable[KeyedNote]]:
+    ) -> tuple[dict[str, list[Any]], list[KeyedNote], list[KeyedNote]]:
         """
         Returns the notes this sync may touch: those of the rows, by key, and those no row
         asks for. If a row has several notes, the one to synchronize comes first. The last
@@ -600,7 +602,7 @@ class NoteSync:
             )
         used = {note.id for notes in found.values() for note in notes}
         staying = filter(self._is_ours, map(self.col.get_note, sorted(moved - used)))
-        return found, outdated, ((self._key_of(note), note) for note in staying)
+        return found, outdated, [(self._key_of(note), note) for note in staying]
 
     def _report_copies(self, created: set[str]) -> None:
         """
@@ -707,9 +709,9 @@ class NoteSync:
         """
         types = self.note_types
         unexamined = types.unexamined
-        if not wanted or not (unexamined or wanted.keys() - found.keys()):
-            return set(), set()
         notes = self._anywhere_of_types(types.exclusive) - self._in_area
+        if not wanted or not (unexamined or notes):
+            return set(), set()
         elsewhere = [self.col.get_note(note_id) for note_id in sorted(notes)]
         in_use = [note for notes in found.values() for note in notes]
         here = self._by_student([*in_use, *(note for _, note in outdated)])
@@ -1050,11 +1052,16 @@ class NoteSync:
                 add_debug_message(f"Note {key} is kept: {reason}", "NOTE_SYNC")
         return doomed
 
-    def _remove(self, doomed: list[DoomedNote], total: int) -> None:
+    def _remove(
+        self, doomed: list[DoomedNote], moved: list[KeyedNote], total: int
+    ) -> None:
         """
-        Deletes notes, if the user agrees.
+        Deletes notes, if the user agrees. Those that stay although their row is gone get a
+        tag. So a new row that has the ID of one gets a note of its own (see
+        ``_kept_beside_rows``).
 
         Args:
+            moved: Notes in other decks that no row asks for. They always stay.
             total: The number of notes this sync may touch.
         """
         disabled = {
@@ -1070,7 +1077,18 @@ class NoteSync:
             anki_ops.remove_notes_from_decks(self.col, note_ids, self._area)
             for key, note, reason, parts in doomed:
                 self._record_deletion(key, note, reason, parts)
-        elif doomed:
+            # The user may have moved only one card of a note to another deck.
+            note_ids = [
+                note.id
+                for _, note, reason, _ in doomed
+                if reason == OBSOLETE and self.col.card_ids_of_note(note.id)
+            ]
+        note_ids += [
+            note.id
+            for key, note in moved
+            if self._why_outdated(key, note)[0] == OBSOLETE
+        ]
+        if note_ids:
             self.col.tags.bulk_add(note_ids, cols.KEPT_TAG)
 
     def _why_outdated(self, key: str, note: Any) -> tuple[str, KeyParts | None]:

@@ -254,8 +254,9 @@ history:
   removal is turned on (`note_sync._why_outdated()`). For disabled students, there is always
   a question first, which names them.
 - **Cards that the user moved** out of the add-on's decks are updated where they are, and
-  stay even if their row is deleted. Those that were moved to another subdeck of the same
-  deck go back once their row changes.
+  stay even if their row is deleted. Then the note gets the tag `sheets2anki::kept` (see
+  below). Those that were moved to another subdeck of the same deck go back once their row
+  changes.
 - **A note in the deck comes before one elsewhere** with the same ID. If most notes of a
   student are in both places, the user did not move them. They are most likely from another
   spreadsheet with the same title, such as the one of last year: older versions used the same
@@ -344,7 +345,8 @@ history:
   collection, so other computers ask before they delete them, too, and so does this one if its
   settings are lost. New rows often get the number of a deleted one. So a row that has the ID
   of such a note, but another question, gets a note of its own. If its row is back with the
-  same question, the note goes on, and loses the tag.
+  same question, the note goes on, and loses the tag. Notes that the user had moved to another
+  deck before their row was deleted get the tag, too, although nobody asked about them.
 - It also asks if the notes may be those of another spreadsheet, or a copy that the user made
   of a note: if a sync wants to delete notes whose note type this version has not examined
   before, if a tab only got its deck because of the questions, or if several notes with one ID

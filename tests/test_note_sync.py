@@ -647,7 +647,7 @@ class TestPlacement:
 
 
 class TestRemoval:
-    def test_removed_rows(self, deck):
+    def test_removed_rows(self, col, deck):
         deck.sync(
             ["1", "q1", "a", "true", "Ana"],
             ["2", "q2", "a", "true", "Ana, Bia"],
@@ -660,6 +660,7 @@ class TestRemoval:
 
         assert counts(stats) == {"deleted": 2, "unchanged": 2}
         assert set(deck.notes()) == {"Ana_1", "Ana_3"}
+        assert cols.KEPT_TAG not in col.tags.all()
         assert stats.deletion_details[0] == {
             "student_note_id": "Ana_2",
             "student": "Ana",
@@ -1009,6 +1010,82 @@ class TestKeptNotes:
 
         assert asked == [("Sheets2Anki::Biology", 4, 13, [])]
         assert {"Ana_1", "Ana_2", "Ana_3", "Ana_11"} < set(deck.notes())
+
+    @pytest.fixture
+    def moved(self, col, deck, study):
+        """A note in a deck of the user, whose row is gone."""
+        row = ["1", "old", "a", "true", "Ana"]
+        deck.sync(*self.ROWS, row)
+        note = deck.notes()["Ana_1"]
+        study(note)
+        col.set_deck(note.card_ids(), col.decks.id("Mine"))
+        assert counts(deck.sync(*self.ROWS)) == {"unchanged": 10}
+        return note
+
+    def test_a_note_in_a_deck_of_the_user(self, col, deck, moved):
+        """It stays without a question, but then it is like one that they kept."""
+        assert self.tagged(col) == ["Ana_1"]
+
+        # Regression: it got the text of the new row, and that row the reviews of the old
+        # question.
+        stats = deck.sync(*self.ROWS, ["1", "new", "b", "true", "Ana"])
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        assert not stats.warnings
+        moved.load()
+        assert (moved["QUESTION"], moved["ANSWER"]) == ("old", "a")
+        assert [card.reps for card in moved.cards()] == [7]
+        assert deck.notes()["Ana_1"]["QUESTION"] == "new"
+
+    def test_its_row_is_back(self, col, deck, moved):
+        stats = deck.sync(*self.ROWS, ["1", "old", "b", "true", "Ana"])
+
+        assert counts(stats) == {"updated": 1, "unchanged": 10}
+        assert not self.tagged(col)
+        moved.load()
+        assert moved["ANSWER"] == "b"
+
+    def test_there_is_nothing_new_about_it(self, col, deck, moved):
+        """Then there is nothing for AnkiWeb, and nothing to undo."""
+        col.db.execute("update col set mod = 1")
+
+        deck.sync(*self.ROWS)
+
+        assert col.db.scalar("select mod from col") == 1
+        assert not col.undo_status().undo
+
+    @pytest.mark.parametrize("change", ["not marked", "not for this student"])
+    def test_a_moved_note_whose_row_is_still_there(self, col, deck, change):
+        rows = [[str(i), f"q {i}", "a", "true", "Ana"] for i in range(1, 6)]
+        deck.sync(*rows)
+        note = deck.notes()["Ana_1"]
+        col.set_deck(note.card_ids(), col.decks.id("Mine"))
+        other = ["false", "Ana"] if change == "not marked" else ["true", "Bia"]
+
+        deck.sync(["1", "q 1", "a", *other], *rows[1:])
+
+        assert not self.tagged(col)
+        stats = deck.sync(["1", "corrected", "a", "true", "Ana"], *rows[1:])
+        assert counts(stats)["updated"] == 1
+        note.load()
+        assert note["QUESTION"] == "corrected"
+
+    @pytest.mark.parametrize("is_listed", [False, True])
+    def test_one_card_in_a_deck_of_the_user(self, col, deck, students, is_listed):
+        """The other one is deleted."""
+        students("Ana", "Bia", auto_remove_disabled_students=True)
+        clozes = ["1", "{{c1::a}} {{c2::b}}", "", "true", "Ana"]
+        deck.sync(*self.ROWS, clozes)
+        note = deck.notes()["Ana_1"]
+        mine = note.card_ids()[1]
+        col.set_deck([mine], col.decks.id("Mine"))
+
+        rows = [[*clozes[:4], "Bia"]] if is_listed else []
+        stats = deck.sync(*self.ROWS, *rows)
+
+        assert counts(stats)["deleted"] == 1
+        assert note.card_ids() == [mine]
+        assert self.tagged(col) == ([] if is_listed else ["Ana_1"])
 
     def test_the_user_agrees_after_all(self, col, deck, kept):
         stats = deck.sync(*self.ROWS, confirm_deletion=lambda *_: True)
