@@ -1029,11 +1029,14 @@ class TestKeptNotes:
         assert counts(stats) == {"created": 1, "unchanged": 10}
         assert "another question: Ana_2." in stats.warnings[0]
 
-    def test_their_rows_are_back_with_other_ids(self, deck, kept, study):
+    @pytest.mark.parametrize("is_first", [True, False])
+    def test_their_rows_are_back_with_other_ids(self, deck, kept, study, is_first):
         """
         The ID tells which note belongs to a row. But if its question and answer are the same
         as those of a kept one, the user should know that it could go on.
         """
+        if not is_first:
+            config_manager.update_deck_sync_status(deck.url)
         study(kept["Ana_1"])
         rows = [
             ["101", "old 1", "a", "true", "Ana"],
@@ -1053,6 +1056,39 @@ class TestKeptNotes:
         config_manager.update_deck_sync_status(deck.url)
         [warning] = deck.sync(*self.ROWS, *rows).warnings
         assert "They were kept" in warning
+
+    def test_their_rows_are_back_twice(self, deck, kept, study):
+        """The note goes on with the row that has its ID, so it is not left behind."""
+        study(kept["Ana_1"])
+        rows = [[row_id, "old 1", "a", "true", "Ana"] for row_id in ("1", "101")]
+
+        stats = deck.sync(*self.ROWS, *rows)
+
+        assert counts(stats) == {"created": 1, "unchanged": 11}
+        [warning] = stats.warnings
+        assert "They were kept" in warning  # The other two
+
+    def test_one_in_the_deck_of_last_year(self, col, deck, study):
+        """
+        Version 3.0.3 used the same note types for this year's spreadsheet. So it is not
+        certain that the note is from this one, and no row goes on with it.
+        """
+        rows = [[str(i), f"q {i}", "a", "true", "Ana"] for i in range(1, 6)]
+        deck.sync(*rows[:4])
+        note_type = deck.notes()["Ana_1"].note_type()
+        for row_id, question, answer, *_ in rows:
+            note = col.new_note(note_type)
+            note["ID"], note["QUESTION"] = f"Ana_{row_id}", question
+            note["ANSWER"] = answer
+            col.add_note(note, col.decks.id("Last year"))
+        study(note)
+        col.tags.bulk_add([note.id], cols.KEPT_TAG)
+        deck.as_in_303()
+
+        stats = deck.sync(*rows)
+
+        assert counts(stats) == {"created": 1, "unchanged": 4}
+        assert not stats.warnings
 
     @pytest.mark.parametrize("name", ["Sheets2Anki::Biology::Difficult", "Last year"])
     def test_their_rows_are_back(self, col, deck, kept, name):
@@ -1339,12 +1375,19 @@ class TestKeptNotesOfAnotherTab:
             note.id for note in kept.values()
         }
 
-    def test_a_copy_of_the_spreadsheet(self, col, kept, connect, remote_deck):
-        """It is not known which one the user means. So this is as with any other copy."""
+    def test_a_copy_of_the_spreadsheet(self, col, kept, connect, remote_deck, study):
+        """
+        It is not known which one the user means. So this is as with any other copy, and there
+        is nothing to tell: the notes would not go on here, whatever the user does.
+        """
+        for note in kept.values():
+            study(note)
         deck = connect("SHEET2", gid="0", content=remote_deck(*self.ROWS))
 
-        assert counts(deck.sync(*self.ROWS, headers=FULL)) == {"created": 4}
+        stats = deck.sync(*self.ROWS, headers=FULL)
 
+        assert counts(stats) == {"created": 4}
+        assert not stats.warnings
         assert all(col.get_note(note.id).mid == note.mid for note in kept.values())
 
     def test_after_an_update_from_version_3_0_3(
