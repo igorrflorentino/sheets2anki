@@ -266,6 +266,20 @@ class TestDecks:
         assert col.decks.card_count(1, include_subdecks=False) == 1
         assert "♻️ Deck created again: 'Sheets2Anki::Biology'" in log
 
+    def test_the_user_has_a_deck_with_its_former_name(self, col, connect, publish, log):
+        deck = connect()
+        publish("SHEET1", ("1", "q", "a"))
+        syncDecks()
+        deck_id = deck.deck_id
+        col.decks.rename(deck_id, "Renamed")
+        col.decks.id("Sheets2Anki::Biology")
+
+        report = syncDecks()
+
+        assert (deck.deck_id, deck.info["local_deck_name"]) == (deck_id, "Renamed")
+        assert not report.total_stats.warnings
+        assert not any("Deck created again" in line for line in log)
+
     def test_a_deleted_deck_whose_download_fails(self, col, connect, web):
         deck = connect()
         col.decks.remove([deck.deck_id])
@@ -761,6 +775,23 @@ class TestDisabledStudents:
             asked.reply(False)
             assert syncDecks() is None
             assert "• Bia (1 note)" in asked[1]
+
+    def test_another_computer_made_their_notes(self, deck, asked):
+        """Only the marks of the note types tell. That comes before the question."""
+        types = {
+            note_type_id: name
+            for note_type_id, name in deck.info["note_types"].items()
+            if "Ana" in name
+        }
+        assert len(types) == 1
+        cm.update_deck_info(deck.key, note_types=types, unclear_notes={})
+        asked.reply(False)
+
+        assert syncDecks() is None
+
+        [question] = asked
+        assert "• Bia (1 note)" in question
+        assert set(deck.notes()) == {"Ana_1", "Bia_1"}
 
     def test_a_deck_that_is_connected_again(
         self, col, connect, publish, students, asked

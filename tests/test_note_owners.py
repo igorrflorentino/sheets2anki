@@ -396,6 +396,54 @@ class TestSpreadsheetsWithTheSameTitle:
         assert col.note_count() == 6 + has_another_deck
         assert counts(deck.sync(*rows)) == {"unchanged": 3}
 
+    def test_a_corrected_question_is_that_of_the_other_one(
+        self, col, connect, students, study
+    ):
+        """The user has moved the note of the other one into this deck."""
+        students("Ana")
+        first, second = connect("S1"), connect("S2")
+        first.sync(*self.OLD)
+        second.sync(*self.NEW)
+        own, others = first.notes()["Ana_1"], study(second.notes()["Ana_1"])
+        col.set_deck([others.id], own.cards()[0].did)
+        without_marks(col)
+        rows = [self.OLD[0], self.NEW[1], *self.OLD[2:]]
+
+        stats = first.sync(*rows)
+
+        # The row goes on with its own note, although the other one has its question.
+        assert counts(stats) == {"updated": 1, "unchanged": 3}
+        assert not stats.warnings
+        assert col.get_note(own.id)["QUESTION"] == "new 1"
+        assert counts(first.sync(*rows)) == {"unchanged": 4}
+
+    def test_a_note_of_the_other_one_has_the_same_question(
+        self, col, connect, students, study
+    ):
+        """
+        Version 3.0.3 had both in one deck, and lost track of their note types. The question
+        is in both spreadsheets, and the user has studied the note of the other one.
+        """
+        students("Ana")
+        deck = connect("S1")
+        deck.sync(*self.OLD)
+        before = {key: note.id for key, note in deck.notes().items()}
+        name = "Sheets2Anki - Biology #conflict1 - Ana - Basic"
+        other_type = note_types.create_model(col, name, "Basic")
+        for row_id, question, answer, *_ in (self.OLD[0], *self.NEW[1:]):
+            note = col.new_note(other_type)
+            note["ID"], note["QUESTION"] = f"Ana_{row_id}", question
+            note["ANSWER"] = answer
+            col.add_note(note, deck.deck_id)
+            study(note)
+        deck.as_in_303(note_types={})
+
+        stats = deck.sync(["0", "old 0", "new", "true", "Ana"], *self.OLD[1:])
+
+        assert counts(stats) == {"updated": 1, "unchanged": 3}
+        assert not stats.warnings
+        assert col.get_note(before["Ana_0"])["ANSWER"] == "new"
+
     def test_a_note_of_the_new_one_among_those_of_the_old_one(
         self, col, connect, students, use_note_type
     ):
@@ -634,12 +682,20 @@ class TestTheDeckOfLastYear:
         assert counts(this_year.sync(*rows)) == {"unchanged": 2, "updated": 1}
         assert this_year.info["unclear_notes"] == unclear
 
+    @pytest.mark.parametrize("is_moved_in_part", [False, True])
     def test_a_note_that_a_restore_brought_back(
-        self, col, last_year, this_year, unchanged
+        self, col, last_year, this_year, unchanged, is_moved_in_part
     ):
         """The settings of another computer do not know yet that it may be last year's."""
         this_year.sync(*self.NEW)
         old, moved = last_year["Ana_4"], this_year.notes()["Ana_1"]
+        if is_moved_in_part:
+            note_type = old.note_type()
+            template = col.models.new_template("Mine")
+            template["qfmt"], template["afmt"] = "{{ANSWER}}", "{{QUESTION}}"
+            col.models.add_template(note_type, template)
+            col.models.update_dict(note_type)
+            col.set_deck([old.cards()[1].id], col.decks.id("Mine"))
         unclear = this_year.info["unclear_notes"]
         unclear[str(old.mid)].remove(old.id)
         config_manager.update_deck_info(this_year.key, unclear_notes=unclear)

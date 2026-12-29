@@ -517,6 +517,19 @@ class TestSettings:
         # Whoever marked it has looked at all its notes.
         assert known["Physics"]["unclear_notes"] == {i: [] for i in others}
 
+    def test_a_deck_with_notes_of_the_user(self, col, connect, add_basic):
+        """There are no others, but they do not tell that it is another one's."""
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        [first, *_] = deck.notes().values()
+        add_basic(col.decks.name(first.cards()[0].did))
+        col.remove_notes([note.id for note in deck.notes().values()])
+        before = deck.deck_id
+
+        decks.apply_marks(col)
+
+        assert deck.deck_id == before
+
     def test_a_type_that_another_deck_has(self, col, connect, add_type):
         """
         The link names no tab. The marks tell that it leads to tab 7, but the settings remember

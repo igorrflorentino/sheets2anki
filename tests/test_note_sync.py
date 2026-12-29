@@ -744,6 +744,18 @@ class TestRemoval:
         assert stats.deletion_details[0]["reason"] == "disabled_student"
         assert set(deck.notes()) == {"Ana_1"}
 
+    def test_the_order_of_several_disabled_students(self, deck, students):
+        names = ["Ana", "Bia", "Caio", "Duda", "Enzo", "Flora"]
+        students(*names)
+        row = ["1", "q", "a", "true", ", ".join(names)]
+        deck.sync(row)
+        students("Ana", auto_remove_disabled_students=True)
+        asked = []
+
+        deck.sync(row, confirm_deletion=lambda *a: asked.append(a))
+
+        assert asked == [("Sheets2Anki::Biology", 5, 6, names[1:])]
+
     @pytest.mark.parametrize("removal", [True, False])
     def test_a_disabled_student_of_a_row_that_is_switched_off(
         self, deck, students, removal
@@ -939,6 +951,16 @@ class TestKeptNotes:
         assert detail["changes"][0] == "ANSWER: 'a' → 'b'"
         assert self.tagged(col) == ["Ana_3"]
         assert [card.did for card in kept["Ana_1"].cards()] == [arranged]
+
+    def test_the_row_of_another_one_is_deleted(self, deck, kept):
+        """On another computer, only the tag tells that the user has kept the others."""
+        config_manager.update_deck_info(deck.key, deletion_declined=False)
+        asked = []
+
+        deck.sync(*self.ROWS[1:], confirm_deletion=lambda *a: asked.append(a))
+
+        assert asked == [("Sheets2Anki::Biology", 4, 13, [])]
+        assert {"Ana_1", "Ana_2", "Ana_3", "Ana_11"} < set(deck.notes())
 
     def test_the_user_agrees_after_all(self, col, deck, kept):
         stats = deck.sync(*self.ROWS, confirm_deletion=lambda *_: True)
@@ -1767,14 +1789,14 @@ class TestOldInstallations:
         asked = []
 
         stats = deck.sync(
-            *rows[1:], confirm_deletion=lambda *a: asked.append(a) or True
+            *rows[2:], confirm_deletion=lambda *a: asked.append(a) or True
         )
 
-        assert counts(stats) == {"unchanged": 4, "deleted": 3}
+        assert counts(stats) == {"unchanged": 3, "deleted": 4}
         is_risky = question != "q"
-        assert asked == is_risky * [("Sheets2Anki::Biology", 3, 7, [])]
-        assert counts(deck.sync(*rows[1:])) == {"unchanged": 4}
-        assert set(deck.notes()) == {"Ana_2", "Ana_3", "Ana_4", "Ana_5"}
+        assert asked == is_risky * [("Sheets2Anki::Biology", 4, 7, [])]
+        assert counts(deck.sync(*rows[2:])) == {"unchanged": 3}
+        assert set(deck.notes()) == {"Ana_3", "Ana_4", "Ana_5"}
         assert col.get_note(moved.id)["QUESTION"] == "moved"
 
     def test_copies_count_for_the_question_before_a_deletion(self, deck, add_by_hand):

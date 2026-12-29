@@ -166,6 +166,14 @@ class TestRemoval:
         assert cm.get_students_with_sync_history() == {"Ana"}
         assert sm.count_student_notes(col, {"Bia"}) == {"Bia": 0}
 
+    def test_the_order_of_several_students(self, col, connect, students):
+        names = ["Ana", "Bia", "Caio", "Duda", "Enzo", "Flora"]
+        students(*names)
+        connect().sync(("1", "q", "a", "true", ", ".join(names)))
+
+        assert list(sm.count_student_notes(col, {*names})) == names
+        assert list(sm.remove_student_data(col, {*names})) == names
+
     def test_the_users_own_decks_stay(self, col, connect, students, add_basic):
         students("Ana", "Bia")
         connect().sync(ROW)

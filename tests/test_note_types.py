@@ -85,6 +85,7 @@ class TestNames:
             ("Sheets2Anki - Biology - Ana - Basic", "Bia", None),
             ("Sheets2Anki - Biology - Ana - Cloze", "Ana", None),
             ("Biology - Ana - Basic", "Ana", None),
+            ("My cards about Biology - Ana - Basic", "Ana", None),
             ("My favorite", "Ana", None),
         ],
     )
