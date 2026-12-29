@@ -177,14 +177,18 @@ class DeckNoteTypes:
         self._deck_key = get_deck_id(url)
         deck_info = get_remote_decks()[self._deck_key]
         self._deck = deck_info["remote_deck_name"]
-        self._tab = tab_of(self._deck_key, deck_info)
-        self._in_doubt = marks.in_doubt(self._tab)
-        self._foreign = note_types_of_other_decks(self._deck_key)
-        self._foreign |= marks.of_others(self._tab)
         self.owners = note_type_owners(deck_info)
         self.registered = note_types_of_deck(col, deck_info)
         self._in_deck = note_counts(col, deck_ids)
         self._anywhere = note_counts(col)
+        # If the link here does not name the tab, that of another computer may have done it.
+        # The settings do not change, or the add-on would download another tab.
+        in_use = {i for i in self.registered if self._in_deck[i]}
+        self._tab = marks.named(tab_of(self._deck_key, deck_info), in_use)
+        self._marked = marks.of(self._tab)
+        self._in_doubt = marks.in_doubt(self._tab)
+        self._foreign = note_types_of_other_decks(self._deck_key)
+        self._foreign |= marks.of_others(self._tab)
         # Whether the settings know the note types of any notes in the deck
         self.knows_deck = any(self._in_deck[i] for i in self.registered)
         self._ids: dict[Owner, int] = {}
@@ -251,13 +255,6 @@ class DeckNoteTypes:
             update_deck_info(self._deck_key, unclear_notes=stored)
             self._has_changed = False
 
-    def is_marked_with_other_link(self, note_type_id: int) -> bool:
-        """
-        Checks whether a note type was made for this spreadsheet, on another computer, where
-        its link names the tab, or this one does. Maybe both mean the same tab.
-        """
-        return note_type_id in self._in_doubt
-
     def mark(self) -> None:
         """
         Marks the note types that have nothing but notes of this spreadsheet. A
@@ -303,6 +300,8 @@ class DeckNoteTypes:
         """
         Checks whether a note type that is not registered may have been made for a copy of
         this spreadsheet, or of the tab. Its notes have the same questions as ours.
+
+        That is also not certain if only one of both links names the tab.
         """
         in_use = {i for i in self.registered if self._anywhere[i]}
         is_of_the_same_series = not self.series_of(note_type_id).isdisjoint(in_use)
@@ -319,8 +318,12 @@ class DeckNoteTypes:
         again: it registered new ones, without a single note.
 
         Args:
-            is_ours: Looks at the notes of a note type, because the name is no proof.
+            is_ours: Looks at the notes of a note type, because the name is no proof. Its
+                mark is one.
         """
+        for note_type_id in self._marked.keys() - self.registered - self._foreign:
+            self._remember(*self._marked[note_type_id].owner, note_type_id)
+            self.examined({note_type_id: set()})
         found = note_types_by_title(self._col, self._deck, known_students())
         found |= {i: mark.owner for i, mark in self._in_doubt.items()}
         candidates = found.keys() - self.registered - self._foreign

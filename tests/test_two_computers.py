@@ -254,6 +254,42 @@ class TestTheSameSpreadsheet:
         assert sync() == ({"updated": 24} if corrected else {"unchanged": 24})
         assert content().keys() == before.keys()
 
+    @pytest.mark.parametrize("links", [(None, "0"), ("0", None)])
+    @pytest.mark.parametrize("names", ["Ana", "Ana, Bia"])
+    @pytest.mark.parametrize("is_corrected", [False, True])
+    def test_moved_notes_of_a_new_note_type(
+        self, col, use, publish, add_deck, content, links, names, is_corrected
+    ):
+        """The other computer made it, and the user moved all the notes that have it."""
+        questions = rows("q")
+        for name, gid in zip("AB", links, strict=True):
+            use(name)
+            add_deck(publish("S1", questions, gid=gid))
+            sync()
+        before = content()
+        if names == "Ana":
+            questions |= {n: f"{{{{c1::cloze}}}} {n}" for n in range(21, 33)}
+        for gid in links:
+            publish("S1", questions, names, gid=gid)
+        assert sync() == {"created": 12, "unchanged": 12}
+        new = [note_id for note_id in content() if note_id not in before]
+        cards = [card_id for i in new for card_id in col.get_note(i).card_ids()]
+        col.set_deck(cards, col.decks.id("Mine"))
+        before = content()
+        if is_corrected:
+            questions = {n: f"corrected {text}" for n, text in questions.items()}
+        for gid in links:
+            publish("S1", questions, names, gid=gid)
+
+        # Regression: they were created again.
+        use("A")
+        assert sync() == {"updated" if is_corrected else "unchanged": 24}
+
+        assert content().keys() == before.keys()
+        assert {*col.decks.cids(col.decks.id("Mine"))} == {*cards}
+        use("B")
+        assert sync() == {"unchanged": 24}
+
     @pytest.mark.parametrize("link", ["share", "tab"])
     @pytest.mark.parametrize("name", ["A", "C"])
     def test_a_new_student_before_it_is_connected(
@@ -532,6 +568,28 @@ class TestAnotherTab:
             assert sync().keys() == {"unchanged"}
         assert content() == both
         assert both.items() >= before.items()
+
+    @pytest.mark.parametrize("tabs", TABS)
+    def test_in_a_deck_that_was_empty(self, use, publish, add_deck, content, tabs):
+        """It belongs to the tab that the first computer has. But no row counted yet."""
+        add_deck(publish("S1", rows("first"), "Caio", gid=tabs[0]))
+        assert sync() == {}
+        use("B")
+        assert add_deck(publish("S1", rows("second"), gid=tabs[1])) == FIRST
+        assert sync() == {"created": 12}
+        before = content()
+
+        # Regression: the notes got the content of the first tab.
+        use("A")
+        publish("S1", rows("first"), gid=tabs[0])
+        assert sync() == {"created": 12}
+
+        both = content()
+        assert both.items() >= before.items()
+        for name in "BA":
+            use(name)
+            assert sync() == {"unchanged": 12}
+        assert content() == both
 
     @pytest.mark.parametrize("tabs", TABS)
     def test_a_note_type_without_a_note(self, use, publish, add_deck, content, tabs):

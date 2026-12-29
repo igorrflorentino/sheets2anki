@@ -449,18 +449,15 @@ class NoteSync:
     def _may_be_corrected(self, note_type_id: int, note_ids: set[int]) -> bool:
         """
         Checks whether notes in this deck may come from this spreadsheet, although most have
-        other questions than the rows with their IDs now. One of these must be true:
+        other questions than the rows with their IDs now.
 
-        - Their note type was made for this spreadsheet, and only the links are different.
-        - There are only a few of them, and the others whose note types have names that go
-          with it come from this spreadsheet. That only counts before the first
-          synchronization with these settings. From then on, the others also are those that
-          were made for the rows. They would vouch for notes of another spreadsheet, which
-          were in the deck before.
+        There must be only a few of them, and the others whose note types have names that go
+        with it must come from this spreadsheet. That only counts before the first
+        synchronization with these settings. From then on, the others also are those that
+        were made for the rows. They would vouch for notes of another spreadsheet, which
+        were in the deck before.
         """
         types = self.note_types
-        if types.is_marked_with_other_link(note_type_id):
-            return True
         if types.knows_deck or len(note_ids) >= FEW_NOTES:
             return False
         series = types.series_of(note_type_id) & self._types_in_area()
