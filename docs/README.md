@@ -360,8 +360,12 @@ history:
 - **The rows of kept notes may be in another tab now.** If the user adds that one, and it gets
   a deck of its own, the notes go on there with their review history
   (`NoteSync._kept_in_other_tabs()`). They get the note types of that tab, which AnkiWeb cannot
-  merge. All other notes stay with the tab they came from. If the new tab has rows of these,
-  too, the window says that their questions start from zero
+  merge. If the user had synchronized that tab before, its rows have new notes already. A kept
+  one takes the place of such a note, unless the user has studied or changed it since
+  (`NoteSync._go_on_with_kept()`). Then both stay. A row that has the same question and answer,
+  but another ID, gets a new note, too. The summary tells about both cases
+  (`NoteSync._report_left_behind()`). All other notes stay with the tab they came from. If the
+  new tab has rows of these, too, the window says that their questions start from zero
   (`decks.deck_with_same_questions()`).
 - It also asks if the notes may be those of another spreadsheet, or a copy that the user made
   of a note: if a sync wants to delete notes whose note type this version has not examined

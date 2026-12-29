@@ -1018,6 +1018,31 @@ class TestKeptNotes:
         assert len(stats.warnings) == len(warnings[1:])
         assert self.tagged(col) == ["Ana_1", "Ana_2", "Ana_3"]
 
+    def test_their_rows_are_back_with_other_ids(self, deck, kept, study):
+        """
+        The ID tells which note belongs to a row. But if its question and answer are the same
+        as those of a kept one, the user should know that it could go on.
+        """
+        study(kept["Ana_1"])
+        rows = [
+            ["101", "old 1", "a", "true", "Ana"],
+            ["102", "old 2", "a", "true", "Ana"],  # The old one has no reviews.
+            ["103", "old 3", "a", "true", "Ana"],
+            ["104", "old 1", "another answer", "true", "Ana"],
+        ]
+        study(kept["Ana_3"])
+        rows[2][4] = "Bia"  # The old one is of Ana.
+
+        stats = deck.sync(*self.ROWS, *rows)
+
+        assert counts(stats) == {"created": 4, "unchanged": 10}
+        assert len(stats.warnings) == 2
+        assert "1 note(s) that you kept (Ana_1) are in the" in stats.warnings[0]
+        # Saying it once is enough.
+        config_manager.update_deck_sync_status(deck.url)
+        [warning] = deck.sync(*self.ROWS, *rows).warnings
+        assert "They were kept" in warning
+
     @pytest.mark.parametrize("name", ["Sheets2Anki::Biology::Difficult", "Last year"])
     def test_their_rows_are_back(self, col, deck, kept, name):
         arranged = col.decks.id(name)
@@ -1264,6 +1289,45 @@ class TestKeptNotesOfAnotherTab:
         assert counts(stats) == {"updated": 1, "unchanged": 3}
         assert [card.did for card in note.cards()] == [place]
 
+    def test_the_note_type_cannot_be_changed(self, col, deck, kept, monkeypatch):
+        """Then nothing about them changes, and the next synchronization goes on."""
+
+        def fail(_request):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col.models, "change_notetype_of_notes", fail)
+            assert counts(deck.sync(*self.ROWS, headers=FULL)) == {"errors": 4}
+
+        # Regression: they had lost their tag, so their rows got new notes.
+        assert counts(deck.sync(*self.ROWS, headers=FULL)) == {"updated": 4}
+        notes = deck.notes().values()
+        assert {note.id for note in notes} == {note.id for note in kept.values()}
+
+    @pytest.mark.parametrize("has_reverse", [False, True])
+    def test_the_rows_have_other_ids(self, deck, kept, study, has_reverse):
+        """Then they get new notes. The summary says so, and what to do."""
+        for note in kept.values():
+            study(note)
+        rows = [[f"10{row[0]}", *row[1:]] for row in self.ROWS]
+        if not has_reverse:
+            rows[0].pop()
+
+        stats = deck.sync(*rows, headers=FULL)
+
+        assert counts(stats) == {"created": 3 + has_reverse}
+        listed = (
+            "Ana_1, Ana_1_REV, Ana_2, Ana_3" if has_reverse else "Ana_1, Ana_2, Ana_3"
+        )
+        [warning] = stats.warnings
+        assert f"{3 + has_reverse} note(s) that you kept ({listed}) are in" in warning
+        stats = deck.sync(*self.ROWS, headers=FULL, confirm_deletion=lambda *_: True)
+        assert counts(stats) == {"updated": 4, "deleted": 3 + has_reverse}
+        assert not stats.warnings
+        assert {note.id for note in deck.notes().values()} == {
+            note.id for note in kept.values()
+        }
+
     def test_a_copy_of_the_spreadsheet(self, col, kept, connect, remote_deck):
         """It is not known which one the user means. So this is as with any other copy."""
         deck = connect("SHEET2", gid="0", content=remote_deck(*self.ROWS))
@@ -1285,6 +1349,185 @@ class TestKeptNotesOfAnotherTab:
         deck = connect(gid="7", content=remote_deck(*self.ROWS))
 
         assert counts(deck.sync(*self.ROWS, headers=FULL)) == {"updated": 4}
+
+
+class TestKeptNotesInsteadOfNewOnes:
+    """
+    Rows were moved to another tab, and the user synchronized that one before they kept the
+    old notes. So its rows have new notes already.
+    """
+
+    ROWS = tuple([str(i), f"q {i}", f"a {i}", "true", "Ana"] for i in range(1, 13))
+    OTHERS = tuple([str(i), f"q {i}", "a", "true", "Ana"] for i in range(21, 31))
+
+    @pytest.fixture
+    def switch_to(self, connect, web, remote_deck):
+        """Connects a tab with these rows, instead of the present one."""
+        tabs = {}
+
+        def switch(gid, *rows):
+            if config_manager.get_remote_decks():
+                config_manager.disconnect_deck(web.url("SHEET1"))
+            content = tabs[f"SHEET1#{gid}"] = remote_deck(*rows)
+            return connect(gid=gid, content=content, other_tabs=tabs)
+
+        return switch
+
+    @pytest.fixture
+    def keep(self, students, switch_to, study):
+        """
+        Returns the notes that the user has kept in the first tab, with reviews. The other one
+        has these rows, too, and some more.
+        """
+        students("Ana")
+
+        def do(*more):
+            deck = switch_to("0", *self.ROWS, *self.OTHERS)
+            deck.sync(*self.ROWS, *self.OTHERS)
+            notes = {
+                f"Ana_{row[0]}": deck.notes()[f"Ana_{row[0]}"] for row in self.ROWS
+            }
+            for note in notes.values():
+                study(note, reviews=9)
+            deck = switch_to("7", *self.ROWS, *more)
+            assert deck.sync(*self.ROWS, *more).created == 12 + len(more)
+            deck = switch_to("0", *self.OTHERS)
+            assert cols.KEPT_TAG in deck.sync(*self.OTHERS).warnings[0]
+            return notes
+
+        return do
+
+    @pytest.fixture
+    def old(self, keep):
+        return keep()
+
+    @pytest.fixture
+    def deck(self, old, switch_to):
+        """The other tab again"""
+        deck = switch_to("7", *self.ROWS)
+        assert deck.info["local_deck_name"] == "Sheets2Anki::Biology_2"
+        assert not self.ids(deck.notes()).items() & self.ids(old).items()
+        return deck
+
+    @staticmethod
+    def ids(notes):
+        return {key: note.id for key, note in notes.items()}
+
+    def test_they_take_their_place(self, col, deck, old):
+        # Regression: the user was told that they go on once the other tab is added, but they
+        # stayed behind. If the user agreed to delete them later, their reviews were gone.
+        stats = deck.sync(*self.ROWS)
+
+        assert counts(stats) == {"updated": 12}
+        assert not stats.warnings
+        [changes] = {tuple(d["changes"][-2:]) for d in stats.update_details}
+        assert changes[0].startswith("Moved to 'Sheets2Anki::Biology_2::Ana::")
+        assert "a new note that you have not studied" in changes[1]
+        assert self.ids(deck.notes()) == self.ids(old)
+        assert [note.cards()[0].reps for note in deck.notes().values()] == [9] * 12
+        assert not col.find_notes(f"tag:{cols.KEPT_TAG}")
+        assert col.note_count() == 22
+        assert counts(deck.sync(*self.ROWS)) == {"unchanged": 12}
+
+    @pytest.mark.parametrize(
+        "use", ["study", "suspend", "flag", "filter", "move", "tag", "field"]
+    )
+    def test_a_new_one_that_is_in_use(self, col, deck, old, study, use):
+        """Something of the user would be gone without it."""
+        note = deck.notes()["Ana_1"]
+        [card_id] = note.card_ids()
+        if use == "study":
+            study(note, reviews=1)
+        elif use == "suspend":
+            col.sched.suspend_cards([card_id])
+        elif use == "flag":
+            col.set_user_flag_for_cards(3, [card_id])
+        elif use == "filter":
+            filtered = col.sched.get_or_create_filtered_deck(0)
+            filtered.config.search_terms[0].search = f"cid:{card_id}"
+            col.sched.add_or_update_filtered_deck(filtered)
+        elif use == "move":
+            col.set_deck([card_id], col.decks.id("Mine"))
+        elif use == "tag":
+            col.tags.bulk_add([note.id], "mine")
+        else:
+            note_type = note.note_type()
+            col.models.add_field(note_type, col.models.new_field("My notes"))
+            col.models.update_dict(note_type)
+            note.load()
+            note["My notes"] = "mine"
+            col.update_note(note)
+
+        stats = deck.sync(*self.ROWS)
+
+        assert counts(stats) == {"updated": 11, "unchanged": 1}
+        assert col.find_notes(f"nid:{note.id}") == [note.id]
+        in_deck = self.ids(deck.notes())
+        assert in_deck | {"Ana_1": note.id} == self.ids(old) | {"Ana_1": note.id}
+        [warning] = stats.warnings
+        assert "1 note(s) that you kept (Ana_1) are in the spreadsheet again" in warning
+        kept = col.get_note(old["Ana_1"].id)
+        assert (kept.mid, kept.has_tag(cols.KEPT_TAG)) == (old["Ana_1"].mid, True)
+        # Saying it once is enough.
+        config_manager.update_deck_sync_status(deck.url)
+        assert not deck.sync(*self.ROWS).warnings
+
+    def test_an_old_one_that_is_not_in_use(self, col, deck, old):
+        """It has nothing that the new one does not have."""
+        new = deck.notes()["Ana_1"]
+        cards = old["Ana_1"].card_ids()
+        col.sched.schedule_cards_as_new(cards, reset_counts=True)
+
+        stats = deck.sync(*self.ROWS)
+
+        assert counts(stats) == {"updated": 11, "unchanged": 1}
+        assert deck.notes()["Ana_1"].id == new.id
+        assert not stats.warnings
+
+    def test_an_old_one_in_a_deck_of_the_user(self, col, deck, old):
+        """It would stay there, and the deck would lose a card."""
+        col.set_deck(old["Ana_1"].card_ids(), col.decks.id("Archive"))
+        new = deck.notes()["Ana_1"]
+
+        stats = deck.sync(*self.ROWS)
+
+        assert counts(stats) == {"updated": 11, "unchanged": 1}
+        assert deck.notes()["Ana_1"].id == new.id
+        assert "1 note(s) that you kept (Ana_1) are in the" in stats.warnings[0]
+
+    def test_a_new_one_with_more_reviews(self, deck, study):
+        study(deck.notes()["Ana_1"], reviews=9)
+
+        stats = deck.sync(*self.ROWS)
+
+        assert counts(stats) == {"updated": 11, "unchanged": 1}
+        assert not stats.warnings
+
+    def test_old_ones_in_two_tabs(self, col, keep, switch_to, study):
+        """The one with more reviews goes on, because all else is the same."""
+        third = switch_to("9", *self.ROWS[:1])
+        third.sync(*self.ROWS[:1])
+        other = third.notes()["Ana_1"]
+        study(other, reviews=11)
+        old = keep()
+        col.tags.bulk_add([other.id], cols.KEPT_TAG)
+        deck = switch_to("7", *self.ROWS)
+
+        stats = deck.sync(*self.ROWS)
+
+        assert counts(stats) == {"updated": 12}
+        assert not stats.warnings
+        assert self.ids(deck.notes()) == self.ids(old) | {"Ana_1": other.id}
+
+    def test_other_rows_are_deleted(self, keep, switch_to):
+        """The user is only asked if these are many of the notes in the deck."""
+        more = [[str(i), f"q {i}", "a", "true", "Ana"] for i in range(31, 35)]
+        keep(*more)
+        deck = switch_to("7", *self.ROWS)
+
+        stats = deck.sync(*self.ROWS, confirm_deletion=lambda *_: pytest.fail())
+
+        assert counts(stats) == {"updated": 12, "deleted": 4}
 
 
 class TestOtherQuestions:

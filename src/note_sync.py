@@ -156,6 +156,22 @@ class WantedNote:
         values[cols.answer] = clean(values[cols.answer])
         return values
 
+    @property
+    def content(self) -> tuple[str, str]:
+        """Question and answer, for comparison (see ``_content_of``)."""
+        question, answer = (self.row.get(n, "") for n in (cols.question, cols.answer))
+        return comparable(question), comparable(answer)
+
+    def is_like(self, key: str) -> bool:
+        """
+        Checks whether a note with this ID was made for the same student, and for the same
+        side of the card, whatever its row was.
+        """
+        key = naming.folded(key)
+        is_reverse = key.endswith(naming.folded(naming.REVERSE_SUFFIX))
+        same_side = is_reverse == (self.kind == naming.REVERSE)
+        return same_side and key.startswith(naming.key_prefix(self.student))
+
     def summary(self) -> str:
         """Returns the front of the card, shortened."""
         front = cols.reverse if self.kind == naming.REVERSE else cols.question
@@ -223,6 +239,8 @@ class NoteSync:
         info = get_remote_decks()[self._deck_key]
         # If not, the spreadsheet is synchronized with whatever tab is the first one.
         self._names_tab = bool(info["sheet_gid"] or info["followed_gid"])
+        # The first synchronization since the user has connected this tab
+        self._is_first = not info.get("last_sync")
         deck = local_deck(col, info)
         if deck is None:
             raise ValueError("The local deck does not exist.")
@@ -239,6 +257,8 @@ class NoteSync:
         self._tagged = {*col.find_notes(f'"tag:{cols.KEPT_TAG}"')}
         self._kept: set[int] = set()  # see ``_kept_beside_rows``
         self._of_other_tabs: set[int] = set()  # see ``_kept_in_other_tabs``
+        # The new notes that one of these takes the place of (see ``_go_on_with_kept``)
+        self._instead_of: dict[int, list[int]] = {}
         # Warnings about notes that do not matter if the user refuses the synchronization
         self._remarks: list[str] = []
         self._subdeck_ids: dict[str, int] = {}
@@ -272,7 +292,11 @@ class NoteSync:
         if not self._may_replace(wanted, existing, doomed, outdated + moved):
             self.stats.refused = 1
             return self.stats
+        # Those in other decks do not count, nor does a second one for the same row.
+        in_use = sum(notes[0].id in self._in_area for notes in existing.values())
+        self._go_on_with_kept(wanted, existing)
         self.stats.warnings.extend(self._remarks)
+        self._report_left_behind(wanted, existing)
         self.note_types.save()
         self.synced_students = {note.student for note in wanted.values()}
         for done, note in enumerate(wanted.values(), 1):
@@ -282,8 +306,6 @@ class NoteSync:
         if outdated and self.remote.valid_note_lines == 0:
             self._report_empty_sheet(len(outdated))
         else:
-            # Those in other decks do not count, nor does a second one for the same row.
-            in_use = sum(notes[0].id in self._in_area for notes in existing.values())
             self._remove(doomed, moved, len(outdated) + in_use)
         self.note_types.mark()
         update_deck_info(self._deck_key, note_types_checked=True)
@@ -628,6 +650,71 @@ class NoteSync:
         staying = filter(self._is_ours, map(self.col.get_note, sorted(moved - used)))
         return found, outdated, [(self._key_of(note), note) for note in staying]
 
+    def _go_on_with_kept(
+        self, wanted: Mapping[str, WantedNote], existing: dict[str, list[Any]]
+    ) -> None:
+        """
+        Lets notes that the user kept when their rows were gone from another tab take the
+        place of new ones. The user may have synchronized this tab before that, but has not
+        used the new notes since.
+
+        Those that the user has moved to a deck of their own would stay there, so they do
+        not take the place of one in this deck.
+        """
+        kept: dict[str, list[Any]] = {}
+        for note in map(self.col.get_note, sorted(self._of_other_tabs)):
+            key = self._key_of(note)
+            is_of_row = key in existing and self._may_be_of(wanted[key], note)
+            if is_of_row and _homes_of(note) <= self._area_of_all_tabs:
+                kept.setdefault(key, []).append(note)
+        for key, notes in kept.items():
+            best = max(notes, key=partial(_fitness, wanted=wanted[key]))
+            if not _is_unused(best) and all(map(self._is_replaceable, existing[key])):
+                self._instead_of[best.id] = [note.id for note in existing[key]]
+                existing[key] = [best]
+
+    def _is_replaceable(self, note: Any) -> bool:
+        """Checks whether nothing gets lost if another note takes the place of this one."""
+        return _homes_of(note) <= self._area and _is_unused(note)
+
+    def _report_left_behind(
+        self, wanted: Mapping[str, WantedNote], existing: Mapping[str, list[Any]]
+    ) -> None:
+        """
+        Tells about notes that the user kept when their rows were gone, if such a row is back,
+        but does not go on with them: it has another ID, or the user has already studied its
+        new note. To say that once is enough: in the first synchronization of the tab, or when
+        the new note is created.
+        """
+        if not self._tagged:
+            return
+        types = self.note_types
+        ours = anki_ops.note_ids_of_types(
+            self.col, types.exclusive | types.of_other_tabs
+        )
+        in_use = {note.id for notes in existing.values() for note in notes}
+        kept = self._tagged.intersection(ours) - types.unclear_notes - in_use
+        rows: dict[tuple[str, str], list[WantedNote]] = {}
+        for key, row in wanted.items():
+            if self._is_first or key not in existing:
+                rows.setdefault(row.content, []).append(row)
+        left_behind = set()
+        for note in map(self.col.get_note, kept):
+            key, reviews = self._key_of(note), _reviews_of(note)
+            for row in rows.get(_content_of(note), ()):
+                present = existing.get(row.key, ())
+                if row.is_like(key) and reviews > sum(map(_reviews_of, present)):
+                    left_behind.add(key)
+        if left_behind:
+            self.stats.warnings.append(
+                f"The questions of {len(left_behind)} note(s) that you kept "
+                f"({_listed(left_behind)}) are in the spreadsheet again, but have new notes "
+                f"now. The old ones have more reviews, and stay as they are. To go on with "
+                f"them, give the rows their former '{cols.identifier}'. If they have it "
+                f"already, delete the new notes in the Browser instead. Then synchronize "
+                f"again."
+            )
+
     def _report_copies(self, created: set[str]) -> None:
         """
         Tells about notes in other decks that have the ID and the question of a new one.
@@ -798,10 +885,9 @@ class NoteSync:
         does not know any more.
         """
         student, _ = self.note_types.owners.get(note.mid, ("", ""))
-        homes = {anki_ops.home_deck_id(card) for card in note.cards()}
         return any(
             main_deck_name(self.col.decks.name(deck_id), [student or ""])
-            for deck_id in homes
+            for deck_id in _homes_of(note)
         )
 
     def _by_student(self, notes: Iterable[Any]) -> NotesByStudent:
@@ -1014,10 +1100,6 @@ class NoteSync:
                 "then sync again."
             )
         changes = []
-        if note.has_tag(cols.KEPT_TAG):
-            # Its row is back, so it is like any other note again. That alone is no change.
-            note.remove_tag(cols.KEPT_TAG)
-            self.col.update_note(note)
         note_type = self.note_types.get(wanted.student, wanted.kind, note.mid)
         if note.mid != note_type["id"]:
             changes.append(
@@ -1027,14 +1109,20 @@ class NoteSync:
         elif len(note.fields) != len(note_type["flds"]):
             note.load()  # Another note got this type, and brought a field with it.
 
+        # Its row is back, so it is like any other note again. That alone is no change.
+        was_kept = note.has_tag(cols.KEPT_TAG)
+        note.remove_tag(cols.KEPT_TAG)
         content = _update_fields(note, wanted.field_values())
         content += _update_tags(note, wanted.row.get("tags", []))
-        if content:
+        if content or was_kept:
             self.col.update_note(note)
         changes += content
         if changes:
             # The cards of an unchanged row stay where the user arranged them.
             changes += self._move_cards(note, self._target_deck(wanted))
+        if replaced := self._instead_of.get(note.id):
+            self.col.remove_notes(replaced)
+            changes.append("Takes the place of a new note that you have not studied")
         return changes
 
     def _change_note_type(self, note: Any, new_type: Any, wanted: WantedNote) -> Any:
@@ -1306,6 +1394,36 @@ def _question_of(note: Any) -> str:
     return anki_ops.text_of(note, cols.question)
 
 
+def _content_of(note: Any) -> tuple[str, str]:
+    """Returns the question and the answer of a note, for comparison with those of rows."""
+    answer = anki_ops.text_of(note, cols.answer)
+    return comparable(_question_of(note)), comparable(answer)
+
+
+def _homes_of(note: Any) -> set[int]:
+    """Returns the decks of the cards of a note."""
+    return {anki_ops.home_deck_id(card) for card in note.cards()}
+
+
+def _reviews_of(note: Any) -> int:
+    return sum(card.reps for card in note.cards())
+
+
+def _is_unused(note: Any) -> bool:
+    """
+    Checks whether the user has neither studied a note, nor added anything of their own to
+    it, such as a flag, a tag or a text in a field that the add-on does not know.
+    """
+    own_fields = (name for name in note.keys() if name not in cols.NOTE_FIELDS)
+    return (
+        not any(anki_ops.text_of(note, name) for name in own_fields)
+        and all(map(is_managed_tag, note.tags))
+        and not any(
+            card.reps or card.queue or card.flags or card.odid for card in note.cards()
+        )
+    )
+
+
 def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
     """
     Orders several notes with the same ID. The highest one is synchronized.
@@ -1321,7 +1439,7 @@ def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
     return (
         comparable(_question_of(note)) == comparable(values[cols.question]),
         fitting,
-        sum(card.reps for card in note.cards()),
+        _reviews_of(note),
     )
 
 
