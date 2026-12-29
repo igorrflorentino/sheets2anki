@@ -61,6 +61,21 @@ class TestCreating:
         assert bs.create_backup(tmp_path / "b.zip", with_deck=True) is False
         assert not bs.read_backup(tmp_path / "b.zip").has_deck
 
+    @pytest.mark.parametrize("texts", [["Ana_1"], ["Ana_1"] * 40])
+    def test_a_damaged_note(self, col, deck, tmp_path, texts):
+        """It has too few or too many texts until Anki checks the database."""
+        note_id = deck.notes()["Ana_1"].id
+        col.db.execute(
+            "update notes set flds = ? where id = ?", "\x1f".join(texts), note_id
+        )
+
+        # Regression: there was no backup at all.
+        assert bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        bs.restore_backup(tmp_path / "b.zip")
+
+        col.fix_integrity()
+        assert deck.notes()["Ana_1"].id == note_id
+
     @pytest.fixture
     def locked(self, tmp_path, monkeypatch):
         """
