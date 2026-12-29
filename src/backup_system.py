@@ -284,7 +284,7 @@ def read_backup(path: str | Path) -> Contents:
     with _open(path) as archive:
         info = json.loads(archive.read(INFO_FILE))
         settings = json.loads(archive.read(SETTINGS_FILE))
-        has_deck = DECK_FILE in archive.namelist()
+        has_deck = _has_exported_decks(archive, info)
     if not isinstance(info, dict) or not isinstance(settings, dict):
         raise BackupError("This is not a Sheets2Anki backup, or it is damaged.")
     if info.get("version") != FORMAT_VERSION:
@@ -293,8 +293,6 @@ def read_backup(path: str | Path) -> Contents:
         raise BackupError(
             "The backup should contain decks, but they are missing. It is damaged."
         )
-    if has_deck and not info.get("apkg_included"):
-        has_deck = _has_exported_decks(path)
     settings = complete_meta(settings)
     if has_deck and "addon_version" in info:  # Only versions up to 3.0.3 stored this.
         _correct_deck_names(settings, path)
@@ -302,15 +300,22 @@ def read_backup(path: str | Path) -> Contents:
     return Contents(settings, has_deck, _created(info), marks)
 
 
-def _has_exported_decks(path: str | Path) -> bool:
+def _has_exported_decks(backup: zipfile.ZipFile, info: dict[str, Any]) -> bool:
     """
-    Checks whether there are decks in a backup that says it has none.
+    Checks whether there are decks in a backup.
 
     If Anki could not export them, version 3.0.3 saved the part that there was, and reported
     success. The decks are complete if only pictures are missing. Otherwise, there is just a
     note that asks for a newer version of Anki, or nothing at all.
+
+    Args:
+        info: What the backup says about itself.
     """
-    with _open(path) as backup, backup.open(DECK_FILE) as package:
+    if DECK_FILE not in backup.namelist():
+        return False
+    if info.get("apkg_included"):
+        return True
+    with backup.open(DECK_FILE) as package:
         if not zipfile.is_zipfile(package):
             return False
         with zipfile.ZipFile(package) as archive:
@@ -388,16 +393,15 @@ def _describe(path: Path) -> BackupFile | None:
         return None
     try:
         with _open(path) as archive:
-            names = archive.namelist()
+            info = json.loads(archive.read(INFO_FILE))
+            has_deck = _has_exported_decks(archive, info)
             status = path.stat()
     except BackupError:
-        return None
-    if INFO_FILE not in names:
         return None
     return BackupFile(
         path=path,
         kind=_kind_of(path.name),
-        has_deck=DECK_FILE in names,
+        has_deck=has_deck,
         size=status.st_size,
         created=datetime.fromtimestamp(status.st_mtime),
     )

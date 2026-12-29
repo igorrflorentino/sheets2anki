@@ -1,5 +1,6 @@
 """The backup window must tell the truth about what happened."""
 
+import json
 import os
 import threading
 import zipfile
@@ -371,7 +372,8 @@ class TestStatus:
         ):
             path = folder / name
             with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr(backup_system.INFO_FILE, "x" * size)
+                info = json.dumps({"apkg_included": with_deck}).ljust(size)
+                archive.writestr(backup_system.INFO_FILE, info)
                 if with_deck:
                     archive.writestr(backup_system.DECK_FILE, "")
             created = datetime(2026, 5, day, 13, 2, 1).timestamp()

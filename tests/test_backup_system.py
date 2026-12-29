@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import shutil
 import tempfile
 import time
 import zipfile
@@ -344,7 +345,7 @@ class TestDamagedFiles:
         assert not folder.exists()
 
     @pytest.mark.parametrize("left", [["collection.anki2"], [], None])
-    def test_decks_that_could_not_be_exported(self, col, deck, tmp_path, left):
+    def test_decks_that_could_not_be_exported(self, col, deck, folder, tmp_path, left):
         """Version 3.0.3 saved what there was, and reported success."""
         path, package = tmp_path / "b.zip", tmp_path / "b.apkg"
         old_backup(col, path, apkg_included=False)
@@ -361,6 +362,11 @@ class TestDamagedFiles:
             bs.restore_backup(path)
 
         assert (state(col), cm.get_meta()) == (before, meta)
+        folder.mkdir()
+        shutil.copy(path, folder / "sheets2anki_1.zip")
+        # Regression: it counted as a full backup.
+        assert not bs.summarize_backup_folder().count(bs.MANUAL, has_deck=True)
+        assert bs.summarize_backup_folder().count(bs.MANUAL, has_deck=False) == 1
         cm.save_global_student_config(["Bia"])
         bs.restore_settings(path)
         assert cm.get_enabled_students() == ["Ana"]
