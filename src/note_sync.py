@@ -1174,7 +1174,7 @@ def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
     """
     values = wanted.field_values()
     fitting = sum(
-        name in note and anki_ops.text_of(note, name) == _normalized(value)
+        anki_ops.text_of(note, name) == _normalized(value)
         for name, value in values.items()
     )
     return (

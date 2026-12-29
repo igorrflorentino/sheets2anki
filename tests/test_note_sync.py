@@ -1845,19 +1845,22 @@ class TestOldInstallations:
 
         assert asked == [("Sheets2Anki::Biology", 3, 3, [])]
 
-    @pytest.mark.parametrize("studied", ["first", "second"])
-    def test_two_notes_of_rows_with_the_same_id(self, col, deck, study, studied):
+    @pytest.mark.parametrize("studied", ["a", "b"])
+    @pytest.mark.parametrize("question", ["second", "first"])
+    def test_two_notes_of_rows_with_the_same_id(
+        self, col, deck, study, studied, question
+    ):
         # Regression: version 3.0.3 made two notes of two new rows with the same ID. The
         # first sync after an update wrote the text of one row into the note of the other.
-        rows = (["1", "first", "a", "true", "Ana"], ["1", "second", "b", "true", "Ana"])
+        rows = (["1", "first", "a", "true", "Ana"], ["1", question, "b", "true", "Ana"])
         deck.sync(rows[0])
         first = deck.notes()["Ana_1"]
         second = col.new_note(first.note_type())
         second.fields = list(first.fields)
-        second["QUESTION"], second["ANSWER"] = "second", "b"
+        second["QUESTION"], second["ANSWER"] = question, "b"
         second.tags = list(first.tags)
         col.add_note(second, first.cards()[0].did)
-        notes = {"first": first, "second": second}
+        notes = {"a": first, "b": second}
         study(notes[studied])
 
         assert counts(deck.sync(*rows)) == {"unchanged": 1, "errors": 1}
@@ -1867,7 +1870,7 @@ class TestOldInstallations:
             "unchanged": 1,
         }
         for text, note in notes.items():
-            assert col.get_note(note.id)["QUESTION"] == text
+            assert col.get_note(note.id)["ANSWER"] == text
 
 
 def test_students_are_compared_in_one_unicode_form(deck, students):
