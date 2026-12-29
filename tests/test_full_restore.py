@@ -498,8 +498,12 @@ class TestFullRestore:
         restored = bs.restore_backup(tmp_path / "b.zip")
 
         assert (restored.kept_cards, restored.deleted_cards) == (1, 1)
+        # Their note type has no notes from the backup, so it is still certain whose it is.
+        kept = deck.notes()[f"{student}_4"]
+        assert kept.mid in Marks(col).of(f"{deck.key}#")
         assert deck.sync(*rows).created == 1
-        assert deck.notes()[f"{student}_4"].cards()[0].ivl == 99
+        kept.load()
+        assert kept.cards()[0].ivl == 99
 
     def test_the_name_of_the_note_type_tells_no_student(self, col, deck, tmp_path):
         """Versions before 3.0.0 made such ones."""

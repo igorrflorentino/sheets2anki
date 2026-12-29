@@ -46,6 +46,14 @@ class NoteType:
     def remove_card_type(self, name):
         self._change(self.models.remove_template, self._part("tmpls", name))
 
+    def rename_card_type(self, name, new_name):
+        self._part("tmpls", name)["name"] = new_name
+        self._change(lambda _: None)
+
+    def move_card_type_to_the_front(self, name):
+        change = self.models.reposition_template
+        self._change(change, self._part("tmpls", name), 0)
+
 
 @pytest.fixture
 def deck(connect, students):
@@ -315,7 +323,12 @@ class TestNoteTypes:
 
     @pytest.mark.parametrize(
         "lacking, stay",
-        [("", []), ("card type", ["Ana_1", "Ana_2"]), ("field", ["Ana_1"])],
+        [
+            ("", []),
+            ("the order", []),
+            ("card type", ["Ana_1", "Ana_2"]),
+            ("field", ["Ana_1"]),
+        ],
     )
     def test_anki_must_not_merge_them(
         self, col, deck, note_type, own_type, path, lacking, stay
@@ -335,6 +348,8 @@ class TestNoteTypes:
         bs.create_backup(path, with_deck=True)
         note_types = names_of_note_types(col)
         own_type.remove_card_type("Card 2")
+        if lacking == "the order":
+            note_type.move_card_type_to_the_front("Old")
         if lacking == "card type":
             note_type.remove_card_type("Old")
         if lacking == "field":
@@ -354,6 +369,31 @@ class TestNoteTypes:
         assert restored.kept_cards == len(kept)
         assert names_of_note_types(col) == note_types | {"Basic (and reversed card)+"}
         assert deck.sync(ROW, ROW_2).unchanged == 2
+
+    def test_the_cards_of_clozes_have_no_names(self, col, deck, own_type, path):
+        """If the user moved one away, the note gets the other one back."""
+        deck.sync(ROW, ("2", "{{c1::one}} and {{c2::two}}", "", "true", "Ana"))
+        note = deck.notes()["Ana_2"]
+        study_all(col, 10)
+        bs.create_backup(path, with_deck=True)
+        first, second = note.cards()
+        note_types = names_of_note_types(col)
+        # Anki must not merge the note types (see above).
+        own_type.remove_card_type("Card 2")
+        changed = NoteType(col, note.mid)
+        changed.add_field("Hint")
+        changed.rename_card_type("Cloze", "Mine")
+        col.set_deck([second.id], col.decks.id("Exam"))
+        study_all(col, 50)
+        second.load()
+
+        assert bs.restore_backup(path).kept_cards == 0
+
+        assert [(card.id, card.ivl) for card in note.cards()] == [
+            (first.id, first.ivl),
+            (second.id, second.ivl),
+        ]
+        assert names_of_note_types(col) == note_types | {"Basic (and reversed card)+"}
 
     @pytest.mark.parametrize("is_moved", [False, True])
     def test_a_question_became_a_cloze(self, col, deck, note_type, path, is_moved):
