@@ -80,6 +80,7 @@ def made_card(
         is_certain=is_certain,
         is_at_home=is_at_home,
         is_foreign=is_foreign,
+        is_kept=False,
         note_type_id=0,
         deck_id=0,
     )
@@ -380,6 +381,23 @@ class TestFullRestore:
         assert (restored.kept_cards, restored.deleted_cards) == (1, 1)
         assert deck.sync(*rows).created == 1
         assert deck.notes()[f"{student}_4"].cards()[0].ivl == 99
+
+    def test_a_note_the_user_kept(self, col, deck, study, tmp_path):
+        """Its row is gone, but the user refused to delete it."""
+        rows = (ROW, ROW_2)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        assert deck.sync(*rows, ROW_3, ("4", "Q4?", "A4!", "true", "Ana")).created == 2
+        kept = deck.notes()["Ana_3"]
+        study(kept, interval=99)
+        kept.tags.append("SHEETS2ANKI::Kept")
+        col.update_note(kept)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: it was deleted, although no synchronization creates it again.
+        assert (restored.kept_cards, restored.deleted_cards) == (1, 1)
+        assert deck.notes().keys() == {"Ana_1", "Ana_2", "Ana_3"}
+        assert deck.notes()["Ana_3"].cards()[0].ivl == 99
 
     @pytest.mark.parametrize("is_known", [True, False])
     @pytest.mark.parametrize(

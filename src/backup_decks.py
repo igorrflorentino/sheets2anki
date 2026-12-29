@@ -49,6 +49,7 @@ from .note_types import note_type_kinds
 from .note_types import note_type_owners
 from .remote_deck import comparable
 from .templates_and_definitions import DEFAULT_STUDENT
+from .templates_and_definitions import KEPT_TAG
 from .templates_and_definitions import answer
 from .templates_and_definitions import identifier
 from .templates_and_definitions import question
@@ -138,6 +139,7 @@ class _Card(NamedTuple):
     is_certain: bool  # There is no doubt that it is from this tab.
     is_at_home: bool  # in a deck of this tab, with a note type of this tab
     is_foreign: bool  # The tab is not known, but one it is not from is.
+    is_kept: bool  # The user refused to delete it after its row was gone.
     note_type_id: int
     deck_id: int  # of the deck it belongs to
 
@@ -208,7 +210,8 @@ def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
     owners = deck_owners(col)
     query = (
         "select c.id, case c.odid when 0 then c.did else c.odid end, c.ord,"
-        " n.id, n.guid, n.flds from cards c join notes n on n.id = c.nid where n.mid = ?"
+        " n.id, n.guid, n.flds, n.tags"
+        " from cards c join notes n on n.id = c.nid where n.mid = ?"
     )
     found = {}
     for note_type_id, kind in note_type_kinds(col).items():
@@ -217,7 +220,7 @@ def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
         added = added_card_types(note_type, kind)
         tabs = known.of_type(note_type_id)
         rows = col.db.execute(query, note_type_id)
-        for card_id, deck_id, number, note_id, guid, values in rows:
+        for card_id, deck_id, number, note_id, guid, values, tags in rows:
             texts = dict(zip(fields, values.split("\x1f"), strict=True))
             key = texts.get(identifier, "").strip()
             if not naming.folded(key).startswith(prefixes):
@@ -234,6 +237,7 @@ def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
                 is_certain=is_certain,
                 is_at_home=owners.get(deck_id) == tab and tab in tabs,
                 is_foreign=tab is None and note_id in known.foreign_notes,
+                is_kept=KEPT_TAG in tags.casefold().split(),
                 note_type_id=note_type_id,
                 deck_id=deck_id,
             )
@@ -651,7 +655,8 @@ def _new_cards(
     their rows are still marked for it. A restore is often meant to get rid of them.
 
     The others stay: copies that the user has changed, cards of a card type that the user
-    has added, and those of students that the backup turns off.
+    has added, those of students that the backup turns off, and those that the user refused
+    to delete after their rows were gone.
 
     Args:
         present, stored: The settings, and those in the backup.
@@ -674,7 +679,7 @@ def _new_cards(
         first.setdefault((card.certain_tab, card.origin.key), card)
 
     def is_made_again(card: _Card) -> bool:
-        if card.certain_tab not in owners or not card.is_at_home:
+        if card.certain_tab not in owners or not card.is_at_home or card.is_kept:
             return False
         student, _ = owners[card.certain_tab].get(card.note_type_id, (None, ""))
         if student and naming.folded(student) not in students:

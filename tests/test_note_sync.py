@@ -843,6 +843,78 @@ class TestMassDeletion:
         assert deck.sync(*self.rows(1, 40)).deleted == 1
 
 
+class TestKeptNotes:
+    """The rows of three notes are gone, but the user refused to delete them."""
+
+    ROWS = tuple([str(i), f"q {i}", "a", "true", "Ana"] for i in range(11, 21))
+
+    @pytest.fixture
+    def kept(self, deck):
+        deck.sync(*[[str(i), f"old {i}", "a", "true", "Ana"] for i in (1, 2, 3)])
+        notes = deck.notes()
+        stats = deck.sync(*self.ROWS)
+        assert counts(stats) == {"created": 10}
+        assert cols.KEPT_TAG in stats.warnings[0]
+        return notes
+
+    @staticmethod
+    def tagged(col):
+        ids = sorted(col.find_notes(f"tag:{cols.KEPT_TAG}"))
+        return [col.get_note(note_id)["ID"] for note_id in ids]
+
+    def test_they_have_a_tag(self, col, deck, kept):
+        assert self.tagged(col) == ["Ana_1", "Ana_2", "Ana_3"]
+        col.db.execute("update notes set mod = 1")
+
+        assert "They were kept" in deck.sync(*self.ROWS).warnings[0]
+
+        # To refuse it once more changes nothing, so there is nothing to synchronize.
+        assert col.db.list("select distinct mod from notes") == [1]
+
+    @pytest.mark.parametrize("is_moved", [False, True])
+    def test_a_new_row_gets_the_number_of_one(self, col, deck, kept, is_moved):
+        if is_moved:
+            cards = [card_id for note in kept.values() for card_id in note.card_ids()]
+            col.set_deck(cards, col.decks.id("Last year"))
+        rows = (*self.ROWS, ["2", "new", "b", "true", "Ana"])
+
+        # Regression: the note got the text of the new row, although the question before
+        # the deletion had promised that it stays.
+        stats = deck.sync(*rows)
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        note = col.get_note(kept["Ana_2"].id)
+        assert (note["QUESTION"], note["ANSWER"]) == ("old 2", "a")
+        warnings = [] if is_moved else ["another question: Ana_2.", "no longer contain"]
+        assert len(stats.warnings) == len(warnings)
+        assert all(map(str.__contains__, stats.warnings, warnings))
+        # From then on, there is nothing to say about it.
+        stats = deck.sync(*rows[:-1], ["2", "corrected", "b", "true", "Ana"])
+        assert counts(stats) == {"unchanged": 10, "updated": 1}
+        assert len(stats.warnings) == len(warnings[1:])
+        assert self.tagged(col) == ["Ana_1", "Ana_2", "Ana_3"]
+
+    def test_their_rows_are_back(self, col, deck, kept):
+        arranged = col.decks.id("Sheets2Anki::Biology::Difficult")
+        col.set_deck(kept["Ana_1"].card_ids(), arranged)
+        rows = (["1", "old 1", "a", "true", "Ana"], ["2", "old 2", "b", "true", "Ana"])
+
+        stats = deck.sync(*self.ROWS, *rows)
+
+        assert counts(stats) == {"unchanged": 11, "updated": 1}
+        assert [detail["changes"] for detail in stats.update_details] == [
+            ["ANSWER: 'a' → 'b'"]
+        ]
+        assert self.tagged(col) == ["Ana_3"]
+        assert [card.did for card in kept["Ana_1"].cards()] == [arranged]
+
+    def test_the_user_agrees_after_all(self, col, deck, kept):
+        stats = deck.sync(*self.ROWS, confirm_deletion=lambda *_: True)
+
+        assert counts(stats) == {"unchanged": 10, "deleted": 3}
+        assert not self.tagged(col)
+
+
 class TestSheetProblems:
     def test_duplicate_ids_use_the_last_row(self, deck):
         # As in version 3.0.3: an update must not change the text of existing notes.

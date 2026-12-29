@@ -297,6 +297,11 @@ history:
   more than 2, the add-on asks first (`note_sync.is_mass_deletion()`). After a "no", it asks
   before every deletion in this deck until there is nothing left to delete. This is stored
   as `deletion_declined`.
+- **The notes that the user kept get the tag `sheets2anki::kept`** (`KEPT_TAG`). It is in the
+  collection, so other computers ask before they delete them, too, and so does this one if its
+  settings are lost. New rows often get the number of a deleted one. So a row that has the ID
+  of such a note, but another question, gets a note of its own. If its row is back with the
+  same question, the note goes on, and loses the tag.
 - It also asks if the notes may be those of another spreadsheet, or a copy that the user made
   of a note: if a sync wants to delete notes whose note type this version has not examined
   before, if a tab only got its deck because of the questions, or if several notes with one ID
@@ -321,8 +326,8 @@ history:
 - **Cloze** cards are detected from `{{c1::…}}` in `QUESTION` (`cloze.has_cloze_deletion()`).
 - **Deck hierarchy:**
   `Sheets2Anki::{deck}::{student}::{importance}::{topic}::{subtopic}::{concept}`.
-- **Tags:** hierarchical `sheets2anki::…` derived from the categorization columns. All other
-  tags of a note belong to the user, and stay.
+- **Tags:** hierarchical `sheets2anki::…` derived from the categorization columns, and
+  `sheets2anki::kept` (see above). All other tags of a note belong to the user, and stay.
 
 > **AnkiWeb:** changing the type of a note, deleting a note type or an options group, and
 > adding fields to a note type force Anki into a one-way sync, in which one side is lost.

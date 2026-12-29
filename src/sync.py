@@ -63,6 +63,7 @@ from .sync_report import generate_simplified_view  # noqa: F401  (facade)
 from .sync_stats import DeckSyncResult
 from .sync_stats import SyncReport
 from .sync_stats import SyncStats
+from .templates_and_definitions import KEPT_TAG
 from .ui.data_removal_confirmation import confirm_data_removal
 from .ui.sync_progress_dialog import SyncProgressDialog
 from .ui.sync_summary_dialog import SyncSummaryDialog
@@ -424,8 +425,10 @@ class _SyncRun:
                 "This is right if you removed those rows, or students, on purpose.\n\n"
                 "If something went wrong in the spreadsheet, keep the notes, correct "
                 "the spreadsheet and synchronize again.\n\n"
-                "If they are those of another spreadsheet, or a copy you made in Anki, "
-                "keep them, and move them to a deck of their own. There, they stay."
+                f"If they are those of another spreadsheet, or a copy you made in Anki, "
+                f"keep them. They get the tag '{KEPT_TAG}', so that you find them in the "
+                f"Browser. Move them to a deck of their own: there, they stay as they are, "
+                f"and you are not asked again."
             ),
             yes_text=f"DELETE {count} NOTE{'' if count == 1 else 'S'}",
             no_text="KEEP NOTES",

@@ -218,6 +218,7 @@ class NoteSync:
         # and those of which one has looked at every note
         self._known_types = {*self.note_types.registered}
         self._examined_types = self._known_types - self.note_types.unexamined
+        self._kept: set[int] = set()  # see ``_kept_beside_rows``
         self._subdeck_ids: dict[str, int] = {}
         self._scratch: Any = None
 
@@ -242,6 +243,7 @@ class NoteSync:
             self._report_unknown_students()
         self.synced_students = {note.student for note in wanted.values()}
         self._recognize_restored_notes()
+        self._kept = self._kept_beside_rows(wanted)
         self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
         existing, outdated = self._existing_notes(wanted)
         for done, note in enumerate(wanted.values(), 1):
@@ -366,7 +368,7 @@ class NoteSync:
     def _anywhere_of_types(self, note_type_ids: Iterable[int]) -> set[int]:
         """Like ``_of_types``, but also returns those in other decks."""
         notes = anki_ops.note_ids_of_types(self.col, note_type_ids)
-        return {*notes} - self.note_types.foreign_notes
+        return {*notes} - self.note_types.foreign_notes - self._kept
 
     def _not_by_hand(self, note_ids: Iterable[int]) -> set[int]:
         """Leaves out the notes the user made, because they do not tell anything."""
@@ -398,6 +400,21 @@ class NoteSync:
             )
             if self._have_our_questions(notes):
                 self.note_types.settle(*notes)
+
+    def _kept_beside_rows(self, wanted: Mapping[str, WantedNote]) -> set[int]:
+        """
+        Returns the notes that the user refused to delete, and that now have the ID of a row
+        with another question: a new row often gets the number of a deleted one.
+
+        They stay as they are, wherever they are, and the row gets a note of its own. But if
+        a row is back with the question of such a note, it goes on with it.
+        """
+        return {
+            note_id
+            for note_id in self.col.find_notes(f'"tag:{cols.KEPT_TAG}"')
+            if self._key_of(self.col.get_note(note_id)) in wanted
+            and not self._is_source_of([note_id])
+        }
 
     def _is_our_type(self, wanted: Mapping[str, WantedNote], note_type_id: int) -> bool:
         """
@@ -514,7 +531,7 @@ class NoteSync:
                 outdated.append((key, note))
 
         left_alone = self._add_missing_notes(
-            found, wanted, others | (unclear & self._in_area)
+            found, wanted, others | ((unclear | self._kept) & self._in_area)
         )
         # The settings did not know their note types. Most notes with these are ours, but
         # version 3.0.3 may have used them for another spreadsheet, too. So one that has the
@@ -532,9 +549,9 @@ class NoteSync:
             self.stats.warnings.append(
                 f"{len(left_alone)} note(s) in Anki have the '{cols.identifier}' of a "
                 f"row, but another question: {_listed(left_alone)}. They may come from "
-                f"another spreadsheet, so they stay as they are, and the rows get notes "
-                f"of their own. Delete the old ones in the Browser if you do not need "
-                f"them."
+                f"another spreadsheet, or you kept them, so they stay as they are, and "
+                f"the rows get notes of their own. Delete the old ones in the Browser if "
+                f"you do not need them."
             )
 
         copies = [key for key in wanted if len(found.get(key, ())) > 1]
@@ -754,6 +771,10 @@ class NoteSync:
     def _update(self, wanted: WantedNote, note: Any) -> list[str]:
         """Brings a note up to date and returns a description of each change."""
         changes = []
+        if note.has_tag(cols.KEPT_TAG):
+            # Its row is back, so it is like any other note again. That alone is no change.
+            note.remove_tag(cols.KEPT_TAG)
+            self.col.update_note(note)
         note_type = self.note_types.get(wanted.student, wanted.kind, note.mid)
         if note.mid != note_type["id"]:
             changes.append(
@@ -874,15 +895,16 @@ class NoteSync:
             doomed.append((key, note, reason, parts))
             if parts and reason == DISABLED_STUDENT:
                 disabled.add(parts.student)
-        is_risky = is_mass_deletion(len(doomed), total) or self._may_be_of_others(
+        note_ids = [note.id for _, note, *_ in doomed]
+        is_risky = is_mass_deletion(len(doomed), total) or self._is_doubtful(
             [(key, note) for key, note, *_ in doomed]
         )
         if self._may_delete(len(doomed), total, sorted(disabled), is_risky):
-            anki_ops.remove_notes_from_decks(
-                self.col, [note.id for _, note, _, _ in doomed], self._area
-            )
+            anki_ops.remove_notes_from_decks(self.col, note_ids, self._area)
             for key, note, reason, parts in doomed:
                 self._record_deletion(key, note, reason, parts)
+        elif doomed:
+            self.col.tags.bulk_add(note_ids, cols.KEPT_TAG)
 
     def _why_outdated(self, key: str, note: Any) -> tuple[str, KeyParts | None]:
         """Finds out why no row asks for a note."""
@@ -908,14 +930,16 @@ class NoteSync:
             return SYNC_DISABLED
         return NOT_LISTED
 
-    def _may_be_of_others(self, doomed: list[KeyedNote]) -> bool:
+    def _is_doubtful(self, doomed: list[KeyedNote]) -> bool:
         """
-        Checks whether some of the notes that no row asks for may not come from this
-        spreadsheet. Either is true:
+        Checks whether the user may want to keep some of the notes that no row asks for. One
+        of these is true:
 
-        - Only the questions of the others tell that they do, or what version 3.0.3 stored.
-          The spreadsheet may be a copy, for example for a new year, and these are what is
-          left of the original. That is over once the user agreed, or none are left.
+        - The user has kept them before, maybe on another computer, or before the settings
+          were lost.
+        - They may not come from this spreadsheet. Only the questions of the others tell that
+          they do, or what version 3.0.3 stored. The spreadsheet may be a copy, for example
+          for a new year, and these are what is left of the original.
         - The user made a copy of a note in Anki, and gave it another question.
         """
         questions: dict[str, set[str]] = {}
@@ -923,7 +947,8 @@ class NoteSync:
             question = note[cols.question] if cols.question in note else ""
             questions.setdefault(key, set()).add(comparable(question))
         return any(len(different) > 1 for different in questions.values()) or any(
-            note.mid not in self._examined_types for _, note in doomed
+            note.mid not in self._examined_types or note.has_tag(cols.KEPT_TAG)
+            for _, note in doomed
         )
 
     def _may_delete(
@@ -951,8 +976,8 @@ class NoteSync:
         if declines:
             self.stats.warnings.append(
                 f"Sync safety: the spreadsheet no longer contains {count} of {total} "
-                f"notes{disabled_students_hint(disabled)}. They were kept. Check the "
-                f"spreadsheet, then sync again."
+                f"notes{disabled_students_hint(disabled)}. They were kept, and have the "
+                f"tag '{cols.KEPT_TAG}' now. Check the spreadsheet, then sync again."
             )
         return count > 0 and not declines
 

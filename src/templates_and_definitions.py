@@ -235,6 +235,10 @@ TAG_CAREERS = "careers"
 TAG_IMPORTANCE = "importance"
 TAG_ADDITIONAL = "other_tags"
 
+# Notes that the user refused to delete after their rows were gone. The tag is in the
+# collection, so it also tells the other computers of the user.
+KEPT_TAG = f"{TAG_ROOT}::kept"
+
 # =============================================================================
 # CARD TEMPLATES
 # =============================================================================

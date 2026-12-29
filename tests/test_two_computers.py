@@ -21,15 +21,21 @@ HEADERS = ("ID", "QUESTION", "ANSWER", "SYNC", "STUDENTS")
 FIRST, SECOND = "Sheets2Anki::Biology", "Sheets2Anki::Biology_2"
 
 
+class Questions(list):
+    """What the add-on asked. The user says yes to everything, or no."""
+
+    reply = True
+
+    def ask(self, _parent, title, text, *_, **__):
+        self.append(f"{title}\n{text}")
+        return self.reply
+
+
 @pytest.fixture(autouse=True)
 def asked(monkeypatch):
-    """The user says yes to every question. Returns them."""
-    texts = []
-    monkeypatch.setattr(
-        "src.styled_messages.StyledMessageBox.question",
-        lambda _, title, text, *a, **k: texts.append(f"{title}\n{text}") or True,
-    )
-    return texts
+    questions = Questions()
+    monkeypatch.setattr("src.styled_messages.StyledMessageBox.question", questions.ask)
+    return questions
 
 
 @pytest.fixture
@@ -447,6 +453,52 @@ class TestAnotherSpreadsheet:
         assert content().items() >= before.items()
         use("A")
         assert sync() == {"unchanged": 16}
+
+
+class TestKeptNotes:
+    """The rows of some notes are gone. On one computer, the user refused to delete them."""
+
+    @pytest.fixture
+    def link(self, publish, add_deck, asked):
+        link = publish("S1", rows("old", 3))
+        add_deck(link)
+        sync()
+        asked.reply = False
+        publish("S1", {n: f"new {n}" for n in range(11, 41)})
+        assert sync() == {"created": 30}
+        assert "no longer contains 3 of the 3 notes" in asked.pop()
+        return link
+
+    def test_the_other_computer_asks_too(self, use, add_deck, content, asked, link):
+        before = content()
+
+        # Regression: they are a small part of the deck now, so it deleted them at once.
+        use("B")
+        add_deck(link)
+        assert sync() == {"unchanged": 30}
+
+        assert "no longer contains 3 of the 33 notes" in asked.pop()
+        assert not asked
+        assert content() == before
+
+    def test_in_a_deck_of_their_own(
+        self, col, use, publish, add_deck, content, asked, link
+    ):
+        """There, they stay as they are, also if other rows get their numbers."""
+        before = content()
+        col.set_deck(col.find_cards("old"), col.decks.id("Last year"))
+        numbers = (1, 2, *range(11, 41))
+        publish("S1", {n: f"new {n}" for n in numbers})
+
+        # Regression: they got the text of these rows.
+        use("B")
+        add_deck(link)
+        assert sync() == {"created": 2, "unchanged": 30}
+
+        assert not asked
+        assert content().items() >= before.items()
+        use("A")
+        assert sync() == {"unchanged": 32}
 
 
 class TestAnotherTab:
