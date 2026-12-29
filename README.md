@@ -76,6 +76,7 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 | :--- | :--- |
 | A new row | A new note. |
 | A changed row | The note changes and keeps its review history. |
+| The questions get other IDs, or almost all of them change | The add-on asks before it changes anything, because the review history belongs to the question. This may also mean that you put another tab in front: the link of the button `Share` always leads to the first one. |
 | `SYNC` is no longer marked | The note stays as it is. |
 | A row is deleted | The note is deleted. The add-on asks first if that would affect many notes at once, or if they may be those of another spreadsheet. Notes that you keep get the tag `sheets2anki::kept`, and stay as they are, even if a new row gets their ID. The next sync asks again, unless you move them to a deck of your own. |
 | A name is removed from `STUDENTS`, or `REVERSE` is emptied | The note stays as it is, unless you turned on the automatic removal in `Configure Students Globally`. |

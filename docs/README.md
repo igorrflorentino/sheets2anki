@@ -291,10 +291,19 @@ history:
   synchronized, only has its deck because of the title. So the next sync looks for the right
   one.
 
-### Protection against mass deletion
+### Protection against mistakes in the spreadsheet
 
 - A sheet without any valid row deletes nothing, since it is more likely to be a mistake or
   a failed download.
+- **The review history belongs to the question.** So the add-on asks before that of many notes
+  ends up with other ones, and if the answer is "no", nothing in the deck changes
+  (`NoteSync._may_replace()`). There are two cases:
+  - At least 10 questions, or all if there are more than 2, only have other IDs now
+    (`RemoteDeck.renumbered()`): the user has numbered the rows again, for example after they
+    inserted one at the top.
+  - Of at least 10 questions, fewer than a tenth are still there, and most rows that have a
+    note have another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the
+    first one now, and the link does not name any.
 - If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes and
   more than 2, the add-on asks first (`note_sync.is_mass_deletion()`). After a "no", it asks
   before every deletion in this deck until there is nothing left to delete. This is stored

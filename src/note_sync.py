@@ -82,11 +82,16 @@ _STUDENT_SETTINGS = "Tools → Sheets2Anki → Configure Students Globally"
 # Gets the name of the deck, the number of notes to delete and of those in the deck, and
 # the disabled students some of them belong to.
 ConfirmDeletion = Callable[[str, int, int, list[str]], bool]
+# Gets the name of the deck, the number of notes, and whether their questions have other IDs
+# now. If not, almost no question in the deck is in the spreadsheet any more.
+ConfirmReplacement = Callable[[str, int, bool], bool]
 Progress = Callable[[int, int], None]
 # By the student their note type is registered for: the ids of notes, and the key of each
 NotesByStudent = dict[str | None, dict[int, str]]
 # The key of a note, and the note
 KeyedNote = tuple[str, Any]
+# The key of a note to delete, the note, the reason, and what its key is made of
+DoomedNote = tuple[str, Any, str, KeyParts | None]
 
 
 # =============================================================================
@@ -183,11 +188,13 @@ class NoteSync:
         remote_deck: RemoteDeck,
         deck_url: str,
         confirm_deletion: ConfirmDeletion = _never_confirm,
+        confirm_replacement: ConfirmReplacement = _never_confirm,
         progress: Progress | None = None,
     ) -> None:
         self.col = col
         self.remote = remote_deck
         self.confirm_deletion = confirm_deletion
+        self.confirm_replacement = confirm_replacement
         self.progress = progress or (lambda _done, _total: None)
         self.stats = SyncStats()
         self.stats.set_remote_metrics(remote_deck.get_statistics())
@@ -246,11 +253,17 @@ class NoteSync:
         self._kept = self._kept_beside_rows(wanted)
         self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
         existing, outdated = self._existing_notes(wanted)
+        doomed = self._doomed(outdated)
+        if not self._may_replace(existing, doomed):
+            return self.stats
+        self.note_types.save_unclear_notes()
         for done, note in enumerate(wanted.values(), 1):
             self._apply(note, next(iter(existing.get(note.key, ())), None))
             self.progress(done, len(wanted))
-        total = len(outdated) + sum(map(len, existing.values()))
-        self._remove_outdated(outdated, total)
+        if outdated and self.remote.valid_note_lines == 0:
+            self._report_empty_sheet(len(outdated))
+        else:
+            self._remove(doomed, len(outdated) + sum(map(len, existing.values())))
         self.note_types.mark()
         update_deck_info(self._deck_key, note_types_checked=True)
         return self.stats
@@ -280,6 +293,14 @@ class NoteSync:
                 f"The spreadsheet has no '{cols.is_sync}' column, so no row is marked "
                 f"for synchronization."
             )
+
+    def _report_empty_sheet(self, count: int) -> None:
+        self.stats.add_error(
+            f"Sync safety: the spreadsheet returned no valid rows (every row had an empty "
+            f"'{cols.identifier}'). Skipped deletion of {count} existing note(s) to "
+            f"prevent accidental data loss. Verify the sheet/tab is correct and not empty, "
+            f"then sync again."
+        )
 
     def _report_unknown_students(self) -> None:
         """Explains why no row leads to a note. A new user may not know about students."""
@@ -541,7 +562,6 @@ class NoteSync:
         moved, doubtful = self._elsewhere(found, outdated, wanted)
         left_alone |= self._add_missing_notes(found, wanted, moved, are_ours=True)
         left_alone |= self._add_missing_notes(found, wanted, doubtful)
-        self.note_types.save_unclear_notes()
         if left_alone := left_alone - found.keys():
             self.stats.warnings.append(
                 f"{len(left_alone)} note(s) in Anki have the '{cols.identifier}' of a "
@@ -734,6 +754,49 @@ class NoteSync:
 
     # -- creating and updating ------------------------------------------------
 
+    def _may_replace(
+        self, existing: Mapping[str, list[Any]], doomed: list[DoomedNote]
+    ) -> bool:
+        """
+        Asks the user before the reviews of many notes end up with other questions. That is
+        the case if one of these is true:
+
+        - Their questions have other IDs now: the user has numbered the rows again.
+        - Almost no question in the deck is in the spreadsheet any more, and most rows that
+          have a note have another one. The link of the button "Share" leads to the first
+          tab, which may be another one now.
+
+        If rows are only gone, ``_may_delete`` asks. Notes that the user wanted to keep then
+        do not count here.
+        """
+        in_rows = [(key, _question_of(notes[0])) for key, notes in existing.items()]
+        questions = in_rows + [
+            (key, _question_of(note))
+            for key, note, *_ in doomed
+            if not note.has_tag(cols.KEPT_TAG)
+        ]
+        renumbered = self.remote.renumbered(questions)
+        is_other_tab = (
+            bool(in_rows)
+            and not self.remote.is_source_of(in_rows)
+            and self.remote.is_unrelated_to(questions)
+        )
+        if not renumbered and not is_other_tab:
+            return True
+        count = len(renumbered or questions)
+        if self.confirm_replacement(self.deck_name, count, bool(renumbered)):
+            return True
+        reason = (
+            f"the questions of {count} notes have other IDs in the spreadsheet now"
+            if renumbered
+            else "almost all questions in the spreadsheet are others now"
+        )
+        self.stats.warnings.append(
+            f"Sync safety: {reason}. Nothing in this deck was changed. Check the "
+            f"spreadsheet, then sync again."
+        )
+        return False
+
     def _apply(self, wanted: WantedNote, note: Any | None) -> None:
         detail = {
             "student_note_id": wanted.key,
@@ -863,35 +926,35 @@ class NoteSync:
 
     # -- removing -------------------------------------------------------------
 
-    def _remove_outdated(self, outdated: list[KeyedNote], total: int) -> None:
+    def _doomed(self, outdated: list[KeyedNote]) -> list[DoomedNote]:
         """
-        Deletes notes no row asks for, depending on the reason.
-
-        Args:
-            total: The number of notes this sync may touch.
+        Returns which of the notes that no row asks for are to be deleted. That depends on
+        the reason.
         """
-        if outdated and self.remote.valid_note_lines == 0:
-            self.stats.add_error(
-                f"Sync safety: the spreadsheet returned no valid rows (every row had "
-                f"an empty '{cols.identifier}'). Skipped deletion of {len(outdated)} "
-                f"existing note(s) to prevent accidental data loss. Verify the "
-                f"sheet/tab is correct and not empty, then sync again."
-            )
-            return
-
         deletable = {OBSOLETE}
         if is_auto_remove_disabled_students():
             deletable |= {DISABLED_STUDENT, NOT_LISTED}
         doomed = []
-        disabled = set()
         for key, note in outdated:
             reason, parts = self._why_outdated(key, note)
-            if reason not in deletable:
+            if reason in deletable:
+                doomed.append((key, note, reason, parts))
+            else:
                 add_debug_message(f"Note {key} is kept: {reason}", "NOTE_SYNC")
-                continue
-            doomed.append((key, note, reason, parts))
-            if parts and reason == DISABLED_STUDENT:
-                disabled.add(parts.student)
+        return doomed
+
+    def _remove(self, doomed: list[DoomedNote], total: int) -> None:
+        """
+        Deletes notes, if the user agrees.
+
+        Args:
+            total: The number of notes this sync may touch.
+        """
+        disabled = {
+            parts.student
+            for _, _, reason, parts in doomed
+            if parts and reason == DISABLED_STUDENT
+        }
         note_ids = [note.id for _, note, *_ in doomed]
         is_risky = is_mass_deletion(len(doomed), total) or self._is_doubtful(
             [(key, note) for key, note, *_ in doomed]
@@ -941,8 +1004,7 @@ class NoteSync:
         """
         questions: dict[str, set[str]] = {}
         for key, note in doomed:
-            question = note[cols.question] if cols.question in note else ""
-            questions.setdefault(key, set()).add(comparable(question))
+            questions.setdefault(key, set()).add(comparable(_question_of(note)))
         return any(len(different) > 1 for different in questions.values()) or any(
             note.mid not in self._examined_types or note.has_tag(cols.KEPT_TAG)
             for _, note in doomed
@@ -1006,15 +1068,23 @@ def create_or_update_notes(
     remote_deck: RemoteDeck,
     deck_url: str,
     confirm_deletion: ConfirmDeletion = _never_confirm,
+    confirm_replacement: ConfirmReplacement = _never_confirm,
     progress: Progress | None = None,
 ) -> SyncStats:
     """Synchronizes the notes of one connected deck (see ``NoteSync``)."""
-    return NoteSync(col, remote_deck, deck_url, confirm_deletion, progress).run()
+    return NoteSync(
+        col, remote_deck, deck_url, confirm_deletion, confirm_replacement, progress
+    ).run()
 
 
 # =============================================================================
 # COMPARISON
 # =============================================================================
+
+
+def _question_of(note: Any) -> str:
+    """Returns the question of a note. The user may have removed the field."""
+    return note[cols.question] if cols.question in note else ""
 
 
 def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
@@ -1025,13 +1095,12 @@ def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
     one row into the note of the other would lose a question, with its reviews.
     """
     values = wanted.field_values()
-    question = note[cols.question] if cols.question in note else ""
     fitting = sum(
         name in note and note[name] == _normalized(value)
         for name, value in values.items()
     )
     return (
-        comparable(question) == comparable(values[cols.question]),
+        comparable(_question_of(note)) == comparable(values[cols.question]),
         fitting,
         sum(card.reps for card in note.cards()),
     )

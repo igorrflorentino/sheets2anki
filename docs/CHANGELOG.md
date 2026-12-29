@@ -73,6 +73,11 @@ In these cases, notes were deleted and created again, and all their cards were n
   row `B_1` of "Ana", or the reverse card of row `1` and a row `1_REV`. Only one of them can be
   synchronized. The add-on tells you so now, and the note of the other one stays as it is.
 
+**New:** the add-on asks before the review history of many notes ends up with other questions,
+or gets lost. That happens if you number the rows again, for example after you inserted one at
+the top, or if you put another tab in front: the link of the button "Share" always leads to the
+first one. If you say no, nothing in the deck changes, and you can correct the spreadsheet.
+
 ### 🐛 Other corrections
 **Cards and AI buttons**
 - The AI answered questions about the first card of the session, whatever card was shown.

@@ -555,6 +555,42 @@ class TestMassDeletion:
         assert len(deck.notes()) == 1
 
 
+class TestOtherQuestions:
+    @pytest.fixture
+    def deck(self, connect, publish):
+        deck = connect()
+        publish("SHEET1", *[(str(n), f"q{n}", "a") for n in range(12)])
+        syncDecks()
+        return deck
+
+    @pytest.mark.parametrize("reply", [True, False])
+    def test_another_tab_is_the_first_one_now(self, deck, publish, asked, reply):
+        publish("SHEET1", *[(str(n), f"new {n}", "a") for n in range(12)])
+        asked.reply(reply)
+
+        report = syncDecks()
+
+        [question] = asked
+        assert "Almost all questions of the 12 notes in 'Sheets2Anki::Bi" in question
+        assert "[REPLACE QUESTIONS]" in question
+        assert report.total_stats.updated == (12 if reply else 0)
+        assert len(report.deck_results[0].stats.warnings) == (not reply)
+        assert report.is_complete
+
+    def test_the_rows_were_numbered_again(self, deck, publish, asked):
+        publish("SHEET1", *[(str(n), f"q{n - 1}", "a") for n in range(13)])
+        asked.reply(False)
+
+        syncDecks()
+
+        [question] = asked
+        assert "The questions of 12 notes in 'Sheets2Anki::Biology' have" in question
+        assert "[SYNCHRONIZE ANYWAY]" in question
+        assert [note["QUESTION"] for note in deck.notes().values()] == [
+            f"q{n}" for n in range(12)
+        ]
+
+
 # =============================================================================
 # ANOTHER COLLECTION
 # =============================================================================

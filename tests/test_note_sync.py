@@ -831,6 +831,14 @@ class TestMassDeletion:
         assert deck.sync(*new[1:], confirm_deletion=confirm).deleted == 1
         assert len(asked) == 4
 
+    def test_an_empty_spreadsheet_does_not_forget_it(self, deck):
+        deck.sync(*self.rows(0, 5))
+        deck.sync(*self.rows(5, 40))
+
+        assert "no valid rows" in deck.sync().error_details[0]
+
+        assert deck.info["deletion_declined"] is True
+
     def test_a_refusal_is_forgotten_when_the_rows_are_back(self, deck):
         rows = self.rows(0, 5)
         deck.sync(*rows)
@@ -913,6 +921,158 @@ class TestKeptNotes:
 
         assert counts(stats) == {"unchanged": 10, "deleted": 3}
         assert not self.tagged(col)
+
+
+class TestOtherQuestions:
+    """
+    The reviews of a note belong to its question. So a sync must not give many notes the
+    questions of others without asking.
+    """
+
+    DECK = "Sheets2Anki::Biology"
+    IDS = range(1, 13)
+
+    @staticmethod
+    def rows(text, ids=IDS, student="Ana"):
+        return [[str(i), f"{text} {i}", "a", "true", student] for i in ids]
+
+    @pytest.fixture
+    def confirm(self):
+        """Says no by default, and remembers what it was asked."""
+
+        class Question(list):
+            reply = False
+
+            def __call__(self, *args):
+                self.append(args)
+                return self.reply
+
+        return Question()
+
+    @staticmethod
+    def everything(col):
+        tables = ("notes", "cards", "notetypes")
+        return [col.db.all(f"select * from {table} order by id") for table in tables]
+
+    def test_the_first_tab_is_another_one_now(self, col, deck, confirm):
+        deck.sync(*self.rows("old"))
+        before = self.everything(col)
+        rows = self.rows("new", range(5, 30))
+
+        # Regression: eight notes got other questions, and the other four were deleted.
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, False)]
+        assert counts(stats) == {}
+        assert "almost all questions in the spreadsheet are others" in stats.warnings[0]
+        assert self.everything(col) == before
+        confirm.reply = True
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+        assert counts(stats) == {"created": 17, "updated": 8, "deleted": 4}
+        assert len(confirm) == 2
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+        assert counts(stats) == {"unchanged": 25} and len(confirm) == 2
+
+    @pytest.mark.parametrize("ids", [range(2, 14), ["0" + str(i) for i in range(12)]])
+    def test_the_rows_have_other_ids(self, col, deck, confirm, ids):
+        """There is a new row at the top, or the column got another number format."""
+        rows = self.rows("q")
+        deck.sync(*rows)
+        before = self.everything(col)
+        moved = [[str(i), *row[1:]] for i, row in zip(ids, rows, strict=True)]
+        moved.append(["1", "new", "a", "true", "Ana"])
+
+        stats = deck.sync(*moved, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, True)]
+        assert counts(stats) == {}
+        assert "questions of 12 notes have other IDs in the" in stats.warnings[0]
+        assert self.everything(col) == before
+        # The user gives them their former IDs back.
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+        assert counts(stats) == {"unchanged": 12} and not stats.warnings
+        assert len(confirm) == 1
+
+    @pytest.mark.parametrize(("unchanged", "is_asked"), [(1, True), (2, False)])
+    def test_most_questions_were_corrected(self, deck, confirm, unchanged, is_asked):
+        rows = self.rows("old")
+        deck.sync(*rows)
+
+        stats = deck.sync(
+            *rows[:unchanged],
+            *self.rows("new", range(unchanged + 1, 13)),
+            confirm_replacement=confirm,
+        )
+
+        assert len(confirm) == is_asked
+        assert stats.updated == (0 if is_asked else 10)
+
+    @pytest.mark.parametrize(
+        ("unchanged", "corrected", "is_asked"),
+        [(2, 0, False), (1, 1, False), (1, 2, True), (0, 1, True)],
+    )
+    def test_most_rows_were_deleted(
+        self, deck, confirm, unchanged, corrected, is_asked
+    ):
+        """There is another question about these."""
+        rows = self.rows("q", range(40))
+        deck.sync(*rows)
+        new = self.rows("new", range(unchanged, unchanged + corrected))
+
+        stats = deck.sync(*rows[:unchanged], *new, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 40, False)] * is_asked
+        gone = 40 - unchanged - corrected
+        text = (
+            "Nothing in this" if is_asked else f"no longer contains {gone} of 40 notes"
+        )
+        assert text in stats.warnings[0]
+
+    def test_notes_the_user_kept_before_do_not_count(self, deck, confirm):
+        """The add-on asks about these again anyway."""
+        rows = self.rows("q", range(40))
+        deck.sync(*rows)
+        assert cols.KEPT_TAG in deck.sync(rows[0]).warnings[0]
+
+        rows[0][1] = "corrected"
+        stats = deck.sync(rows[0], confirm_replacement=confirm)
+
+        assert not confirm
+        assert counts(stats) == {"updated": 1}
+
+    def test_notes_that_stay_do_not_count(self, deck, students, confirm):
+        """Those of a disabled student stay as they are, whatever the rows say."""
+        deck.sync(*self.rows("q", student="Ana, Bia"))
+        students("Ana")
+        deck.sync(*self.rows("new", student="Bia"), *self.rows("mine", range(20, 23)))
+
+        rows = [*self.rows("mine", [20]), *self.rows("corrected", [21, 22])]
+        stats = deck.sync(
+            *self.rows("new", student="Bia"), *rows, confirm_replacement=confirm
+        )
+
+        assert not confirm
+        assert counts(stats) == {"updated": 2, "unchanged": 1}
+
+    def test_what_is_only_judged_once(self, col, deck, confirm):
+        """
+        Which notes in other decks are ours is decided in the first sync after an update,
+        and then remembered. The questions of another tab must not decide.
+        """
+        rows = self.rows("old", range(1, 31))
+        deck.sync(*rows)
+        notes = deck.notes()
+        cards = [notes[f"Ana_{i}"].cards()[0].id for i in range(1, 6)]
+        col.set_deck(cards, col.decks.id("Difficult"))
+        deck.as_in_303()
+
+        deck.sync(*self.rows("new", range(1, 31)), confirm_replacement=confirm)
+
+        assert len(confirm) == 1
+        assert deck.info["unclear_notes"] == {}
+        rows[0][1] = "corrected"
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+        assert counts(stats) == {"unchanged": 29, "updated": 1}
 
 
 class TestSheetProblems:

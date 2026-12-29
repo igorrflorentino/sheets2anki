@@ -232,12 +232,53 @@ class TestSource:
         """All of them may only have been corrected if there are a few."""
         sheet = remote_deck(*([str(i), f"q{i}"] for i in range(count)))
         notes = [
-            (f"Ana_{i}{suffix}", f"q{i}" if i < still_there else "x")
+            (f"Ana_{i}{suffix}", f"q{i}" if i < still_there else f"x{i}")
             for i in range(count)
             for suffix in ("", "_REV")
         ]
 
         assert sheet.is_unrelated_to([*notes, ("by hand", "x")]) == expected
+
+    def test_few_questions_of_many_students(self, remote_deck):
+        """The user may have rewritten them all."""
+        sheet = remote_deck(*([str(i), f"q{i}"] for i in range(5)))
+        notes = [(f"{name}_{i}", f"x{i}") for name in ("Ana", "Bia") for i in range(5)]
+
+        assert not sheet.is_unrelated_to(notes)
+
+    @pytest.mark.parametrize(
+        ("questions", "rows", "expected"),
+        [
+            # There is a new row at the top, or in the middle, and all have new numbers.
+            (range(12), ["new", *range(12)], range(12)),
+            (range(12), [0, 1, "new", *range(2, 12)], range(2, 12)),
+            (range(12), [0, 1, 2, "new", *range(3, 12)], []),
+            # If all have, a few are enough.
+            (range(3), ["new", *range(3)], range(3)),
+            (range(2), ["new", *range(2)], []),
+            # The first of two rows with the same question was corrected.
+            ([*range(12)] * 2, [*range(20, 32), *range(12)], []),
+            (["same"] * 12, [*range(12), *["same"] * 12], []),
+            ([""] * 12, [*range(12), *[""] * 12], []),
+            (range(12), range(20, 32), []),
+            ([], range(12), []),
+        ],
+        ids=lambda value: None if isinstance(value, range) else str(value)[:12],
+    )
+    def test_rows_that_were_numbered_again(
+        self, remote_deck, questions, rows, expected
+    ):
+        sheet = remote_deck(*([str(i), str(q)] for i, q in enumerate(rows)))
+        notes = [
+            (f"{name}_{i}{suffix}", f" {question}")
+            for i, question in enumerate(questions)
+            for name, suffix in (("Ana", ""), ("Ana", "_REV"), ("Bia", ""))
+        ]
+
+        found = sheet.renumbered(iter(notes))
+
+        assert [question for _, question in found[::3]] == [*map(str, expected)]
+        assert len(found) == 3 * len(expected)
 
     @pytest.mark.parametrize(
         ("notes", "similarity"),

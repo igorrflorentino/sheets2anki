@@ -151,7 +151,7 @@ class RemoteDeck:
         edited or deleted since. A note and its reverse note have the same question, which
         counts once. Those the user made by hand do not count.
         """
-        matches = self._matches(notes)
+        matches = self._matches(notes).values()
         return 0 < len(matches) <= 2 * sum(matches)
 
     def is_unrelated_to(self, notes: Iterable[tuple[str, ...]]) -> bool:
@@ -161,18 +161,39 @@ class RemoteDeck:
         since then, but not more than nine of ten, unless there are only a few.
         """
         matches = self._matches(notes)
-        return len(matches) >= 10 and 10 * sum(matches) < len(matches)
+        questions = {question for _, question in matches}
+        return len(questions) >= 10 and 10 * sum(matches.values()) < len(matches)
 
-    def _matches(self, notes: Iterable[tuple[str, ...]]) -> list[bool]:
+    def renumbered(self, notes: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
+        """
+        Returns those of the notes, given their ID and QUESTION, whose question only has
+        another ID now. That is what is left if the user has numbered the rows again.
+
+        That does not include a note if another one still has the ID of its question: there
+        were several rows with this question, and the user removed one, or changed it. If
+        there are only a few such questions, unless it is all of them, the user may have had
+        a reason. Then none are returned.
+        """
+        notes = [(key, comparable(question)) for key, question in notes]
+        gone = [note for note in notes if not self._has_question(*note)]
+        questions = {text for texts in self._questions.values() for text in texts}
+        questions -= {question for _, question in {*notes} - {*gone}} | {""}
+        found = [note for note in gone if note[1] in questions]
+        count = len({question for _, question in found})
+        is_all = count == len({question for _, question in notes})
+        return found if count >= 10 or (is_all and count > 2) else []
+
+    def _matches(self, notes: Iterable[tuple[str, ...]]) -> dict[tuple[str, str], bool]:
         """Checks for each distinct question of these notes whether a row has it."""
         distinct = {
             (key.removesuffix(REVERSE_SUFFIX), comparable(question)): key
             for key, question in notes
             if self.may_be_key(key)
         }
-        return [
-            self._has_question(key, question) for (_, question), key in distinct.items()
-        ]
+        return {
+            (row_key, question): self._has_question(key, question)
+            for (row_key, question), key in distinct.items()
+        }
 
     def similarity(self, notes: Iterable[tuple[str, ...]]) -> float:
         """

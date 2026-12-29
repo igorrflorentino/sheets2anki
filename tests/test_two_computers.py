@@ -26,8 +26,8 @@ class Questions(list):
 
     reply = True
 
-    def ask(self, _parent, title, text, *_, **__):
-        self.append(f"{title}\n{text}")
+    def ask(self, _parent, title, text, detailed_text="", **_):
+        self.append(f"{title}\n{text}\n{detailed_text}")
         return self.reply
 
 
@@ -191,6 +191,38 @@ class TestTheSameSpreadsheet:
         assert content().keys() == before.keys()
         use("A")
         assert sync() == {"unchanged": 12}
+
+    def test_the_advice_if_another_tab_is_the_first_one_now(
+        self, use, publish, add_deck, content, asked
+    ):
+        """
+        The add-on asks before it replaces the questions. If the user follows the advice,
+        the spreadsheet goes on with its deck, on both computers.
+        """
+        link = publish("S1", rows("old"))
+        for computer in "AB":
+            use(computer)
+            assert add_deck(link) == FIRST
+            sync()
+        before = content()
+        publish("S1", rows("new"))
+        with_gid = publish("S1", rows("old"), gid="0")
+        asked.reply = False
+
+        for computer in "AB":
+            use(computer)
+            assert sync() == {}
+            assert "the button 'Share' always leads to the first tab" in asked.pop()
+            cm.disconnect_deck(link)
+            assert add_deck(with_gid) == FIRST
+            assert sync() == {"unchanged": 12}
+
+        assert content() == before
+        use("C")
+        assert add_deck(link) == SECOND
+        assert sync() == {"created": 12}
+        assert content().items() >= before.items()
+        assert not asked
 
     @pytest.mark.parametrize("name", ["A", "C"])
     def test_a_tab_in_front_of_the_first_one(
