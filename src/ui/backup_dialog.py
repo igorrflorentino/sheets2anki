@@ -884,6 +884,24 @@ class BackupDialog(QDialog):
                 "another tab. If you want the former one back, disconnect the spreadsheet, "
                 f"and add it again with the link of that tab:\n{titles}"
             )
+        if restored.new_links:
+            titles = "\n".join(f"• {title}" for title in restored.new_links)
+            details.append(
+                "📑 These spreadsheets are connected with another link than before, and than "
+                "in the backup. It leads to the tab that their notes in the backup come "
+                "from, or have gone on with since then. If you want another one, disconnect "
+                "the spreadsheet, and add it again with the link of that tab:\n"
+                f"{titles}"
+            )
+        if restored.separate_decks:
+            titles = "\n".join(f"• {title}" for title in restored.separate_decks)
+            details.append(
+                "📑 These spreadsheets have other questions now than in the backup. So "
+                "they keep their present deck, and the one from the backup is next to it, "
+                "but not connected. To go on with that one, add the link of the tab that has "
+                "its questions now. If that is in the same spreadsheet, disconnect the "
+                f"present tab first:\n{titles}"
+            )
         if restored.lacks_mobile_support:
             details.append(
                 "⚠️ In the backup, the AI buttons also worked on your other devices. This "

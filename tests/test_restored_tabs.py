@@ -14,6 +14,7 @@ from tests.backups import ROW_2
 from tests.backups import ROW_3
 from tests.backups import deck_name
 from tests.backups import deck_names
+from tests.backups import old_backup
 from tests.backups import state
 from tests.tabs import rows
 from tests.tabs import sync
@@ -313,7 +314,10 @@ class TestACopyOfTheTab:
 
         restored = restore()
 
-        assert restored.kept_links == ("Biology",)
+        # Regression: another statement said that the link was the one in the backup.
+        assert restored.other_links == ()
+        assert restored.kept_links == ("Biology",) * is_connected
+        assert restored.new_links == ("Biology",) * (not is_connected)
         assert (restored.kept_cards, restored.deleted_cards) == (
             (12, 1) if is_complete else (0, 0)
         )
@@ -396,11 +400,15 @@ class TestACopyOfTheTab:
         assert found == {tuple(copy.values()), first_tab}
 
 
-def test_the_tab_has_a_deck_of_its_own_now(col, web, add_deck, students, tmp_path):
+@pytest.mark.parametrize("is_copy", [True, False])
+def test_the_tab_has_a_deck_of_its_own_now(
+    col, web, add_deck, students, tmp_path, is_copy
+):
     """
     The link in the backup names no tab, but the mark does, because another computer uses the
     one of the tab. Since then, the user has done so here, too, with a new deck, and has put
-    another tab in front. So the restored notes only belong to the first link.
+    another tab in front. If that is a copy, the restored notes only belong to the first
+    link. Otherwise, they are those of the tab, and the first one keeps its present notes.
     """
 
     def disconnect():
@@ -421,16 +429,146 @@ def test_the_tab_has_a_deck_of_its_own_now(col, web, add_deck, students, tmp_pat
     add_deck(link)
     assert sync() == {"created": 12}
     disconnect()
-    add_deck(tabs.publish(web, "S1", rows("first tab")))
-    assert sync() == {"created": 12}
+    first_tab = rows("q", 13) if is_copy else rows("first tab")
+    add_deck(tabs.publish(web, "S1", first_tab))
+    assert sync() == {"created": len(first_tab)}
 
-    assert bs.restore_backup(tmp_path / "b.zip").kept_cards == 12
+    restored = bs.restore_backup(tmp_path / "b.zip")
 
-    # Both have the same content. But a change of the tab only changes its own notes.
+    # Regression: the present notes of the first tab were always deleted.
+    assert (restored.kept_cards, restored.deleted_cards) == (12, int(is_copy))
+    assert restored.separate_decks == ("Biology",) * (not is_copy)
+    # A change of the tab only changes its own notes.
     disconnect()
     add_deck(link)
     assert sync() == {"unchanged": 12}
     tabs.publish(web, "S1", rows("q", 10), gid="7")
     assert sync() == {"deleted": 2, "unchanged": 10}
     assert [*cm.get_disconnected_decks()] == ["S1#"]
-    assert len(col.find_notes(f"deck:{FIRST}")) == 12
+    of_tab, of_first_tab = (SECOND, FIRST) if is_copy else (FIRST, SECOND)
+    assert len(col.find_notes(f"deck:{of_tab}")) == 10
+    notes = map(col.get_note, col.find_notes(f"deck:{of_first_tab}"))
+    assert {n["QUESTION"] for n in notes} == {
+        question for i, question in first_tab.items() if i <= 12
+    }
+
+
+class TestAnotherUnit:
+    """
+    Each unit has a tab of its own, and the present one comes first. So the link of the
+    button "Share" leads to another one now than when the backup was made.
+    """
+
+    UNIT_1, UNIT_2 = rows("unit 1"), rows("unit 2")
+
+    @pytest.fixture
+    def intervals(self, col):
+        """Returns the intervals of all notes, by question."""
+
+        def find():
+            notes = map(col.get_note, col.find_notes(""))
+            return {note["QUESTION"]: note.cards()[0].ivl for note in notes}
+
+        return find
+
+    @pytest.fixture
+    def study_new(self, col, study):
+        def study_all(interval):
+            for note in map(col.get_note, col.find_notes("is:new")):
+                study(note, interval)
+
+        return study_all
+
+    @pytest.fixture
+    def connect_again(self, web, add_deck):
+        """Connects a tab instead of the present one, and returns the name of its deck."""
+
+        def change_link(questions, gid=None):
+            cm.disconnect_deck(web.url("S1"))
+            return add_deck(tabs.publish(web, "S1", questions, gid=gid))
+
+        return change_link
+
+    @pytest.fixture
+    def path(self, col, web, connect, students, study_new, folder, tmp_path, is_old):
+        """A backup that was made in the first unit."""
+        students("Ana")
+        cm.set_auto_backup_config(enabled=False)
+        tabs.publish(web, "S1", self.UNIT_1)
+        deck = connect("S1")
+        assert sync() == {"created": 12}
+        study_new(30)
+        if is_old:
+            deck.as_in_303()
+            old_backup(col, tmp_path / "b.zip")
+        else:
+            bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        return tmp_path / "b.zip"
+
+    @pytest.fixture
+    def restore(self, col, web, path, add_deck, connect_again, study_new, before):
+        """Goes on with the second unit, and then restores the backup."""
+        area = decks.own_area(col, "S1")
+        note_types = [*map(int, cm.get_remote_decks()["S1"]["note_types"])]
+        link = tabs.publish(web, "S1", self.UNIT_2)
+        if before == "deck deleted":
+            anki_ops.remove_decks(col, area)
+        if before == "notes deleted":
+            col.remove_notes(col.find_notes(""))
+        if before == "disconnected":
+            cm.forget_deck(cm.disconnect_deck(link))
+            anki_ops.remove_decks(col, area)
+            anki_ops.remove_unused_note_types(col, note_types)
+            add_deck(link)
+        if before == "connected":
+            assert connect_again(self.UNIT_1, gid="0") == FIRST
+            assert sum(sync().values()) == 12
+            assert connect_again(self.UNIT_2) == SECOND
+        assert sync() == {"created": 12}
+        study_new(40)
+        return lambda: bs.restore_backup(path)
+
+    @pytest.mark.parametrize("is_old", [False, True])
+    @pytest.mark.parametrize("before", ["deck deleted", "disconnected"])
+    def test_both_stay(self, restore, intervals, connect_again):
+        """Nothing in Anki tells any more that the user has replaced the first one."""
+        # Regression: the cards of the second one were deleted, and nobody said so.
+        restored = restore()
+
+        assert (restored.kept_cards, restored.deleted_cards) == (12, 0)
+        assert restored.separate_decks == ("Biology",)
+        both = dict.fromkeys(self.UNIT_1.values(), 30)
+        both |= dict.fromkeys(self.UNIT_2.values(), 40)
+        assert intervals() == both
+        assert sync() == {"unchanged": 12}
+        # The first one goes on with the link of its tab.
+        for gid, unit, name in (("0", self.UNIT_1, FIRST), (None, self.UNIT_2, SECOND)):
+            assert connect_again(unit, gid) == name
+            assert sum(sync().values()) == 12
+            assert sync() == {"unchanged": 12}
+            assert intervals() == both
+
+    @pytest.mark.parametrize("is_old", [False, True])
+    @pytest.mark.parametrize("before", ["notes deleted"])
+    def test_in_the_same_deck(self, restore, intervals):
+        """The user may want to go back because it was a mistake to replace the first one."""
+        restored = restore()
+
+        # Regression: it said that no card was deleted.
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 12)
+        assert restored.separate_decks == ()
+        assert intervals() == dict.fromkeys(self.UNIT_1.values(), 30)
+
+    @pytest.mark.parametrize(("is_old", "before"), [(False, "connected")])
+    def test_the_first_one_has_its_own_link(self, restore, intervals):
+        """This is the one that the spreadsheet gets."""
+        restored = restore()
+
+        # Regression: one statement said that it was as in the backup, and another one that
+        # it was not.
+        assert restored.new_links == ("Biology",)
+        assert (restored.other_links, restored.kept_links) == ((), ())
+        [info] = cm.get_remote_decks().values()
+        assert (info["sheet_gid"], info["local_deck_name"]) == ("0", FIRST)
+        assert restored.kept_cards == 12
+        assert len(intervals()) == 24

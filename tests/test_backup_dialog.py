@@ -258,6 +258,24 @@ class TestRestoring:
         assert told in dialogs.text
         assert dialogs.text.count("• Biology") == 1
 
+    @pytest.mark.parametrize(
+        ("names", "told"),
+        [
+            ("other_links", "As in the backup"),
+            ("kept_links", "their notes have gone on with it"),
+            ("new_links", "another link than before, and than in the backup"),
+            ("separate_decks", "the one from the backup is next to it, but not conn"),
+        ],
+    )
+    def test_what_became_of_the_spreadsheets(self, folder, dialogs, names, told):
+        restored = backup_system.Restored("b.zip", **{names: ("Biology", "<i>")})
+
+        BackupDialog()._show_restored("Restored.", restored)
+
+        assert told in dialogs.text
+        assert dialogs.text.count("📑") == 1
+        assert "\n• Biology\n• <i>" in dialogs.text
+
     @pytest.mark.parametrize("card", ["Restore Settings", "Full Restore"])
     def test_cards_that_do_not_have_the_settings_yet(
         self, col, deck, dialogs, choose, tmp_path, card

@@ -22,6 +22,7 @@ from src.backup_system import BackupError
 from src.deck_options import apply_automatic_deck_options_system
 from src.note_type_marks import Marks
 from src.note_types import update_existing_note_type_templates
+from src.templates_and_definitions import KEPT_TAG
 from tests.backups import ROW
 from tests.backups import ROW_2
 from tests.backups import ROW_3
@@ -1766,6 +1767,18 @@ class TestLostCards:
         assert lost(self.card(question="other", is_certain=False)) == {1}
         assert lost(self.card(is_certain=False)) == set()
 
+    def test_the_rows_were_replaced_since(self, lost):
+        """The user is told how many of the new cards are deleted."""
+        same, *others = (self.card(question=text) for text in ("Q?", "other", "more"))
+        # Regression: the card in the backup counted as an older version of this one.
+        assert lost(others[0], new=[1]) == {1}
+        assert lost(others[0], later=[1]) == {1}
+        assert lost(*others, same, new=[1, 2, 3]) == {1, 2}
+        # One of two copies has the question of the row in the backup.
+        assert lost(others[0], same, new=[1, 2]) == {1}
+        assert lost(others[0], same, later=[1, 2]) == {1}
+        assert lost(others[0], new=[1], restored=()) == {1}
+
     def test_the_one_with_the_same_question_is_the_same(self, col, note, lost):
         """The backup has two cards that were made from this row."""
         copy = col.new_note(note.note_type())
@@ -1870,12 +1883,65 @@ class TestPlanning:
         deck.sync(*((n, f"Q{n} {{{{c1::x}}}}", "", "true", "Ana") for n in restored))
         # Versions differ in how they write clozes and spaces.
         content = {(f"Ana_{n}", f"Q{n}x") for n in present}
-        plan = types.SimpleNamespace(look_alikes={("SHEET1#", "SHEET1#0"): content})
+        alike = {("SHEET1#", "SHEET1#0"): content}
+        plan = types.SimpleNamespace(look_alikes=alike, other_questions={})
         found = {"SHEET1#": deck.deck_id}
 
         expected = pytest.raises(backup_decks._SameTab)
         with expected if is_same else contextlib.nullcontext():
-            backup_decks._look_for_same_tab(col, plan, found)
+            backup_decks._compare_with_backup(col, plan, found)
+
+    @pytest.mark.parametrize(
+        ("present", "in_both", "restored", "are_others"),
+        [
+            (3, 0, 12, True),
+            (12, 0, 3, True),
+            # They are too few to tell something.
+            (2, 0, 12, False),
+            (12, 0, 2, False),
+            # The smaller one may be a part of the other one.
+            (30, 1, 11, True),
+            (30, 1, 10, False),
+            (11, 1, 30, True),
+            (10, 1, 30, False),
+        ],
+    )
+    def test_whether_a_tab_has_other_questions_now(
+        self, col, connect, students, present, in_both, restored, are_others
+    ):
+        """The rows may have other IDs, and there may be a note of each row for two."""
+        students("Ana", "Bia")
+        deck = connect()
+        questions = [f"q{n}" for n in range(restored)]
+        deck.sync(
+            *([str(n), q, "a", "true", "Ana, Bia"] for n, q in enumerate(questions))
+        )
+        now = {*questions[:in_both], *(f"new {n}" for n in range(present - in_both))}
+        plan = types.SimpleNamespace(look_alikes={}, other_questions={"SHEET1#": now})
+        found = {"SHEET1#": deck.deck_id}
+
+        expected = pytest.raises(backup_decks._OtherNotes)
+        with expected if are_others else contextlib.nullcontext():
+            backup_decks._compare_with_backup(col, plan, found)
+
+    def test_which_questions_are_compared(self):
+        """If the local deck is the same, a restore takes its notes back in any case."""
+        entries = {"S1#": {"local_deck_id": 1}, "S2#": {"local_deck_id": 2}}
+        stored = cm.complete_meta({"decks": {}, "disconnected_decks": entries})
+        cards = [
+            made_card("S1#", "a"),
+            made_card("S1#", "kept", tags=[KEPT_TAG]),
+            made_card("S1#", "elsewhere", is_at_home=False),
+            made_card("S1#", "perhaps", is_certain=False),
+            made_card("S2#", "b"),
+            made_card(None, "c"),
+        ]
+
+        found = backup_decks._other_questions(
+            {"S1#": [5], "S2#": [6, 2]}, dict(enumerate(cards)), stored
+        )
+
+        assert found == {"S1#": {"a"}}
 
     def test_what_tells_the_cards_of_a_note_apart(self, col, deck):
         """It must not depend on the order that the user has given the card types."""

@@ -17,6 +17,7 @@ from typing import Any
 from typing import NamedTuple
 
 from . import anki_ops
+from .backup_settings import NO_NOTES
 from .config_manager import add_foreign_notes
 from .config_manager import decks_by_tab
 from .config_manager import local_deck_candidates
@@ -26,14 +27,6 @@ from .decks import deck_owners
 from .decks import decks_for_notes
 from .note_type_marks import Marks
 from .templates_and_definitions import identifier
-
-# The entry of a tab that the settings do not know
-_UNKNOWN: dict[str, Any] = {
-    "local_deck_id": None,
-    "other_deck_ids": [],
-    "note_types": {},
-    "unclear_notes": {},
-}
 
 
 class _Notes(NamedTuple):
@@ -114,7 +107,7 @@ class LaterNotes:
     def _look_at(self, tab: str, notes: Iterable[_Notes]) -> tuple[bool, set[int]]:
         """Returns whether some notes prove something for a tab, and those that do not."""
         others = self._marks.of_others(tab)
-        now, then = (e.get(tab, _UNKNOWN) for e in (self._now, self._then))
+        now, then = (e.get(tab, NO_NOTES) for e in (self._now, self._then))
         examined = {*map(int, (*now["unclear_notes"], *then["unclear_notes"]))}
         examined |= self._marks.of(tab).keys()
         unclear = unclear_notes(now)
@@ -152,7 +145,7 @@ class LaterNotes:
         """
         stored = copy.deepcopy(self._stored)
         for tab, info in decks_by_tab(stored).items():
-            known = self._now.get(tab, _UNKNOWN)
+            known = self._now.get(tab, NO_NOTES)
             decks = {*local_deck_candidates(info)} - {*local_deck_candidates(known)}
             note_types = info["note_types"].keys() - known["note_types"].keys()
             if decks or note_types:
@@ -182,4 +175,4 @@ class LaterNotes:
         _, doubtful = self._look_at(
             tab, (notes for notes in learned if notes.deck_id not in self._owners)
         )
-        add_foreign_notes(info, doubtful - unclear_notes(self._now.get(tab, _UNKNOWN)))
+        add_foreign_notes(info, doubtful - unclear_notes(self._now.get(tab, NO_NOTES)))

@@ -42,6 +42,10 @@ review history, and introduces automatic checks for every change to the code.
   success. With any backup, it deleted notes of your own that you had added to these decks
   since. A failed export of the decks was still reported as a successful backup. If you try to
   restore the decks from one of these, the add-on tells you now that it has none.
+- "Full Restore" also deleted the notes of the present first tab if another one was the first
+  when the backup was made. Now each of them gets a deck of its own, and the window says how to
+  go on with the restored one. Only if the present notes are in the same deck as those in the
+  backup, they are still replaced.
 - A spreadsheet with the name of a deck that already existed took it over, and deleted its
   notes.
 - Removing the data of a disabled student also deleted notes outside of the add-on's decks, if

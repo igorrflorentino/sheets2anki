@@ -19,6 +19,8 @@ import os
 import sqlite3
 import tempfile
 import zipfile
+from collections import defaultdict
+from collections.abc import Collection
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -439,11 +441,18 @@ class Restored:
     problems: tuple[str, ...] = ()
     # The backup had mobile support turned on, and it was not restored.
     lacks_mobile_support: bool = False
-    # Titles of the connected spreadsheets whose link may lead to another tab than before
+    # Titles of the connected spreadsheets that have the link of the backup again, which may
+    # lead to another tab than the one before
     other_links: tuple[str, ...] = ()
-    # Titles of those whose link may lead to another tab than the one in the backup, because
-    # their notes come from there now (see ``with_present_tabs``)
+    # Titles of those that kept their link, which may lead to another tab than the one in the
+    # backup, because their notes come from there now (see ``with_present_tabs``)
     kept_links: tuple[str, ...] = ()
+    # Titles of those that have neither link now, but that of the tab which the notes in the
+    # backup come from (see ``tell_tabs_apart``), or have gone on with
+    new_links: tuple[str, ...] = ()
+    # Titles of those that kept their present deck next to the one in the backup, because
+    # that has other questions
+    separate_decks: tuple[str, ...] = ()
 
 
 def _prepare(
@@ -490,7 +499,11 @@ def _tabs(settings: dict[str, Any]) -> dict[str, str | None]:
 
 
 def _finish(
-    col: Any, stored: dict[str, Any], tabs: dict[str, str | None], restored: Restored
+    col: Any,
+    stored: dict[str, Any],
+    tabs: dict[str, str | None],
+    restored: Restored,
+    separate: Collection[str] = (),
 ) -> Restored:
     """
     Brings the cards up to date with the settings that were restored, and compares these with
@@ -500,23 +513,26 @@ def _finish(
         stored: The settings in the backup.
         tabs: Those that were connected before, see ``_tabs``.
         restored: The result so far. The restore itself is complete, whatever happens here.
+        separate: The tabs whose restored notes got a deck of their own.
     """
     try:
-        meta = get_meta()
-
-        def titles_of_others(before: dict[str, str | None]) -> tuple[str, ...]:
-            return tuple(
-                info["remote_deck_name"]
-                for key, info in meta["decks"].items()
-                if info["sheet_gid"] != before.get(key, info["sheet_gid"])
-            )
-
+        meta, then = get_meta(), _tabs(stored)
+        titles = defaultdict(list)
+        for key, gid in _tabs(meta).items():
+            changes = gid != tabs.get(key, gid), gid != then.get(key, gid)
+            titles[changes].append(meta["decks"][key]["remote_deck_name"])
         restored = replace(
             restored,
             lacks_mobile_support=is_key_in_cards(stored["config"])
             and not is_key_in_cards(meta["config"]),
-            other_links=titles_of_others(tabs),
-            kept_links=titles_of_others(_tabs(stored)),
+            other_links=tuple(titles[True, False]),
+            kept_links=tuple(titles[False, True]),
+            new_links=tuple(titles[True, True]),
+            separate_decks=tuple(
+                info["remote_deck_name"]
+                for tab, info in decks_by_tab(meta).items()
+                if tab in separate
+            ),
         )
         _, problems = update_existing_note_type_templates(col, may_add_fields=False)
     except Exception as e:
@@ -572,7 +588,8 @@ def restore_backup(path: str | Path) -> Restored:
             col, stored, known_tabs, contents.marks, contents.created, package
         )
     _log(f"Backup restored from {path}: {replaced}")
-    restored = _finish(col, settings, _tabs(before), Restored(safety_backup, *replaced))
+    restored = Restored(safety_backup, replaced.kept, replaced.deleted)
+    restored = _finish(col, settings, _tabs(before), restored, replaced.separate)
     # Only the last changes of the card templates are left there. The next synchronization
     # would make them again.
     with contextlib.suppress(Exception):

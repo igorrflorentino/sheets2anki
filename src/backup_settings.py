@@ -27,6 +27,14 @@ from .config_manager import what_is_remembered
 from .note_type_marks import Marks
 from .sheet_url import link_to
 
+# What a tab without notes in Anki has in the settings
+NO_NOTES: dict[str, Any] = {
+    "local_deck_id": None,
+    "other_deck_ids": [],
+    "note_types": {},
+    "unclear_notes": {},
+}
+
 
 def tell_tabs_apart(
     stored: dict[str, Any], current: dict[str, Any], marks: Marks
@@ -139,6 +147,13 @@ def _link_of(tab: str) -> dict[str, str | None]:
         "sheet_gid": gid or None,
         "followed_gid": None,
     }
+
+
+def without_notes(stored: dict[str, Any], tab: str) -> dict[str, Any]:
+    """Returns settings in which a tab was connected, but not synchronized yet."""
+    stored = copy.deepcopy(stored)
+    decks_by_tab(stored)[tab].update(copy.deepcopy(NO_NOTES))
+    return stored
 
 
 def unite_tabs(current: dict[str, Any], old: str, new: str) -> None:
