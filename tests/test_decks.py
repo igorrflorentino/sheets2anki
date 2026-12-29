@@ -331,6 +331,33 @@ class TestReconnecting:
         assert deck_name(col, again) == "Sheets2Anki::Biology"
         assert [*cm.get_disconnected_decks()] == ["S1#7"] * is_deleted
 
+    def test_a_failure_while_the_marks_change(
+        self, col, connect, remote_deck, students, monkeypatch
+    ):
+        """The user replaced the tab by a copy, and connects it again."""
+        students("Ana", "Bia")
+        content = [(str(n), f"q{n}", "a", "true", "Ana, Bia") for n in range(3)]
+        deck = connect("S1", gid="0", content=remote_deck(*content))
+        deck.sync(*content)
+        cm.disconnect_deck(deck.url)
+        update = col.models.update_dict
+
+        def fail_after_the_first_mark(*args, **options):
+            if Marks(col).of("S1#7"):
+                raise OSError("The disk is full")
+            return update(*args, **options)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col.models, "update_dict", fail_after_the_first_mark)
+            with pytest.raises(OSError):
+                connect("S1", gid="7", content=remote_deck(*content))
+        assert len(Marks(col).of("S1#0")) == 2
+
+        # Regression: only one student went on with the notes, and the other one got a second
+        # deck.
+        again = connect("S1", gid="7", content=remote_deck(*content))
+        assert again.sync(*content).unchanged == 6
+
     @pytest.mark.parametrize("count", [2, 5])
     def test_two_tabs_in_turns(self, col, connect, remote_deck, count):
         # Regression: only the last one was remembered, so the other one started from zero.

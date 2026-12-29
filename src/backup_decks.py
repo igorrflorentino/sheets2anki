@@ -7,7 +7,6 @@ not in the package: then all is undone and done again, without touching those ca
 
 import copy
 from collections import defaultdict
-from collections.abc import Callable
 from collections.abc import Container
 from collections.abc import Iterable
 from collections.abc import Mapping
@@ -1294,18 +1293,6 @@ class Replaced(NamedTuple):
     deleted: int
 
 
-def _in_transaction(col: Any, change: Callable[[], int]) -> int:
-    """Undoes what a function changed in the collection if it raises something."""
-    results: list[int] = []
-    try:
-        col.db.transact(lambda: results.append(change()))
-    except BaseException:
-        # Anki would still offer to undo the steps, or to do them again.
-        anki_ops.forget_undo_history(col)
-        raise
-    return results[0]
-
-
 def replace_decks(
     col: Any,
     stored: dict[str, Any],
@@ -1348,7 +1335,8 @@ def replace_decks(
                     kept,
                     merge,
                 )
-                return Replaced(len(kept.cards), _in_transaction(col, change))
+                deleted = anki_ops.in_transaction(col, change)
+                return Replaced(len(kept.cards), deleted)
             except _NotInBackup as e:
                 if not kept.learn(e.found):
                     raise
@@ -1356,8 +1344,6 @@ def replace_decks(
                 if not merge:
                     raise
                 merge = False
-            finally:
-                anki_ops.reread_note_types(col)
     except _SameTab as e:
         unite_tabs(present, e.old, e.new)
         restore_meta(present)

@@ -29,6 +29,7 @@ from typing import Any
 from typing import NamedTuple
 
 from . import naming
+from .anki_ops import in_transaction
 
 # Where the mark is in a note type
 _KEY = "sheets2anki"
@@ -210,14 +211,21 @@ def move_marks(col: Any, note_type_ids: Iterable[int], tab: str) -> None:
     """
     Marks note types as those of another tab of the same spreadsheet, which goes on with
     their notes. Those without a mark do not get one.
+
+    If that fails for one, none is changed: the notes of some students would belong to
+    another tab then than those of the others.
     """
     spreadsheet, _, gid = tab.partition("#")
-    for note_type_id in note_type_ids:
-        note_type = col.models.get(note_type_id)
-        mark = note_type and _mark_of(note_type)
-        if mark and mark.spreadsheet == _hidden(spreadsheet):
-            moved = mark._replace(gid=gid)
-            _store(col, note_type, {"id": note_type_id, **moved._asdict()})
+
+    def move() -> None:
+        for note_type_id in note_type_ids:
+            note_type = col.models.get(note_type_id)
+            mark = note_type and _mark_of(note_type)
+            if mark and mark.spreadsheet == _hidden(spreadsheet):
+                moved = mark._replace(gid=gid)
+                _store(col, note_type, {"id": note_type_id, **moved._asdict()})
+
+    in_transaction(col, move)
 
 
 def remove_later_marks(

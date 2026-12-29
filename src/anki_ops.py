@@ -8,6 +8,7 @@ touch, so code that reads or removes anything goes through these helpers instead
 
 from collections import Counter
 from collections import defaultdict
+from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
 from typing import Any
@@ -186,6 +187,19 @@ def reread_note_types(col: Any) -> None:
     a transaction that is rolled back changes them.
     """
     col.models._clear_cache()
+
+
+def in_transaction[T](col: Any, change: Callable[[], T]) -> T:
+    """Undoes what a function changed in the collection if it raises something."""
+    results: list[T] = []
+    try:
+        col.db.transact(lambda: results.append(change()))
+    except BaseException:
+        reread_note_types(col)
+        # Anki would still offer to undo the steps, or to do them again.
+        forget_undo_history(col)
+        raise
+    return results[0]
 
 
 def remove_unused_note_types(col: Any, note_type_ids: Iterable[Any]) -> list[int]:
