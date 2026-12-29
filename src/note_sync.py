@@ -583,7 +583,14 @@ class NoteSync:
         # The user may have moved a row from another spreadsheet to this one, along with its
         # note. But those of a copy of this one have the same questions. So they come last.
         of_others = self._of_types(self.note_types.marked_for_others)
-        others |= (unclear | self._kept) & self._in_area
+        others |= unclear & self._in_area
+        # They stay, wherever the user has put them, but that should not go unnoticed.
+        exclusive = self.note_types.exclusive
+        others |= {
+            note_id
+            for note_id in self._kept
+            if note_id in self._in_area or self.col.get_note(note_id).mid in exclusive
+        }
         left_alone = self._add_missing_notes(found, wanted, others - of_others)
         # The settings did not know their note types. Most notes with these are ours, but
         # version 3.0.3 may have used them for another spreadsheet, too. So one that has the

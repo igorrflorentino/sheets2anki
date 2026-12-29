@@ -1008,7 +1008,8 @@ class TestKeptNotes:
         assert counts(stats) == {"created": 1, "unchanged": 10}
         note = col.get_note(kept["Ana_2"].id)
         assert (note["QUESTION"], note["ANSWER"]) == ("old 2", "a")
-        warnings = [] if is_moved else ["another question: Ana_2.", "no longer contain"]
+        # Regression: nobody said that the one in the deck of the user stays behind.
+        warnings = ["another question: Ana_2.", "no longer contain"][: 2 - is_moved]
         assert len(stats.warnings) == len(warnings)
         assert all(map(str.__contains__, stats.warnings, warnings))
         # From then on, there is nothing to say about it.
@@ -1062,7 +1063,7 @@ class TestKeptNotes:
         stats = deck.sync(*self.ROWS, ["1", "new", "b", "true", "Ana"])
 
         assert counts(stats) == {"created": 1, "unchanged": 10}
-        assert not stats.warnings
+        assert "another question: Ana_1. They may" in stats.warnings[0]
         moved.load()
         assert (moved["QUESTION"], moved["ANSWER"]) == ("old", "a")
         assert [card.reps for card in moved.cards()] == [7]
