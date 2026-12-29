@@ -343,6 +343,40 @@ class TestDamagedFiles:
         assert cm.get_meta() == meta
         assert not folder.exists()
 
+    @pytest.mark.parametrize("left", [["collection.anki2"], [], None])
+    def test_decks_that_could_not_be_exported(self, col, deck, tmp_path, left):
+        """Version 3.0.3 saved what there was, and reported success."""
+        path, package = tmp_path / "b.zip", tmp_path / "b.apkg"
+        old_backup(col, path, apkg_included=False)
+        if left is None:
+            package.write_bytes(b"")
+        else:
+            lost = {"collection.anki2", "collection.anki21", "media"}.difference(left)
+            edit_zip(package, **dict.fromkeys(lost))
+        edit_zip(path, **{bs.DECK_FILE: package.read_bytes()})
+        before, meta = state(col), cm.get_meta()
+
+        # Regression: this "restored" nothing but a note that Anki puts into packages.
+        with pytest.raises(BackupError, match="only settings, no decks"):
+            bs.restore_backup(path)
+
+        assert (state(col), cm.get_meta()) == (before, meta)
+        cm.save_global_student_config(["Bia"])
+        bs.restore_settings(path)
+        assert cm.get_enabled_students() == ["Ana"]
+
+    def test_pictures_that_could_not_be_exported(self, col, deck, study, tmp_path):
+        path, package = tmp_path / "b.zip", tmp_path / "b.apkg"
+        old_backup(col, path, apkg_included=False)
+        edit_zip(package, media=None)
+        edit_zip(path, **{bs.DECK_FILE: package.read_bytes()})
+        before = state(col)
+        study(deck.notes()["Ana_1"], interval=77)
+
+        bs.restore_backup(path)
+
+        assert state(col) == before
+
     def test_any_byte_may_be_damaged(self, col, tmp_path):
         # Regression: some of them kept the backup window from opening.
         path = tmp_path / "sheets2anki_backup.zip"

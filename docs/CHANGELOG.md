@@ -40,7 +40,8 @@ review history, and introduces automatic checks for every change to the code.
 - A cell that starts with `"` swallowed the rows below it, and their notes were deleted.
 - "Full Restore" with a backup that only contains settings deleted the decks, and reported
   success. With any backup, it deleted notes of your own that you had added to these decks
-  since. A failed export of the decks was still reported as a successful backup.
+  since. A failed export of the decks was still reported as a successful backup. If you try to
+  restore the decks from one of these, the add-on tells you now that it has none.
 - A spreadsheet with the name of a deck that already existed took it over, and deleted its
   notes.
 - Removing the data of a disabled student also deleted notes outside of the add-on's decks, if

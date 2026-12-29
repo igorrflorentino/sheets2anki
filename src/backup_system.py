@@ -80,6 +80,8 @@ FORMAT_VERSION = "2.0"
 INFO_FILE = "backup_info.json"
 SETTINGS_FILE = "config/meta.json"
 DECK_FILE = "sheets2anki_deck.apkg"
+# The decks in packages of versions up to 3.0.3, which used Anki's old exporter
+_OLD_COLLECTION = "collection.anki21"
 
 AUTO = "auto"
 MANUAL = "manual"
@@ -289,11 +291,28 @@ def read_backup(path: str | Path) -> Contents:
         raise BackupError(
             "The backup should contain decks, but they are missing. It is damaged."
         )
+    if has_deck and not info.get("apkg_included"):
+        has_deck = _has_exported_decks(path)
     settings = complete_meta(settings)
     if has_deck and "addon_version" in info:  # Only versions up to 3.0.3 stored this.
         _correct_deck_names(settings, path)
     marks = read_marks(info.get("note_type_marks"))
     return Contents(settings, has_deck, _created(info), marks)
+
+
+def _has_exported_decks(path: str | Path) -> bool:
+    """
+    Checks whether there are decks in a backup that says it has none.
+
+    If Anki could not export them, version 3.0.3 saved the part that there was, and reported
+    success. The decks are complete if only pictures are missing. Otherwise, there is just a
+    note that asks for a newer version of Anki, or nothing at all.
+    """
+    with _open(path) as backup, backup.open(DECK_FILE) as package:
+        if not zipfile.is_zipfile(package):
+            return False
+        with zipfile.ZipFile(package) as archive:
+            return _OLD_COLLECTION in archive.namelist()
 
 
 def _correct_deck_names(settings: dict[str, Any], path: str | Path) -> None:
@@ -324,7 +343,7 @@ def _deck_names(path: str | Path) -> dict[int | None, str]:
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
         with zipfile.ZipFile(package) as archive:
-            collection = archive.extract("collection.anki21", folder)
+            collection = archive.extract(_OLD_COLLECTION, folder)
         with contextlib.closing(sqlite3.connect(collection)) as db:
             [(decks,)] = db.execute("select decks from col")
     return {int(deck_id): deck["name"] for deck_id, deck in json.loads(decks).items()}
