@@ -1317,6 +1317,21 @@ class TestFullRestore:
 
         assert Marks(col).restored == {int(i) for i in deck.info["note_types"]}
 
+    def test_notes_that_stay_but_get_their_old_content(self, col, deck, tmp_path):
+        """The backup may have had notes of another spreadsheet with this note type."""
+        old_backup(col, tmp_path / "old.zip")
+        note_type = deck.notes()["Ana_1"].note_type()
+        assert note_type["id"] in Marks(col).of(f"{deck.key}#")
+        added = col.models.new_template("Mine")
+        added["qfmt"], added["afmt"] = "{{ANSWER}}", "{{QUESTION}}"
+        col.models.add_template(note_type, added)
+        col.models.update_dict(note_type)
+
+        assert bs.restore_backup(tmp_path / "old.zip").kept_cards == 2
+
+        assert note_type["id"] in Marks(col).restored
+        assert not Marks(col).of(f"{deck.key}#")
+
 
 class TestConnectedSince:
     """The backup knows nothing of a spreadsheet that was connected later."""

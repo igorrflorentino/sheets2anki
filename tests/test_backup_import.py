@@ -287,6 +287,21 @@ class TestTexts:
         assert intervals(col, "card:Other") == {("Ana_1", "Other"): 52}
         assert deck.sync(ROW, ROW_2).unchanged == 2
 
+    def test_ankiweb_gets_to_know_it(self, col, deck, note_type, path):
+        """Otherwise, the other devices would keep the texts of today."""
+        bs.create_backup(path, with_deck=True)
+        changed, unchanged = deck.notes()["Ana_1"], deck.notes()["Ana_2"]
+        write(col, changed, ANSWER="changed")
+        note_type.add_card_type("Other")
+        col.db.execute("update notes set usn = 5, mod = 5")  # They were synchronized.
+
+        bs.restore_backup(path)
+
+        changed.load()
+        unchanged.load()
+        assert (changed["ANSWER"], changed.usn, changed.mod > 5) == ("A!", -1, True)
+        assert (unchanged.usn, unchanged.mod) == (5, 5)
+
 
 class TestNoteTypes:
     @pytest.fixture
