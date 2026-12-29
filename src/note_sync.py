@@ -754,7 +754,7 @@ class NoteSync:
     def _readings(self, key: str, note: Any) -> list[KeyParts]:
         """Returns the rows a note may belong to, given its key."""
         readings = split_key(key, self._rows)
-        student, kind = self.note_types.owners.get(note.mid, (None, ""))
+        student, kind = self.note_types.owner_of(note.mid)
         if student and key.startswith(f"{student}_"):
             # The note type tells which of them is right.
             readings = [parts for parts in readings if parts.student == student]

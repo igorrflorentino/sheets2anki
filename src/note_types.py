@@ -195,7 +195,9 @@ class DeckNoteTypes:
         self._marked = marks.of(self._tab)
         self._in_doubt = marks.in_doubt(self._tab)
         self._of_all_tabs = {
-            i for ids in marks.tabs_of(self._deck_key).values() for i in ids
+            note_type_id: mark.owner
+            for marks_of_tab in marks.tabs_of(self._deck_key).values()
+            for note_type_id, mark in marks_of_tab.items()
         }
         # Those with notes that a restore has brought back, on any computer. They may be from
         # another spreadsheet.
@@ -259,9 +261,17 @@ class DeckNoteTypes:
         """
         return {
             i
-            for i in self._of_all_tabs - self.registered
+            for i in self._of_all_tabs.keys() - self.registered
             if len(self._col.models.get(i)["tmpls"]) == 1
         }
+
+    def owner_of(self, note_type_id: int) -> Owner:
+        """
+        Returns the student and the kind of a note type of this spreadsheet, also if it was
+        made for another tab.
+        """
+        unknown = self._of_all_tabs.get(note_type_id, (None, ""))
+        return self.owners.get(note_type_id, unknown)
 
     @property
     def unexamined(self) -> set[int]:

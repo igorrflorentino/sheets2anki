@@ -1506,6 +1506,54 @@ class TestKeptNotesInsteadOfNewOnes:
         assert deck.notes()["Ana_1"].id == new.id
         assert "1 note(s) that you kept (Ana_1) are in the" in stats.warnings[0]
 
+    def test_an_old_one_with_another_question(self, col, deck, old):
+        """The row was not moved to this tab. It only has the same ID."""
+        new = deck.notes()["Ana_1"]
+        rows = [["1", "another question", "a 1", "true", "Ana"], *self.ROWS[1:]]
+
+        stats = deck.sync(*rows)
+
+        assert counts(stats) == {"updated": 12}
+        assert not stats.warnings
+        assert deck.notes()["Ana_1"].id == new.id
+        kept = col.get_note(old["Ana_1"].id)
+        assert (kept["QUESTION"], kept.has_tag(cols.KEPT_TAG)) == ("q 1", True)
+
+    def test_an_old_one_of_another_student(self, col, switch_to, students, study):
+        """Row 1 of Ana_B and row B_1 of Ana lead to the same ID."""
+        students("Ana", "Ana_B")
+        row = ["1", "q 1", "a 1", "true", "Ana_B"]
+        deck = switch_to("0", row)
+        deck.sync(row)
+        kept = deck.notes()["Ana_B_1"]
+        study(kept)
+        col.tags.bulk_add([kept.id], cols.KEPT_TAG)
+        row = ["B_1", "q 1", "a 1", "true", "Ana"]
+        deck = switch_to("7", row)
+
+        assert counts(deck.sync(row)) == {"created": 1}
+        assert deck.notes()["Ana_B_1"].id != kept.id
+        assert counts(deck.sync(row)) == {"unchanged": 1}
+
+    @pytest.mark.parametrize("studied", ["original", "copy", None])
+    def test_a_copy_of_a_new_one(self, col, deck, old, study, studied):
+        """If one of both is in use, the kept note does not take the place of the other."""
+        new = deck.notes()["Ana_1"]
+        copy_of_it = col.new_note(new.note_type())
+        copy_of_it.fields, copy_of_it.tags = [*new.fields], new.tags
+        col.add_note(copy_of_it, new.cards()[0].did)
+        both = {new.id, copy_of_it.id}
+        if studied:
+            study(copy_of_it if studied == "copy" else new, reviews=1)
+
+        stats = deck.sync(*self.ROWS)
+
+        same = {"unchanged": 1} if studied else {}
+        assert counts(stats) == {"updated": 12 - len(same), **same}
+        in_deck = {*col.find_notes("deck:Sheets2Anki::Biology_2::*")}
+        kept = {*self.ids(old).values()}
+        assert in_deck == (kept - {old["Ana_1"].id} | both if studied else kept)
+
     def test_a_new_one_with_more_reviews(self, deck, study):
         study(deck.notes()["Ana_1"], reviews=9)
 
