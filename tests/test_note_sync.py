@@ -1114,6 +1114,54 @@ class TestOtherQuestions:
 
         assert confirm == [(self.DECK, 4, True)]
 
+    def test_notes_in_a_deck_of_the_user_do_not_hide_them(self, col, deck, confirm):
+        # Regression: only the two that have the ID of a row counted. So they got other
+        # questions, although the user had just refused that.
+        rows = self.rows("q")
+        deck.sync(*rows)
+        moved = [[str(n + 10), *row[1:]] for n, row in enumerate(rows, 1)]
+        deck.sync(*moved, confirm_replacement=confirm)
+        cards = [note.cards()[0].id for note in deck.notes().values()]
+        col.set_deck(cards, col.decks.id("Mine"))
+        before = self.everything(col)
+
+        stats = deck.sync(*moved, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, True)] * 2
+        assert counts(stats) == {} and self.everything(col) == before
+
+    def test_copies_that_the_user_made(self, col, deck, confirm):
+        """They have no IDs, so they do not tell whether the rows have other ones now."""
+        rows = self.rows("q")
+        deck.sync(*rows)
+        for note in deck.notes().values():
+            copy = col.new_note(note.note_type())
+            copy["QUESTION"] = note["QUESTION"]
+            col.add_note(copy, col.decks.id("Mine"))
+            col.remove_notes([note.id])
+
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+
+        assert counts(stats) == {"created": 12}
+        assert not confirm
+
+    def test_old_notes_in_a_deck_of_the_user(self, col, deck, confirm):
+        """They do not count if another note tells that this is still the same tab."""
+        confirm.reply = True
+        rows = self.rows("q")
+        deck.sync(*rows)
+        cards = [note.cards()[0].id for note in deck.notes().values()]
+        col.set_deck(cards, col.decks.id("Mine"))
+        new = [[str(n + 100), *row[1:]] for n, row in enumerate(rows, 1)]
+        assert deck.sync(*new, confirm_replacement=confirm).created == 12
+        assert len(confirm) == 1
+
+        new[0][1] = "corrected"
+        stats = deck.sync(*new, confirm_replacement=confirm)
+
+        assert counts(stats) == {"updated": 1, "unchanged": 11}
+        assert len(confirm) == 1
+
     @pytest.mark.parametrize("change", ["students", "rows"])
     def test_nothing_is_synchronized(self, deck, students, confirm, change):
         """Then no question ends up with other reviews."""

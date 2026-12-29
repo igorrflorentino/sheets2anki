@@ -28,6 +28,7 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from typing import Any
 
 from . import anki_ops
@@ -251,9 +252,10 @@ class NoteSync:
         self._recognize_restored_notes()
         self._kept = self._kept_beside_rows(wanted)
         self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
-        existing, outdated = self._existing_notes(wanted)
+        existing, outdated, moved = self._existing_notes(wanted)
         doomed = self._doomed(outdated)
-        if not self._may_replace(existing, doomed, outdated if wanted else []):
+        staying = chain(outdated, moved) if wanted else ()
+        if not self._may_replace(existing, doomed, staying):
             return self.stats
         self.note_types.save()
         self.synced_students = {note.student for note in wanted.values()}
@@ -522,10 +524,11 @@ class NoteSync:
 
     def _existing_notes(
         self, wanted: Mapping[str, WantedNote]
-    ) -> tuple[dict[str, list[Any]], list[KeyedNote]]:
+    ) -> tuple[dict[str, list[Any]], list[KeyedNote], Iterable[KeyedNote]]:
         """
         Returns the notes this sync may touch: those of the rows, by key, and those no row
-        asks for. If a row has several notes, the one to synchronize comes first.
+        asks for. If a row has several notes, the one to synchronize comes first. The last
+        ones are in other decks, and no row asks for them either, so they stay.
         """
         unclear = self.note_types.unclear_notes
         own = self._of_types(self.note_types.registered) - unclear
@@ -584,7 +587,9 @@ class NoteSync:
                 f"spreadsheet best is synchronized, or else the one with most reviews. "
                 f"Delete the others in the Browser if you do not need them."
             )
-        return found, outdated
+        used = {note.id for notes in found.values() for note in notes}
+        staying = filter(self._is_ours, map(self.col.get_note, sorted(moved - used)))
+        return found, outdated, ((self._key_of(note), note) for note in staying)
 
     def _may_be_of(self, wanted: WantedNote, note: Any) -> bool:
         """
@@ -798,15 +803,20 @@ class NoteSync:
         self,
         existing: Mapping[str, list[Any]],
         doomed: list[DoomedNote],
-        outdated: list[KeyedNote],
+        staying: Iterable[KeyedNote],
     ) -> bool:
-        """Asks the user if ``_replaced`` finds anything. Until then, nothing is changed."""
+        """
+        Asks the user if ``_replaced`` finds anything. Until then, nothing is changed.
+
+        Args:
+            staying: The notes that stay although no row asks for them.
+        """
         in_rows = [(key, _question_of(notes[0])) for key, notes in existing.items()]
         replaced = self._replaced(in_rows, doomed)
         if not replaced and not self.remote.knows_any(in_rows):
-            # Notes that stay although no row asks for them may be outdated for long. So they
-            # only count if no other note tells that this is still the same tab.
-            replaced = self._replaced(in_rows, outdated)
+            # These may be outdated for long. So they only count if no other note tells that
+            # this is still the same tab.
+            replaced = self._replaced(in_rows, staying)
         if not replaced:
             return True
         count, have_other_ids = replaced
