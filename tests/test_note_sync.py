@@ -1066,6 +1066,59 @@ class TestOtherQuestions:
         assert not confirm
         assert asked == [(self.DECK, 12, 12, [])]
 
+    def test_the_other_tab_has_other_students(self, col, deck, confirm):
+        """The notes of a row without their student stay, but they tell what tab it is."""
+        deck.sync(*self.rows("old", range(6)), *self.rows("old", range(6, 12), "Bia"))
+        before = self.everything(col)
+        rows = [*self.rows("new", range(8)), *self.rows("new", range(8, 12), "Bia")]
+        rows[11][3] = "false"
+
+        # Regression: nine notes got other questions, because only their questions counted.
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, False)]
+        assert counts(stats) == {} and self.everything(col) == before
+        confirm.reply = True
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+        assert counts(stats) == {"created": 2, "updated": 9}
+        assert deck.sync(*rows, confirm_replacement=confirm).unchanged == 11
+        assert len(confirm) == 2
+
+    def test_the_rows_have_the_ids_of_other_students(self, col, deck, confirm):
+        """Each one belongs to another student than the one above."""
+        names = ["Ana", "Bia"] * 6
+        rows = [[str(n), f"q{n}", "a", "true", who] for n, who in enumerate(names)]
+        deck.sync(*rows)
+        before = self.everything(col)
+        moved = [[str(number + 1), *row[1:]] for number, row in enumerate(rows)]
+
+        # Regression: all rows got new notes, and those with the reviews stayed behind.
+        stats = deck.sync(*moved, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, True)]
+        assert counts(stats) == {} and self.everything(col) == before
+        confirm.reply = True
+        stats = deck.sync(*moved, confirm_replacement=confirm)
+        assert counts(stats) == {"created": 12, "deleted": 1}
+        assert deck.sync(*moved, confirm_replacement=confirm).unchanged == 12
+        assert len(confirm) == 2
+
+    @pytest.mark.parametrize("change", ["students", "rows"])
+    def test_nothing_is_synchronized(self, deck, students, confirm, change):
+        """Then no question ends up with other reviews."""
+        rows = self.rows("q")
+        deck.sync(*rows)
+        moved = [[str(n % 12 + 1), *row[1:]] for n, row in enumerate(rows, 1)]
+        if change == "students":
+            students("Bia")
+        else:
+            moved = [[*row[:3], "false", *row[4:]] for row in moved]
+
+        stats = deck.sync(*moved, confirm_replacement=confirm)
+
+        assert not confirm
+        assert not stats.has_changes()
+
     def test_notes_the_user_kept_before_do_not_count(self, deck, confirm):
         """The add-on asks about these again anyway."""
         rows = self.rows("q", range(40))

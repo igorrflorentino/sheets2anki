@@ -175,6 +175,10 @@ class RemoteDeck:
         questions = {question for _, question in matches}
         return len(questions) >= 10 and 10 * sum(matches.values()) < len(matches)
 
+    def knows_any(self, notes: Iterable[tuple[str, ...]]) -> bool:
+        """Checks whether a row has the ID and the QUESTION of any of these notes."""
+        return any(self._matches(notes).values())
+
     def renumbered(self, notes: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
         """
         Returns those of the notes, given their ID and QUESTION, whose question only has

@@ -309,6 +309,10 @@ history:
   - Of at least 10 questions, fewer than a tenth are still there, and most rows that have a
     note have another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the
     first one now, and the link does not name any.
+
+  Some notes stay as they are although their row is there, for example because it lost the
+  name of the student. They may be outdated for long, so they only count here if no other note
+  has the question of its row.
 - If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes and
   more than 2, the add-on asks first (`note_sync.is_mass_deletion()`). After a "no", it asks
   before every deletion in this deck until there is nothing left to delete. This is stored

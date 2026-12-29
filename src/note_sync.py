@@ -253,7 +253,7 @@ class NoteSync:
         self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
         existing, outdated = self._existing_notes(wanted)
         doomed = self._doomed(outdated)
-        if not self._may_replace(existing, doomed):
+        if not self._may_replace(existing, doomed, outdated if wanted else []):
             return self.stats
         self.note_types.save()
         self.synced_students = {note.student for note in wanted.values()}
@@ -757,12 +757,12 @@ class NoteSync:
 
     # -- creating and updating ------------------------------------------------
 
-    def _may_replace(
-        self, existing: Mapping[str, list[Any]], doomed: list[DoomedNote]
-    ) -> bool:
+    def _replaced(
+        self, in_rows: list[tuple[str, str]], others: Iterable[Any]
+    ) -> tuple[int, bool] | None:
         """
-        Asks the user before the reviews of many notes end up with other questions. That is
-        the case if one of these is true:
+        Finds out whether the reviews of many notes would end up with other questions. That
+        is the case if one of these is true:
 
         - Their questions have other IDs now: the user has numbered the rows again.
         - Almost no question in the deck is in the spreadsheet any more, and most rows that
@@ -771,27 +771,50 @@ class NoteSync:
 
         If rows are only gone, ``_may_delete`` asks. Notes that the user wanted to keep then
         do not count here.
+
+        Args:
+            in_rows: The key and the question of the notes that a row asks for.
+            others: Notes that no row asks for, with the key first.
+
+        Returns:
+            The number of notes, and whether their questions have other IDs now. None if
+            nothing of that is true.
         """
-        in_rows = [(key, _question_of(notes[0])) for key, notes in existing.items()]
         questions = in_rows + [
             (key, _question_of(note))
-            for key, note, *_ in doomed
+            for key, note, *_ in others
             if not note.has_tag(cols.KEPT_TAG)
         ]
-        renumbered = self.remote.renumbered(questions)
+        if renumbered := self.remote.renumbered(questions):
+            return len(renumbered), True
         is_other_tab = (
             bool(in_rows)
             and not self.remote.is_source_of(in_rows)
             and self.remote.is_unrelated_to(questions)
         )
-        if not renumbered and not is_other_tab:
+        return (len(questions), False) if is_other_tab else None
+
+    def _may_replace(
+        self,
+        existing: Mapping[str, list[Any]],
+        doomed: list[DoomedNote],
+        outdated: list[KeyedNote],
+    ) -> bool:
+        """Asks the user if ``_replaced`` finds anything. Until then, nothing is changed."""
+        in_rows = [(key, _question_of(notes[0])) for key, notes in existing.items()]
+        replaced = self._replaced(in_rows, doomed)
+        if not replaced and not self.remote.knows_any(in_rows):
+            # Notes that stay although no row asks for them may be outdated for long. So they
+            # only count if no other note tells that this is still the same tab.
+            replaced = self._replaced(in_rows, outdated)
+        if not replaced:
             return True
-        count = len(renumbered or questions)
-        if self.confirm_replacement(self.deck_name, count, bool(renumbered)):
+        count, have_other_ids = replaced
+        if self.confirm_replacement(self.deck_name, count, have_other_ids):
             return True
         reason = (
             f"the questions of {count} notes have other IDs in the spreadsheet now"
-            if renumbered
+            if have_other_ids
             else "almost all questions in the spreadsheet are others now"
         )
         self.stats.warnings.append(
