@@ -37,6 +37,7 @@ from .config_manager import unregister_note_types
 from .config_manager import update_deck_info
 from .config_manager import what_is_remembered
 from .debug import add_debug_message
+from .note_type_marks import Mark
 from .note_type_marks import Marks
 from .note_type_marks import move_marks
 from .note_types import note_type_owners
@@ -356,11 +357,14 @@ def _made_for(
     }
 
 
+def _questions_of(col: Any, note_ids: Iterable[int]) -> list[tuple[str, ...]]:
+    """Returns the ID and the question of notes."""
+    return [*anki_ops.field_values(col, note_ids, cols.identifier, cols.question)]
+
+
 def _comes_from(col: Any, remote_deck: RemoteDeck, note_ids: Iterable[int]) -> bool:
     """See ``RemoteDeck.is_source_of``."""
-    return remote_deck.is_source_of(
-        anki_ops.field_values(col, note_ids, cols.identifier, cols.question)
-    )
+    return remote_deck.is_source_of(_questions_of(col, note_ids))
 
 
 def _choose_local_deck(
@@ -433,8 +437,7 @@ def _best_fitting(
     for deck in decks:
         tree = anki_ops.deck_tree_ids(col, deck["id"])
         notes = of_types.intersection(anki_ops.note_ids_in_decks(col, tree))
-        fields = anki_ops.field_values(col, notes, cols.identifier, cols.question)
-        contents.append([*fields])
+        contents.append(_questions_of(col, notes))
     ids = [{key for key, _ in content} for content in contents]
 
     def fitness(number: int) -> float:
@@ -469,7 +472,9 @@ def tabs_in_doubt(col: Any, url: str, remote_deck: RemoteDeck) -> dict[str, str 
     """
     _learn_from_marks(col, url)
     tabs, gid = _remembered_tabs(url), extract_gid(url)
-    if tab_key(get_deck_id(url), gid) in tabs or not remote_deck.notes:
+    same = tabs.get(tab_key(get_deck_id(url), gid))
+    is_known = same and not _led_elsewhere(col, remote_deck, same)
+    if is_known or not remote_deck.notes:
         return {}
     return {
         key: info["sheet_gid"]
@@ -481,32 +486,63 @@ def tabs_in_doubt(col: Any, url: str, remote_deck: RemoteDeck) -> dict[str, str 
 
 def _learn_from_marks(col: Any, url: str) -> None:
     """
-    Remembers the tabs of a spreadsheet that only the marks of the note types know, because
-    they were connected on another computer, or the settings were lost.
+    Completes what the settings remember of the tabs of a spreadsheet. The marks of the note
+    types also know what was connected on another computer, or before the settings were lost.
     """
     check_note_types(col)
+    _name_remembered_tabs(col, url)
+    found = Marks(col).tabs_of(get_deck_id(url))
+    # The one that no link named may be one of the others, so it comes last.
+    for tab in sorted(found, key=lambda tab: tab.endswith("#")):
+        _remember_tab(col, url, tab, found[tab])
+    register_marked(col)
+
+
+def _name_remembered_tabs(col: Any, url: str) -> None:
+    """Gives the disconnected tabs of a spreadsheet the keys that ``Marks.named`` knows."""
+    meta, marks = get_meta(), Marks(col)
+    disconnected = meta["disconnected_decks"]
+    for old in _remembered_tabs(url):
+        # They stay in this order: ``known_title`` needs the one that was connected last.
+        info = disconnected.pop(old)
+        new = marks.named(old, {int(i) for i in info["note_types"]})
+        info["sheet_gid"] = new.partition("#")[2] or None
+        if new in disconnected:
+            other = disconnected.pop(new)
+            add_knowledge(info, other)
+            info["deletion_declined"] |= other["deletion_declined"]
+        disconnected[new] = info
+    save_meta(meta)
+
+
+def _remember_tab(col: Any, url: str, tab: str, marks: Mapping[int, Mark]) -> None:
+    """Remembers a tab, and the deck with its notes, if only the marks know it."""
     remembered = _remembered_tabs(url)
     known = {int(i) for info in remembered.values() for i in info["note_types"]}
-    for tab, marks in Marks(col).tabs_of(get_deck_id(url)).items():
-        # If one that is remembered has the same note types, it is the other kind of link to
-        # the same tab (see ``Marks.in_doubt``).
-        if tab in remembered or marks.keys() & known:
-            continue
-        found = (
-            naming.title_in(col.models.get(note_type_id)["name"], *mark.owner)
-            for note_type_id, mark in marks.items()
-        )
-        title = next(filter(None, found), fallback_deck_name(url))
-        gid = tab.partition("#")[2] or None
-        info = create_deck_info(
-            url, None, naming.local_deck_name(title), title, sheet_gid=gid
-        )
-        meta = get_meta()
-        meta["disconnected_decks"][tab] = what_is_remembered(info)
-        save_meta(meta)
-        if deck := _deck_with_notes_of(col, title, tab):
-            link_local_deck(tab, int(deck["id"]), deck["name"])
-    register_marked(col)
+    if tab in remembered or marks.keys() & known:
+        # If one that is remembered has the same note types, it is the same tab, for which
+        # the user had the other kind of link (see ``Marks.in_doubt``).
+        return
+    titles = (
+        naming.title_in(col.models.get(note_type_id)["name"], *mark.owner)
+        for note_type_id, mark in marks.items()
+    )
+    title = next(filter(None, titles), fallback_deck_name(url))
+    gid = tab.partition("#")[2] or None
+    deck = _deck_with_notes_of(col, title, tab)
+    if deck is None and any(
+        (info["sheet_gid"] is None) != (gid is None) for info in remembered.values()
+    ):
+        # This may be so here, too: the deck of that one has the notes. As a tab of its own,
+        # it would get another deck.
+        return
+    name = naming.local_deck_name(title)
+    info = create_deck_info(url, None, name, title, sheet_gid=gid)
+    meta = get_meta()
+    meta["disconnected_decks"][tab] = what_is_remembered(info)
+    save_meta(meta)
+    if deck:
+        link_local_deck(tab, int(deck["id"]), deck["name"])
 
 
 def _notes_of(col: Any, deck_info: dict[str, Any]) -> set[int]:
@@ -516,7 +552,10 @@ def _notes_of(col: Any, deck_info: dict[str, Any]) -> set[int]:
 
 
 def _connected_before(
-    col: Any, url: str, remote_deck: RemoteDeck | None, compared: Mapping[str, bool]
+    col: Any,
+    url: str,
+    remote_deck: RemoteDeck | None,
+    other_tabs: Mapping[str, RemoteDeck],
 ) -> tuple[str, bool]:
     """
     Returns the key of the disconnected tab that a spreadsheet goes on with, or "" if it
@@ -526,25 +565,76 @@ def _connected_before(
     from it. The tabs may have rows with the same ids and different questions.
 
     Args:
-        compared: Whether the ``tabs_in_doubt`` have the same content now. Those that could
-            not be downloaded are missing. They may have been deleted.
+        other_tabs: What is in the ``tabs_in_doubt`` now. Those that could not be downloaded
+            are missing. They may have been deleted.
     """
     remembered = _remembered_tabs(url)
-    same = (key for key, is_same in compared.items() if is_same)
-    for key in (tab_key(get_deck_id(url), extract_gid(url)), *same):
-        if key in remembered:
-            return key, True
+    link = tab_key(get_deck_id(url), extract_gid(url))
+    same = remote_deck and _same_tab(col, remote_deck, remembered, other_tabs)
+    if same or link in remembered:
+        return same or link, True
 
     fitting: Counter[str] = Counter()
     for key, info in remembered.items():
-        if key in compared:
-            continue
         notes = _notes_of(col, info)
         # If there is neither a note nor a deck, they may be in another profile.
         if notes or local_deck(col, info):
-            if remote_deck is None or _comes_from(col, remote_deck, notes):
+            other = other_tabs.get(key)
+            if remote_deck is None or _fits(col, remote_deck, notes, info, other):
                 fitting[key] = len(notes)
     return max(fitting, key=lambda key: fitting[key], default=""), False
+
+
+def _same_tab(
+    col: Any,
+    remote_deck: RemoteDeck,
+    remembered: Mapping[str, dict[str, Any]],
+    other_tabs: Mapping[str, RemoteDeck],
+) -> str | None:
+    """Returns the disconnected tab that has the same content as the connected one now."""
+    for key, info in remembered.items():
+        is_same = key in other_tabs and other_tabs[key].notes == remote_deck.notes
+        if is_same and not _led_elsewhere(col, remote_deck, info):
+            return key
+    return None
+
+
+def _led_elsewhere(col: Any, remote_deck: RemoteDeck, info: dict[str, Any]) -> bool:
+    """
+    Checks whether the link of a disconnected tab leads to another one than before. That
+    happens if it names none, and the user has put another tab in front.
+
+    Args:
+        remote_deck: What is in the tab the link leads to now.
+    """
+    if info["sheet_gid"]:
+        return False
+    return remote_deck.is_unrelated_to(_questions_of(col, _notes_of(col, info)))
+
+
+def _fits(
+    col: Any,
+    remote_deck: RemoteDeck,
+    note_ids: Iterable[int],
+    info: dict[str, Any],
+    other: RemoteDeck | None,
+) -> bool:
+    """
+    Checks whether the notes of a disconnected tab come from the one that is connected now.
+
+    Args:
+        other: What the link of the disconnected one leads to now, if that is known.
+    """
+    notes = _questions_of(col, note_ids)
+    if not remote_deck.is_source_of(notes):
+        return False
+    if other is None:
+        return True
+    if info["sheet_gid"]:
+        # One may be a copy of the other. But if the user has moved the rows, they go on.
+        return not other.is_source_of(notes)
+    # Its link leads to the first tab, which was another one if the user has moved the tabs.
+    return remote_deck.similarity(notes) > other.similarity(notes)
 
 
 class _Connection(NamedTuple):
@@ -562,11 +652,11 @@ def _plan_connection(
     url: str,
     title: str,
     remote_deck: RemoteDeck | None,
-    compared: Mapping[str, bool],
+    other_tabs: Mapping[str, RemoteDeck],
 ) -> _Connection:
     _learn_from_marks(col, url)
     remote_name = resolve_remote_name_conflict(url, title)
-    before_key, is_certain = _connected_before(col, url, remote_deck, compared)
+    before_key, is_certain = _connected_before(col, url, remote_deck, other_tabs)
     # Other tabs count as other spreadsheets.
     key = before_key or tab_key(get_deck_id(url), extract_gid(url))
     deck = None
@@ -587,7 +677,7 @@ def preview_local_deck(
     url: str,
     title: str,
     remote_deck: RemoteDeck | None = None,
-    compared: Mapping[str, bool] = MappingProxyType({}),
+    other_tabs: Mapping[str, RemoteDeck] = MappingProxyType({}),
 ) -> tuple[str, bool]:
     """
     Tells which local deck ``connect_deck`` would use, without connecting the spreadsheet.
@@ -595,7 +685,7 @@ def preview_local_deck(
     Returns:
         ``(deck_name, already_exists)``
     """
-    plan = _plan_connection(col, url, title, remote_deck, compared)
+    plan = _plan_connection(col, url, title, remote_deck, other_tabs)
     return plan.deck_name, plan.deck is not None
 
 
@@ -604,7 +694,7 @@ def connect_deck(
     url: str,
     title: str,
     remote_deck: RemoteDeck | None = None,
-    compared: Mapping[str, bool] = MappingProxyType({}),
+    other_tabs: Mapping[str, RemoteDeck] = MappingProxyType({}),
     **extra: Any,
 ) -> dict[str, Any]:
     """
@@ -616,16 +706,21 @@ def connect_deck(
     Args:
         title: Name for the remote deck, made unique if another deck has it.
         remote_deck: See ``_can_adopt``.
-        compared: See ``_connected_before``.
+        other_tabs: See ``_connected_before``.
         extra: Further fields for ``create_deck_info``.
 
     Returns:
         The stored deck information.
     """
     key, gid = get_deck_id(url), extract_gid(url)
-    plan = _plan_connection(col, url, title, remote_deck, compared)
+    plan = _plan_connection(col, url, title, remote_deck, other_tabs)
+    disconnected = get_disconnected_decks()
     # Even if the deck is gone, its note types may have notes in another one.
-    before = get_disconnected_decks().get(plan.before_key, {})
+    before = disconnected.get(plan.before_key, {})
+    if tab_key(key, gid) in disconnected:
+        # This link may have led to another tab before, which keeps its deck. So this one
+        # has to go by its own number.
+        gid = before["sheet_gid"]
     deck_id = int(plan.deck["id"] if plan.deck else col.decks.id(plan.deck_name))
     deck_name = col.decks.name(deck_id)
 

@@ -65,6 +65,23 @@ class TestReading:
         assert marks.tabs_of("S3") == {}
 
     @pytest.mark.parametrize(
+        ("tab", "made_for", "expected"),
+        [
+            ("S1#", ["S1#", "S1#7", "S1#7"], "S1#7"),
+            ("S1#", ["S1#"], "S1#"),
+            ("S1#", ["S1#7", "S1#8"], "S1#"),
+            ("S1#", ["S2#7"], "S1#"),
+            ("S1#8", ["S1#7"], "S1#8"),
+        ],
+    )
+    def test_which_tab_it_is(self, col, add_type, tab, made_for, expected):
+        """The link did not name it, but another computer had one that did."""
+        note_type_ids = {add_type(made) for made in made_for}
+        add_type("S1#9")
+
+        assert Marks(col).named(tab, note_type_ids) == expected
+
+    @pytest.mark.parametrize(
         "change",
         [
             {"spreadsheet": ""},

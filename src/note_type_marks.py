@@ -17,6 +17,7 @@ name of the note type, or the questions of its notes tell:
 import copy
 import hashlib
 from collections import defaultdict
+from collections.abc import Container
 from collections.abc import Iterable
 from functools import cache
 from typing import Any
@@ -120,6 +121,15 @@ class Marks:
     def of_others(self, tab: str) -> set[int]:
         """Returns those that were made for another tab, or another spreadsheet."""
         return self._marked - self.of(tab).keys() - self.in_doubt(tab).keys()
+
+    def named(self, tab: str, note_type_ids: Container[int]) -> str:
+        """
+        Returns the key of a tab with its gid, if only the marks of its note types tell that:
+        the link on another computer named it. If they do not, the key stays as it is.
+        """
+        same, gid = self._of_spreadsheet(tab)
+        gids = {mark.gid for i, mark in same.items() if i in note_type_ids} - {""}
+        return f"{tab}{gids.pop()}" if not gid and len(gids) == 1 else tab
 
     def _of_spreadsheet(self, tab: str) -> tuple[dict[int, Mark], str]:
         spreadsheet, _, gid = tab.partition("#")

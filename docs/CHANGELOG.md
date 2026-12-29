@@ -156,7 +156,8 @@ In these cases, notes were deleted and created again, and all their cards were n
   installation, even if the title or most of the questions changed. The link of the
   spreadsheet is not stored there, in case you share your deck.
 - If you add a link that may lead to a tab you had connected before, the add-on compares the
-  two. If they have the same rows, it continues with the same deck.
+  two. If they have the same rows, it continues with the same deck. If you have put another
+  tab in front since then, the questions in the deck tell to which tab it belongs.
 - A note whose type you changed in Anki to another one of the add-on gets its type back, and
   keeps its review history.
 - If the automatic backup fails, the add-on asks whether to go on. If you decline to delete the

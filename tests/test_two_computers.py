@@ -141,7 +141,7 @@ class TestTheSameSpreadsheet:
     """Its notes are never made again, whichever of the computers made them."""
 
     @pytest.mark.parametrize("title", ["Biology", "Medicine"])
-    @pytest.mark.parametrize("corrected", [0, 5, 12])
+    @pytest.mark.parametrize("corrected", [0, 5, 10])
     @pytest.mark.parametrize(
         "links", [(None, None), ("0", "0"), (None, "0"), ("0", None)]
     )
@@ -167,6 +167,53 @@ class TestTheSameSpreadsheet:
         assert sync() == {"unchanged": 12}
         use("A")
         assert sync() == {"unchanged": 12}
+
+    @pytest.mark.parametrize("links", [(None, None), ("0", "0"), ("0", None)])
+    def test_all_questions_were_corrected(self, use, publish, add_deck, content, links):
+        """It is the same tab: the link names it, or is the same as before."""
+        link_a, _ = (publish("S1", rows("q"), gid=gid) for gid in links)
+        add_deck(link_a)
+        assert sync() == {"created": 12}
+        before = content()
+        for gid in links:
+            link_b = publish("S1", rows("corrected"), gid=gid)
+
+        use("B")
+        add_deck(link_b)
+        assert sync() == {"updated": 12}
+
+        assert content().keys() == before.keys()
+        use("A")
+        assert sync() == {"unchanged": 12}
+
+    @pytest.mark.parametrize("name", ["A", "C"])
+    def test_a_tab_in_front_of_the_first_one(
+        self, use, publish, add_deck, content, name
+    ):
+        # Regression: the link of the button "Share" leads to the tab of the next year now.
+        # So the other computers continued with the deck of the first one for it.
+        share_link = publish("S1", rows("old"))
+        add_deck(share_link)
+        assert sync() == {"created": 12}
+        before = content()
+        publish("S1", rows("new"))
+
+        use("B")
+        add_deck(publish("S1", rows("new"), gid="7"))
+        assert sync() == {"created": 12}
+        use(name)
+        if name == "A":
+            cm.disconnect_deck(share_link)
+        add_deck(share_link)
+        assert sync() == {"unchanged": 12}
+
+        assert before.items() <= content().items()
+        if name == "C":
+            use("A")
+            assert sync() == {"updated": 12}  # It was connected all the time.
+        for computer in ("B", name, "A", "B"):
+            use(computer)
+            assert sync() == {"unchanged": 12}
 
     @pytest.mark.parametrize("links", [(None, None), (None, "0"), ("0", None)])
     @pytest.mark.parametrize("corrected", [0, 12])
@@ -199,6 +246,37 @@ class TestTheSameSpreadsheet:
         use("B")
 
         assert sync() == ({"updated": 24} if corrected else {"unchanged": 24})
+        assert content().keys() == before.keys()
+
+    @pytest.mark.parametrize("link", ["share", "tab"])
+    @pytest.mark.parametrize("name", ["A", "C"])
+    def test_a_new_student_before_it_is_connected(
+        self, use, publish, add_deck, content, name, link
+    ):
+        # Regression: the link that names no tab had made the new note type. So it counted
+        # as one of another tab, and all notes were made again in a second deck.
+        def published(students):
+            gids = {"tab": "0", "share": None}
+            return {
+                name: publish("S1", rows("q"), students, gid=gid)
+                for name, gid in gids.items()
+            }
+
+        links = published("Bia")
+        add_deck(links["tab"])
+        sync()
+        use("B")
+        add_deck(links["share"])
+        published("Ana, Bia")
+        assert sync() == {"created": 12, "unchanged": 12}
+        before = content()
+
+        use(name)
+        if name == "A":
+            cm.disconnect_deck(links["tab"])
+        assert add_deck(links[link]) == FIRST
+        assert cm.get_disconnected_decks() == {}
+        assert sync() == {"unchanged": 24}
         assert content().keys() == before.keys()
 
     @pytest.mark.parametrize("corrected", [3, 6, 10])

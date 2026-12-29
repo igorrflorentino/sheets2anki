@@ -151,15 +151,28 @@ class RemoteDeck:
         edited or deleted since. A note and its reverse note have the same question, which
         counts once. Those the user made by hand do not count.
         """
+        matches = self._matches(notes)
+        return 0 < len(matches) <= 2 * sum(matches)
+
+    def is_unrelated_to(self, notes: Iterable[tuple[str, ...]]) -> bool:
+        """
+        Checks whether notes come from something else, given their ID and QUESTION. This is
+        not the opposite of ``is_source_of``: the user may have corrected most questions
+        since then, but not more than nine of ten, unless there are only a few.
+        """
+        matches = self._matches(notes)
+        return len(matches) >= 10 and 10 * sum(matches) < len(matches)
+
+    def _matches(self, notes: Iterable[tuple[str, ...]]) -> list[bool]:
+        """Checks for each distinct question of these notes whether a row has it."""
         distinct = {
             (key.removesuffix(REVERSE_SUFFIX), comparable(question)): key
             for key, question in notes
             if self.may_be_key(key)
         }
-        matches = [
+        return [
             self._has_question(key, question) for (_, question), key in distinct.items()
         ]
-        return 0 < len(matches) <= 2 * sum(matches)
 
     def similarity(self, notes: Iterable[tuple[str, ...]]) -> float:
         """

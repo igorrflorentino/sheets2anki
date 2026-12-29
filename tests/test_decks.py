@@ -10,6 +10,8 @@ from src.decks import connect_deck
 from src.decks import ensure_local_deck
 from src.decks import get_subdeck_name
 from src.note_type_marks import Marks
+from src.note_type_marks import move_marks
+from src.note_type_marks import put_mark
 from src.note_type_marks import remove_later_marks
 from tests.conftest import without_marks
 
@@ -356,9 +358,135 @@ class TestReconnecting:
         assert in_doubt(f"{link}#gid=8", "9") == {}
         assert decks.tabs_in_doubt(col, link, remote_deck()) == {}
 
-    @pytest.mark.parametrize("is_the_same", [False, True])
+    @pytest.mark.parametrize("gid, column", [("7", 1), ("7", 2), (None, 2)])
+    def test_an_old_copy_of_a_tab(self, connect, remote_deck, gid, column):
+        """It fits the notes better than the original does, where a cell was corrected."""
+        copied = rows("DNA")
+        original = connect("S1", gid=gid, content=remote_deck(*copied))
+        original.sync(*copied)
+        deck_id = original.deck_id
+        cm.disconnect_deck(original.url)
+        corrected = [[*row] for row in copied]
+        corrected[0][column] = "corrected"
+        other_tabs = {f"S1#{gid or ''}": remote_deck(*corrected)}
+
+        copy = connect(
+            "S1", gid="8", content=remote_deck(*copied), other_tabs=other_tabs
+        )
+
+        assert copy.deck_id != deck_id
+
+    @pytest.fixture
+    def first_tab(self, col, connect, remote_deck):
+        """
+        The link here did not name it. The one on another computer did, and tells that it is
+        tab 7.
+        """
+        deck = connect("S1", content=remote_deck(*self.TAB_7))
+        deck.sync(*self.TAB_7)
+        cm.disconnect_deck(deck.url)
+        move_marks(col, "S1#", "S1#7")
+        return deck
+
+    @pytest.mark.parametrize(
+        ("link", "in_doubt"), [("", {"S1#7": "7"}), ("#gid=7", {}), ("#gid=8", {})]
+    )
+    def test_a_tab_that_only_the_marks_name(
+        self, col, first_tab, remote_deck, link, in_doubt
+    ):
+        """
+        Another one may be the first now. If only the link told, that one would go on with
+        the notes, and tab 7 would start from zero.
+        """
+        content = remote_deck(*self.TAB_8)
+
+        assert decks.tabs_in_doubt(col, first_tab.url + link, content) == in_doubt
+
+        [(key, info)] = cm.get_disconnected_decks().items()
+        assert (key, info["sheet_gid"]) == ("S1#7", "7")
+
+    def test_two_entries_of_one_tab(self, col, connect, remote_deck):
+        """It has two decks, and the marks tell which one it goes on with."""
+        entries = []
+        for gid, content in (("7", self.TAB_8), (None, self.TAB_7)):
+            deck = connect("S1", gid=gid, content=remote_deck(*content))
+            deck.sync(*content)
+            entries.append(deck.info)
+            cm.update_deck_info("S1", deletion_declined=gid is not None)
+            cm.disconnect_deck(deck.url)
+        move_marks(col, "S1#", "S1#7")
+
+        again = connect("S1", gid="7", content=remote_deck(*self.TAB_7))
+
+        assert cm.get_disconnected_decks() == {}
+        ids = [info["local_deck_id"] for info in entries]
+        assert (again.deck_id, again.info["other_deck_ids"]) == (ids[1], [ids[0]])
+        types = {i for info in entries for i in info["note_types"]}
+        assert again.info["note_types"].keys() == types
+        assert again.info["deletion_declined"]
+
+    @pytest.fixture
+    def marked(self, col, connect, remote_deck, students):
+        """Returns a deck whose note types were made for the given tabs."""
+        content = [["1", "q1", "a", "true", "Ana, Bia"]]
+
+        def make(**tabs):
+            students(*tabs)
+            deck = connect("S1", content=remote_deck(*content))
+            deck.sync(*content)
+            without_marks(col)
+            for note_type_id, name in deck.info["note_types"].items():
+                [student] = (student for student in tabs if student in name)
+                put_mark(col, int(note_type_id), tabs[student], student, "Basic")
+            assert Marks(col).tabs_of("S1").keys() == {*tabs.values()}
+            return deck
+
+        return make
+
+    def test_one_deck_of_two_tabs(self, connect, marked):
+        """
+        The user has put another tab in front. So the deck of a link that names none has
+        the note types of both, and stays with this link.
+        """
+        deck_id = (deck := marked(Ana="S1#7", Bia="S1#8")).deck_id
+        cm.disconnect_deck(deck.url)
+
+        again = connect("S1")
+
+        assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, None)
+        assert cm.get_disconnected_decks() == {}
+
+    def test_a_subdeck_of_another_link(self, col, connect, marked, remote_deck):
+        """The user has moved the notes for which the other link had made a note type."""
+        deck_id = (deck := marked(Ana="S1#7", Bia="S1#")).deck_id
+        subdeck = col.decks.by_name("Sheets2Anki::Biology::Bia")
+        col.decks.rename(subdeck, "Mine::Biology::Bia")
+        cm.disconnect_deck(deck.url)
+
+        again = connect("S1", content=remote_deck(["1", "q1", "a", "true", "Ana, Bia"]))
+
+        assert again.deck_id == deck_id
+        assert cm.get_disconnected_decks() == {}
+
+    def test_a_deck_of_two_links(self, col, marked, remote_deck):
+        """
+        Only one of them named the tab. That is enough on a new computer: the other one may
+        lead to another tab by now.
+        """
+        deck = marked(Ana="S1#", Bia="S1#7")
+        cm.forget_deck(cm.disconnect_deck(deck.url))
+
+        in_doubt = decks.tabs_in_doubt(col, deck.url, remote_deck(*self.TAB_8))
+
+        assert in_doubt == {"S1#7": "7"}
+
+    @pytest.mark.parametrize(
+        "gid, is_compared, is_certain",
+        [("8", False, False), ("8", True, True), ("7", False, True)],
+        ids=["another tab", "the same content", "the same tab"],
+    )
     def test_the_first_deletion_after_another_tab(
-        self, connect, remote_deck, is_the_same
+        self, connect, remote_deck, gid, is_compared, is_certain
     ):
         """
         The user is asked if only the questions tell that it is the one from before. If both
@@ -370,15 +498,15 @@ class TestReconnecting:
         first.sync(*rows_there)
         deck_id = first.deck_id
         cm.disconnect_deck(first.url)
-        compared = {"S1#7": True} if is_the_same else {}
+        other_tabs = {"S1#7": content} if is_compared else {}
 
-        deck = connect("S1", gid="8", content=content, compared=compared)
+        deck = connect("S1", gid=gid, content=content, other_tabs=other_tabs)
 
         assert deck.deck_id == deck_id
         asked = []
         stats = deck.sync(*rows_there[1:], confirm_deletion=lambda *a: asked.append(a))
-        assert (stats.unchanged, stats.deleted) == (4, int(is_the_same))
-        assert asked == ([] if is_the_same else [("Sheets2Anki::Biology", 1, 5, [])])
+        assert (stats.unchanged, stats.deleted) == (4, int(is_certain))
+        assert asked == ([] if is_certain else [("Sheets2Anki::Biology", 1, 5, [])])
 
     def test_two_tabs_that_were_put_together(self, connect, remote_deck):
         """The new one goes on with the one that has most of its notes."""

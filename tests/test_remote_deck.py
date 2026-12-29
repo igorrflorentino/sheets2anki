@@ -225,6 +225,21 @@ class TestSource:
         assert not sheet.is_source_of(notes)
 
     @pytest.mark.parametrize(
+        ("count", "still_there", "expected"),
+        [(9, 0, False), (10, 0, True), (10, 1, False), (11, 1, True)],
+    )
+    def test_most_questions_are_others(self, remote_deck, count, still_there, expected):
+        """All of them may only have been corrected if there are a few."""
+        sheet = remote_deck(*([str(i), f"q{i}"] for i in range(count)))
+        notes = [
+            (f"Ana_{i}{suffix}", f"q{i}" if i < still_there else "x")
+            for i in range(count)
+            for suffix in ("", "_REV")
+        ]
+
+        assert sheet.is_unrelated_to([*notes, ("by hand", "x")]) == expected
+
+    @pytest.mark.parametrize(
         ("notes", "similarity"),
         [
             ([("Ana_1", "q"), ("Bia_1", "q"), ("Ana_2", "r"), ("Ana_2_REV", "r")], 1),

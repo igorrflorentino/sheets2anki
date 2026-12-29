@@ -225,6 +225,90 @@ class TestPreview:
 
         assert (len(deck_ids), len(note_ids)) == (1, 1)
 
+    @pytest.mark.parametrize(
+        "in_front",
+        [CORRECTED, (ROWS[1], *([n, "new", "a", "true", ""] for n in "345"))],
+        ids=["another one", "a changed copy"],
+    )
+    def test_another_tab_is_the_first_one_now(
+        self, dialog, web, disconnected, in_front
+    ):
+        # Regression: the user puts the tab of the next year in front, and connects the one
+        # from before again, with the link that names it. It started from zero.
+        deck_id = disconnected(None)
+        url = web.sheet("S1", [HEADERS, *in_front], title="Biology")
+        web.sheet("S1", [HEADERS, *ROWS[:2]], gid="0")
+
+        enter(dialog, url.replace("?usp=sharing", "#gid=0"))
+
+        assert dialog.name_label.text() == "Continues with your existing deck:"
+        dialog.add_button.click()
+        info = cm.get_remote_decks()["S1"]
+        assert (info["local_deck_id"], info["sheet_gid"]) == (deck_id, "0")
+        assert cm.get_disconnected_decks() == {}
+
+    @staticmethod
+    def many(text):
+        return [[str(i), f"{text} {i}", "a", "true", ""] for i in range(12)]
+
+    @pytest.mark.parametrize("still_there", [0, 2])
+    def test_a_tab_in_front_of_the_first_one(
+        self, col, dialog, web, connect, still_there
+    ):
+        # Regression: the link of the button "Share" leads to the tab of the next year now.
+        # So this one got the deck of the first one, and all of its notes.
+        first, second = self.many("last year"), self.many("this year")
+        second[:still_there] = first[:still_there]
+        deck = connect("S1", "Biology")
+        deck.sync(*first)
+        before = {i: col.get_note(i).fields for i in col.find_notes("")}
+        cm.disconnect_deck(deck.url)
+        url = web.sheet("S1", [HEADERS, *second], title="Biology")
+        web.sheet("S1", [HEADERS, *second], gid="7")
+
+        enter(dialog, url.replace("?usp=sharing", "#gid=7"))
+        name = dialog.name_preview.text()
+        dialog.add_button.click()
+        [result] = syncDecks().deck_results
+
+        if still_there:
+            # It may be the same one, with other questions since then.
+            assert name == "Sheets2Anki::Biology"
+            assert (result.stats.created, result.stats.updated) == (0, 10)
+        else:
+            assert name == "Sheets2Anki::Biology_2"
+            assert (result.stats.created, result.stats.updated) == (12, 0)
+            now = {i: col.get_note(i).fields for i in col.find_notes("")}
+            assert before.items() <= now.items()
+
+    def test_the_link_led_to_another_tab_before(self, web, connect):
+        # Regression: it continued with the deck of the tab that was the first one then.
+        first, second = self.many("last year"), self.many("this year")
+        deck = connect("S1", "Biology")
+        deck.sync(*first)
+        cm.disconnect_deck(deck.url)
+        links = {}
+        for gid, rows in ((None, second), ("7", second), ("0", first)):
+            url = web.sheet("S1", [HEADERS, *rows], title="Biology", gid=gid)
+            links[gid] = url.replace("?usp=sharing", f"#gid={gid}") if gid else url
+
+        def add(gid):
+            dialog = AddDeckDialog()
+            dialog.show()
+            enter(dialog, links[gid])
+            name = dialog.name_preview.text().partition("::")[2]
+            dialog.add_button.click()
+            stats = syncDecks().deck_results[0].stats
+            info = cm.get_remote_decks()["S1"]
+            cm.disconnect_deck(url)
+            return name, info["sheet_gid"], stats.created, stats.unchanged
+
+        assert add("7") == ("Biology_2", "7", 12, 0)
+        assert add(None) == ("Biology_2", "7", 0, 12)
+        assert {*cm.get_disconnected_decks()} == {"S1#", "S1#7"}
+        assert add("0") == ("Biology", "0", 0, 12)
+        assert add(None) == ("Biology_2", None, 0, 12)
+
     @pytest.mark.parametrize("is_deleted", [False, True])
     def test_a_link_of_another_tab(self, dialog, web, disconnected, is_deleted):
         disconnected("0")
@@ -249,14 +333,20 @@ class TestPreview:
     @pytest.mark.parametrize("is_known", [True, False])
     @pytest.mark.parametrize(
         "original, goes_on",
-        [("corrected", False), ("the same", True), ("deleted", True)],
+        [
+            ("corrected", False),
+            ("the same", True),
+            ("replaced", True),
+            ("deleted", True),
+        ],
     )
     def test_a_copy_of_a_tab(
         self, col, students, dialog, web, disconnected, original, goes_on, is_known
     ):
         """
         If the user replaces a spreadsheet with a file, its tabs get other numbers. That
-        does not look different from a copy of a tab, unless the original still exists.
+        does not look different from a copy of a tab, unless the original still exists. The
+        user may also move the rows to another tab, and use the first one for others.
         """
         # Regression: the copy got the deck of the original, and deleted notes there.
         students()
@@ -265,6 +355,7 @@ class TestPreview:
         corrected = [*first[:2], "corrected", *first[3:]]
         rows = [corrected if original == "corrected" else first, second]
         if original != "deleted":
+            rows = self.CORRECTED if original == "replaced" else rows
             web.sheet("S1", [HEADERS, *rows], gid="7")
         url = web.sheet("S1", [HEADERS, *ROWS[:2]], title="Biology", gid="8")
         if not is_known:

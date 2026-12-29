@@ -67,23 +67,18 @@ def _download(
     return remote_deck, fetch_spreadsheet_title(url)
 
 
-def _compare(
-    url: str,
-    timeout: int,
-    attempts: int,
-    in_doubt: dict[str, str | None],
-    remote_deck: RemoteDeck,
-) -> dict[str, bool]:
+def _download_others(
+    url: str, timeout: int, attempts: int, in_doubt: dict[str, str | None]
+) -> dict[str, RemoteDeck]:
     """
-    Checks which of the ``tabs_in_doubt`` have the same content as a spreadsheet. Those that
-    cannot be downloaded are missing. Runs on a worker thread.
+    Returns what is in the ``tabs_in_doubt``. Those that cannot be downloaded are missing.
+    Runs on a worker thread.
     """
-    same = {}
+    found = {}
     for key, gid in in_doubt.items():
         with contextlib.suppress(RemoteDeckError):
-            other = getRemoteDeck(url, timeout, attempts, gid)
-            same[key] = other.notes == remote_deck.notes
-    return same
+            found[key] = getRemoteDeck(url, timeout, attempts, gid)
+    return found
 
 
 class AddDeckDialog(QDialog):
@@ -96,7 +91,7 @@ class AddDeckDialog(QDialog):
 
         self.title = ""
         self.remote_deck: RemoteDeck | None = None
-        self.compared: dict[str, bool] = {}  # see ``_compare``
+        self.other_tabs: dict[str, RemoteDeck] = {}  # see ``_download_others``
         self._edits = 0  # how often the link was changed
         self.validation_timer = QTimer(self)
         self.validation_timer.setSingleShot(True)
@@ -483,8 +478,8 @@ class AddDeckDialog(QDialog):
                 _download, *where, gid, is_cancelled=is_outdated
             )
             in_doubt = tabs_in_doubt(mw.col, url, self.remote_deck)
-            self.compared = run_off_thread(
-                _compare, *where, in_doubt, self.remote_deck, is_cancelled=is_outdated
+            self.other_tabs = run_off_thread(
+                _download_others, *where, in_doubt, is_cancelled=is_outdated
             )
             self.title = known_title(url, title)
             self._show_deck_preview(self.remote_deck)
@@ -551,7 +546,7 @@ class AddDeckDialog(QDialog):
 
     def _show_deck_name(self) -> None:
         local_name, exists = preview_local_deck(
-            mw.col, self._url(), self.title, self.remote_deck, self.compared
+            mw.col, self._url(), self.title, self.remote_deck, self.other_tabs
         )
         remote_name = resolve_remote_name_conflict(self._url(), self.title)
         has_conflict = remote_name != self.title and not exists
@@ -573,7 +568,7 @@ class AddDeckDialog(QDialog):
         """Connects the spreadsheet and closes the dialog."""
         url = self._url()
         try:
-            connect_deck(mw.col, url, self.title, self.remote_deck, self.compared)
+            connect_deck(mw.col, url, self.title, self.remote_deck, self.other_tabs)
         except Exception as e:
             add_debug_message(f"Error adding {url}: {e!r}", "ADD_DECK")
             StyledMessageBox.critical(

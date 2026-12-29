@@ -213,8 +213,9 @@ class TestSpreadsheetsWithTheSameTitle:
         settings_here = config_manager.get_meta()
         config_manager.save_meta(settings_there)
         rows_there = [[*row[:4], "Bia"] for row in rows]
-        content, compared = remote_deck(*rows_there), {"S1#": False}
-        there = connect("S1", gid="7", content=content, compared=compared)
+        content = remote_deck(*rows_there)
+        first_tab = remote_deck(*([*row[:4], "Ana"] for row in rows))
+        there = connect("S1", gid="7", content=content, other_tabs={"S1#": first_tab})
         there.sync(*rows_there)
         before = {note.id for note in there.notes().values()}
         config_manager.save_meta(settings_here)

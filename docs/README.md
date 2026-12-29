@@ -272,7 +272,9 @@ history:
 - **A link may not name its tab.** Then it leads to the first one, maybe the same that another
   link names. When the user connects such a spreadsheet, both are downloaded
   (`decks.tabs_in_doubt()`). If they have the same rows, they are the same tab, and it goes on
-  with its deck. If not, it gets a deck of its own.
+  with its deck. If not, it gets a deck of its own. But the user may have put another tab in
+  front since then, or moved the rows to another one. So the questions of the notes count,
+  too (`decks._led_elsewhere()` and `decks._fits()`).
 - **A name is no proof.** A deck or note type with the right name that is neither registered
   nor marked is only taken over if its notes come from the spreadsheet: at least half of them
   must have an ID and a question that are in it (`RemoteDeck.is_source_of()`). This is judged

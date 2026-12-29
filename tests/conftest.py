@@ -524,7 +524,7 @@ def connect(col, web):
     """
     Connects a spreadsheet: ``deck = connect("sheet-id", "Name")``. Optional are the id of
     the tab in the link (``gid``), what is in it (``content``, see ``remote_deck``), and
-    whether other tabs have the same content (``compared``, see ``connect_deck``).
+    what is in others (``other_tabs``, see ``connect_deck``).
     """
     return (
         lambda sheet_id="SHEET1", name="Biology", gid=None, content=None, **options: (
