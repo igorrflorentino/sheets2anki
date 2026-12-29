@@ -1165,6 +1165,19 @@ class TestFullRestore:
         assert state(col) == [before[0], cloze]
         assert deck.sync(ROW, cloze_row).unchanged == 2
 
+    def test_an_id_that_the_user_has_changed(self, col, deck, tmp_path):
+        """It is still the same note, so none of the user's own stays next to it."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        note = deck.notes()["Ana_1"]
+        note["ID"] = "Ana_7"
+        col.update_note(note)
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert state(col) == before
+        assert restored.kept_cards == 0
+
     def test_a_note_type_that_anki_has_to_add(self, col, deck, add_basic, tmp_path):
         """
         It has another field now, and Anki must not merge the note types, because one of the

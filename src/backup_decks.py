@@ -1014,7 +1014,8 @@ def _check_what_is_missing(
     """
     now = _cards_by_id(col, plan.prefixes)
     changed = _changed_cards(plan, now, kept)
-    missing = _missing_cards(col, plan, others, now, imported.notes, changed)
+    reused = changed | _reused_ids(plan, now)
+    missing = _missing_cards(col, plan, others, now, imported.notes, reused)
     lost = missing - plan.new_cards
     notes = {plan.known[card_id].note_id for card_id in changed}
     notes |= _with_guids_of_others(col, plan, now, imported, marks)
@@ -1205,6 +1206,22 @@ def _changed_cards(plan: _Plan, now: dict[int, _Card], kept: _Kept) -> set[int]:
     }
 
 
+def _reused_ids(plan: _Plan, now: dict[int, _Card]) -> set[int]:
+    """
+    Returns the ids that cards of other notes have now. If the id of a restored card is
+    taken, Anki gives it another one. That may be the one of a card that was replaced.
+
+    Args:
+        now: See ``_cards_by_id``.
+    """
+    return {
+        card_id
+        for card_id in plan.known.keys() & now.keys()
+        if plan.known[card_id].guid != now[card_id].guid
+        and plan.known[card_id].origin.key != now[card_id].origin.key
+    }
+
+
 def _restored_with_other_ids(
     plan: _Plan, card_ids: set[int], imported: list[_Card]
 ) -> set[int]:
@@ -1250,7 +1267,7 @@ def _missing_cards(
     others: Container[int],
     now: dict[int, _Card],
     in_package: set[int],
-    changed: set[int],
+    reused: set[int],
 ) -> set[int]:
     """
     Returns the cards that were replaced, although the backup does not have them.
@@ -1259,10 +1276,10 @@ def _missing_cards(
         others: The cards that existed before the import.
         now: See ``_cards_by_id``.
         in_package: The notes in the package.
-        changed: See ``_changed_cards``.
+        reused: The ids that other cards have now.
     """
     present = set(col.db.list("select id from cards"))
-    same = (plan.cards & present) - changed
+    same = (plan.cards & present) - reused
     imported = [now[i] for i in (present - same) & now.keys() if i not in others]
     missing = plan.cards - same
     missing -= _restored_with_other_ids(plan, missing, imported)

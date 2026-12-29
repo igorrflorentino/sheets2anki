@@ -323,6 +323,35 @@ class TestACopyOfTheTab:
         assert connect_again(first_tab) == (SECOND, {"unchanged": 12})
         assert intervals(60, SECOND) == dict.fromkeys(range(1, 13), 50)
 
+    @pytest.mark.parametrize(("gid", "is_complete"), [("0", True)])
+    @pytest.mark.parametrize("is_lost", [False, True])
+    def test_restored_cards_get_the_ids_of_others(
+        self, col, path, publish, connect_again, restore, gid
+    ):
+        """
+        The copy has the notes of the backup. So those that come back get other ids. By
+        chance, some of these are the ones of notes that they replace, but of other rows.
+        """
+        assert connect_again(publish(gid, rows("q"))) == (SECOND, {"created": 12})
+        *copy, added = sorted(col.find_notes(f"deck:{FIRST}"))
+        ids = [note_id + 999 for note_id in copy]
+        later = [added + 10_000 + n for n in range(7)]
+        replaced = sorted(col.find_notes(f"deck:{SECOND}"))
+        for old, new in zip([*replaced, added], [*ids[6:], *later], strict=True):
+            col.db.execute("update notes set id = -? where id = ?", new, old)
+            col.db.execute(
+                "update cards set id = -?1, nid = -?1 where nid = ?2", new, old
+            )
+        col.db.execute("update notes set id = -id where id < 0")
+        col.db.execute("update cards set id = -id, nid = -nid where id < 0")
+
+        restored = restore()
+
+        assert (restored.kept_cards, restored.deleted_cards) == (13, 0)
+        assert {*col.find_notes("")} == {*copy, later[-1], *ids}
+        assert {col.get_note(i).cards()[0].ivl for i in ids} == {30}
+        assert sync() == {"unchanged": 12}
+
     @pytest.mark.parametrize("is_connected", [False, True])
     @pytest.mark.parametrize(("gid", "is_lost"), [("0", False), ("0", True)])
     @pytest.mark.parametrize("is_complete", [True, False])
