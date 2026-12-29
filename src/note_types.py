@@ -187,8 +187,10 @@ class DeckNoteTypes:
         self._tab = marks.named(tab_of(self._deck_key, deck_info), in_use)
         self._marked = marks.of(self._tab)
         self._in_doubt = marks.in_doubt(self._tab)
+        # Certainly those of another spreadsheet, or of another tab
+        self.marked_for_others = marks.of_others(self._tab)
         self._foreign = note_types_of_other_decks(self._deck_key)
-        self._foreign |= marks.of_others(self._tab)
+        self._foreign |= self.marked_for_others
         # Whether the settings know the note types of any notes in the deck
         self.knows_deck = any(self._in_deck[i] for i in self.registered)
         self._ids: dict[Owner, int] = {}

@@ -1234,21 +1234,44 @@ class TestSeveralDecks:
         ]
         assert counts(first.sync(*rows)) == {"unchanged": 7}
 
+    @pytest.mark.parametrize("knows_both", [True, False])
+    @pytest.mark.parametrize("is_own_moved", [True, False])
     def test_a_note_moved_to_the_deck_of_a_copy_of_the_spreadsheet(
-        self, col, connect, students, study
+        self, col, connect, students, study, is_own_moved, knows_both
     ):
         students("Ana")
         first, second = connect("FIRST", "First"), connect("SECOND", "Second")
         first.sync(*self.ROWS)
         second.sync(*self.ROWS)
+        if is_own_moved:
+            own = second.notes()["Ana_1"]
+            col.set_deck(own.card_ids(), col.decks.id("Mine"))
         note = first.notes()["Ana_1"]
         col.set_deck([study(note).id], second.deck_id)
+        if not knows_both:
+            # This is another computer, where only the second one is connected.
+            config_manager.forget_deck(config_manager.disconnect_deck(first.url))
 
-        for deck in (second, first):
+        for deck in (second, first) if knows_both else (second,):
+            # Regression: the row took over the note if its own one was in another deck.
             stats = deck.sync(*self.ROWS)
             assert counts(stats) == {"unchanged": 2}
             assert not stats.warnings
         assert col.get_note(note.id).mid == note.mid
+
+    def test_a_row_moved_to_another_spreadsheet(self, col, connect, students, study):
+        """The user moved its note along, so that it keeps its reviews."""
+        students("Ana")
+        first, second = connect("FIRST", "First"), connect("SECOND", "Second")
+        first.sync(*self.ROWS)
+        second.sync(self.ROWS[1])
+        note = first.notes()["Ana_1"]
+        col.set_deck([study(note).id], second.deck_id)
+
+        assert counts(second.sync(*self.ROWS)) == {"unchanged": 1, "updated": 1}
+
+        assert second.notes()["Ana_1"].id == note.id
+        assert counts(first.sync(self.ROWS[1])) == {"unchanged": 1}
 
     def test_students_that_differ_in_case(self, deck, students):
         students("Ana", "ana")

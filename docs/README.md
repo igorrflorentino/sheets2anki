@@ -259,6 +259,10 @@ history:
   note types for both. So they are left alone, unless one has the question of its row
   (`NoteSync._elsewhere()`). This is only examined once for each note type, and stored as
   `unclear_notes`: all other notes stay ours, wherever the user moves them.
+- **A row may move to another spreadsheet**, and the user may move its note along. So a row
+  goes on with any note in its deck that has its ID and its question. But if the note type is
+  marked for another spreadsheet, this only counts if the row has no note of its own: the
+  other one may be a copy, whose deck the user has put below this one.
 - **If a question gets its first cloze**, or loses its last one, the existing note changes
   its type. It is not created again.
 - **The note types have marks.** Each computer has settings of its own, and they may get

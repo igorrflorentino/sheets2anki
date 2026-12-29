@@ -548,9 +548,11 @@ class NoteSync:
                 # It may be deleted, so it has to look like one of ours.
                 outdated.append((key, note))
 
-        left_alone = self._add_missing_notes(
-            found, wanted, others | ((unclear | self._kept) & self._in_area)
-        )
+        # The user may have moved a row from another spreadsheet to this one, along with its
+        # note. But those of a copy of this one have the same questions. So they come last.
+        of_others = self._of_types(self.note_types.marked_for_others)
+        others |= (unclear | self._kept) & self._in_area
+        left_alone = self._add_missing_notes(found, wanted, others - of_others)
         # The settings did not know their note types. Most notes with these are ours, but
         # version 3.0.3 may have used them for another spreadsheet, too. So one that has the
         # question of the row comes first.
@@ -562,6 +564,7 @@ class NoteSync:
         moved, doubtful = self._elsewhere(found, outdated, wanted)
         left_alone |= self._add_missing_notes(found, wanted, moved, are_ours=True)
         left_alone |= self._add_missing_notes(found, wanted, doubtful)
+        left_alone |= self._add_missing_notes(found, wanted, of_others)
         if left_alone := left_alone - found.keys():
             self.stats.warnings.append(
                 f"{len(left_alone)} note(s) in Anki have the '{cols.identifier}' of a "
