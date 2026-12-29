@@ -324,12 +324,12 @@ history:
 - **The review history belongs to the question.** So the add-on asks before that of many notes
   ends up with other ones, and if the answer is "no", nothing in the deck changes
   (`NoteSync._may_replace()`). There are three cases:
-  - At least 10 questions, or all if there are more than 2, only have other IDs now
-    (`RemoteDeck.renumbered()`): the user has numbered the rows again, for example after they
-    inserted one at the top.
+  - At least 3 questions only have other IDs now (`RemoteDeck.renumbered()`): the user has
+    numbered the rows again, for example after they inserted one in the middle.
   - Of at least 10 questions, fewer than a tenth are still there, and most rows that have a
     note have another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the
-    first one now, and the link does not name any.
+    first one now, and the link does not name any. If it does not, 3 questions are enough,
+    provided that none of them is left.
   - Nothing of more than 2 notes is in the spreadsheet any more, and the link names no tab
     (`NoteSync._are_all_gone()`). If it does, the user has replaced all rows, and is only
     asked before the old notes are deleted.

@@ -732,6 +732,12 @@ class TestMovedNotes:
     BIAS = tuple([str(n), f"q{n}", "a", "true", "Bia"] for n in range(5, 9))
 
     @pytest.fixture
+    def deck(self, connect, students):
+        """Its link names the tab. So it is the right one, also if all questions change."""
+        students("Ana", "Bia")
+        return connect(gid="0")
+
+    @pytest.fixture
     def move(self, col, deck):
         def move_away(*keys):
             cards = [deck.notes()[key].cards()[0].id for key in keys]

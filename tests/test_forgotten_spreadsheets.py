@@ -1004,15 +1004,21 @@ class TestConnectedAgainSince:
         return CORRECTED[:corrected] + FIRST[corrected:]
 
     @pytest.fixture
-    def again(self, path, rows, connect, study):
+    def again(self, path, rows, corrected, connect, study):
         """Since then, some questions were corrected, and each card was reviewed twice."""
         again = connect("SHEET1")
         assert again.sync(*FIRST).unchanged == 5
-        assert again.sync(*rows).created == 0
+        stats = again.sync(*rows, confirm_replacement=self.agree)
+        assert (stats.updated, stats.created) == (corrected, 0)
         for note in again.notes().values():
             study(note, reviews=2)
         assert len(again.notes()) == 5
         return again
+
+    @staticmethod
+    def agree(*_):
+        """If all questions are others, the add-on asks. That is right here."""
+        return True
 
     @KNOWN_BY
     def test_nothing_else(self, col, path, rows, again):
@@ -1022,7 +1028,7 @@ class TestConnectedAgainSince:
         # those of another spreadsheet, although they had marks. So there were two of each.
         assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
         assert notes_in(col) == studied(FIRST, 1)
-        assert again.sync(*rows).created == 0
+        assert again.sync(*rows, confirm_replacement=self.agree).created == 0
         assert notes_in(col) == sorted(studied(rows, 1))
 
     @pytest.mark.parametrize("key", ["Ana_1", "Ana_5"])
@@ -1037,7 +1043,8 @@ class TestConnectedAgainSince:
         assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
         assert notes_in(col, "Mine") == [(moved["QUESTION"], 2)]
         assert notes_in(col) == [i for i in studied(FIRST, 1) if key[-1] not in i[0]]
-        assert again.sync(*rows).created == 0
+        assert again.sync(*rows, confirm_replacement=self.agree).created == 0
+        assert {question for question, _ in notes_in(col)} < {row[1] for row in rows}
 
     @KNOWN_BY
     def test_a_card_type_was_added(self, col, path, rows, again):
@@ -1050,7 +1057,8 @@ class TestConnectedAgainSince:
         # Regression: all came back next to them.
         assert (restored.kept_cards, restored.deleted_cards) == (5, 0)
         assert notes_in(col) == studied(FIRST, 1)
-        assert again.sync(*rows).created == 0
+        assert again.sync(*rows, confirm_replacement=self.agree).created == 0
+        assert notes_in(col) == sorted(studied(rows, 1))
 
     @pytest.mark.parametrize(("has_marks", "corrected"), [(False, 3)])
     @pytest.mark.parametrize("are_moved", [False, True])

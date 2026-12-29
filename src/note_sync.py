@@ -844,7 +844,7 @@ class NoteSync:
         is_other_tab = (
             bool(in_rows)
             and not self.remote.is_source_of(in_rows)
-            and self.remote.is_unrelated_to(questions)
+            and self.remote.is_unrelated_to(questions, self._names_tab)
         )
         return (len(questions), OTHER_QUESTIONS) if is_other_tab else None
 

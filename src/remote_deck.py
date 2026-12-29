@@ -165,15 +165,23 @@ class RemoteDeck:
         matches = self._matches(notes).values()
         return 0 < len(matches) <= 2 * sum(matches)
 
-    def is_unrelated_to(self, notes: Iterable[tuple[str, ...]]) -> bool:
+    def is_unrelated_to(
+        self, notes: Iterable[tuple[str, ...]], is_right_tab: bool
+    ) -> bool:
         """
         Checks whether notes come from something else, given their ID and QUESTION. This is
         not the opposite of ``is_source_of``: the user may have corrected most questions
         since then, but not more than nine of ten, unless there are only a few.
+
+        Args:
+            is_right_tab: The link names the tab. If it does not, another one may be the
+                first one now. Then a few questions are enough, if none of them is left.
         """
         matches = self._matches(notes)
-        questions = {question for _, question in matches}
-        return len(questions) >= 10 and 10 * sum(matches.values()) < len(matches)
+        count, known = len({text for _, text in matches}), sum(matches.values())
+        if count >= 10:
+            return 10 * known < len(matches)
+        return count > 2 and not known and not is_right_tab
 
     def has_other_questions(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
@@ -199,17 +207,14 @@ class RemoteDeck:
 
         That does not include a note if another one still has the ID of its question: there
         were several rows with this question, and the user removed one, or changed it. If
-        there are only a few such questions, unless it is all of them, the user may have had
-        a reason. Then none are returned.
+        there are only one or two such questions, none are returned.
         """
         notes = [(key, comparable(question)) for key, question in notes]
         gone = [note for note in notes if not self._has_question(*note)]
         questions = {text for texts in self._questions.values() for text in texts}
         questions -= {question for _, question in {*notes} - {*gone}} | {""}
         found = [note for note in gone if note[1] in questions]
-        count = len({question for _, question in found})
-        is_all = count == len({question for _, question in notes})
-        return found if count >= 10 or (is_all and count > 2) else []
+        return found if len({question for _, question in found}) > 2 else []
 
     def _matches(self, notes: Iterable[tuple[str, ...]]) -> dict[tuple[str, str], bool]:
         """Checks for each distinct question of these notes whether a row has it."""

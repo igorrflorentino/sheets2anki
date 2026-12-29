@@ -225,11 +225,25 @@ class TestSource:
         assert not sheet.is_source_of(notes)
 
     @pytest.mark.parametrize(
-        ("count", "still_there", "expected"),
-        [(9, 0, False), (10, 0, True), (10, 1, False), (11, 1, True)],
+        ("count", "still_there", "is_right_tab", "expected"),
+        [
+            # If there are only a few, the user may have rewritten all of them.
+            (9, 0, True, False),
+            (10, 0, True, True),
+            (10, 1, True, False),
+            (11, 1, True, True),
+            # But if the link names no tab, another one may be the first one now.
+            (2, 0, False, False),
+            (3, 0, False, True),
+            (3, 1, False, False),
+            (9, 0, False, True),
+            (10, 1, False, False),
+            (11, 1, False, True),
+        ],
     )
-    def test_most_questions_are_others(self, remote_deck, count, still_there, expected):
-        """All of them may only have been corrected if there are a few."""
+    def test_most_questions_are_others(
+        self, remote_deck, count, still_there, is_right_tab, expected
+    ):
         sheet = remote_deck(*([str(i), f"q{i}"] for i in range(count)))
         notes = [
             (f"Ana_{i}{suffix}", f"q{i}" if i < still_there else f"x{i}")
@@ -237,14 +251,18 @@ class TestSource:
             for suffix in ("", "_REV")
         ]
 
-        assert sheet.is_unrelated_to([*notes, ("by hand", "x")]) == expected
+        notes.append(("by hand", "x"))
+        assert sheet.is_unrelated_to(notes, is_right_tab) == expected
 
-    def test_few_questions_of_many_students(self, remote_deck):
-        """The user may have rewritten them all."""
-        sheet = remote_deck(*([str(i), f"q{i}"] for i in range(5)))
-        notes = [(f"{name}_{i}", f"x{i}") for name in ("Ana", "Bia") for i in range(5)]
+    @pytest.mark.parametrize(("count", "is_right_tab"), [(5, True), (2, False)])
+    def test_few_questions_of_many_students(self, remote_deck, count, is_right_tab):
+        """Each one counts once."""
+        sheet = remote_deck(*([str(i), f"q{i}"] for i in range(count)))
+        notes = [
+            (f"{who}_{i}", f"x{i}") for who in ("Ana", "Bia") for i in range(count)
+        ]
 
-        assert not sheet.is_unrelated_to(notes)
+        assert not sheet.is_unrelated_to(notes, is_right_tab)
 
     @pytest.mark.parametrize(
         ("still_there", "with_other_ids", "expected"),
@@ -273,12 +291,13 @@ class TestSource:
             # There is a new row at the top, or in the middle, and all have new numbers.
             (range(12), ["new", *range(12)], range(12)),
             (range(12), [0, 1, "new", *range(2, 12)], range(2, 12)),
-            (range(12), [0, 1, 2, "new", *range(3, 12)], []),
-            # If all have, a few are enough.
+            # A few are enough, but not one or two.
+            (range(12), [*range(9), "new", 9, 10, 11], range(9, 12)),
+            (range(12), [*range(10), "new", 10, 11], []),
             (range(3), ["new", *range(3)], range(3)),
             (range(2), ["new", *range(2)], []),
             # That there is a row without a question tells nothing.
-            ([*range(9), ""], ["new", *range(9), ""], []),
+            ([0, 1, ""], ["new", 0, 1, ""], []),
             # The first of two rows with the same question was corrected.
             ([*range(12)] * 2, [*range(20, 32), *range(12)], []),
             (["same"] * 12, [*range(12), *["same"] * 12], []),

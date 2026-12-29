@@ -1174,6 +1174,38 @@ class TestOtherQuestions:
         assert counts(stats) == {"unchanged": 12} and not stats.warnings
         assert len(confirm) == 1
 
+    @pytest.mark.parametrize(("place", "is_asked"), [(9, True), (10, False)])
+    def test_a_few_rows_have_other_ids(self, deck, confirm, place, is_asked):
+        """There is a new row near the end."""
+        rows = self.rows("q")
+        deck.sync(*rows)
+        rows.insert(place, ["", "new", "a", "true", "Ana"])
+        moved = [[str(number), *row[1:]] for number, row in enumerate(rows, 1)]
+
+        # Regression: the user was only asked if there were at least ten.
+        stats = deck.sync(*moved, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 3, OTHER_IDS)] * is_asked
+        changes = {} if is_asked else {"created": 1, "updated": 2, "unchanged": 10}
+        assert counts(stats) == changes
+
+    @pytest.mark.parametrize(("gid", "count"), [(None, 2), (None, 3), ("0", 9)])
+    def test_all_of_a_few_questions_are_others(
+        self, connect, students, confirm, gid, count
+    ):
+        """The user may have rewritten them. But a link without a tab may lead elsewhere."""
+        students("Ana")
+        deck = connect(gid=gid)
+        deck.sync(*self.rows("old", range(count)))
+
+        # Regression: the user was only asked if there were at least ten.
+        stats = deck.sync(*self.rows("new", range(12)), confirm_replacement=confirm)
+
+        is_asked = count == 3
+        assert confirm == [(self.DECK, 3, OTHER_QUESTIONS)] * is_asked
+        changes = {} if is_asked else {"created": 12 - count, "updated": count}
+        assert counts(stats) == changes
+
     @pytest.mark.parametrize(("unchanged", "is_asked"), [(1, True), (2, False)])
     def test_most_questions_were_corrected(self, deck, confirm, unchanged, is_asked):
         rows = self.rows("old")
@@ -1330,8 +1362,10 @@ class TestOtherQuestions:
         assert "no valid rows" in stats.error_details[0]
         assert not confirm
 
-    def test_the_other_tab_has_other_students(self, col, deck, confirm):
+    def test_the_other_tab_has_other_students(self, col, connect, students, confirm):
         """The notes of a row without their student stay, but they tell what tab it is."""
+        students("Ana", "Bia")
+        deck = connect(gid="0")
         deck.sync(*self.rows("old", range(6)), *self.rows("old", range(6, 12), "Bia"))
         before = self.everything(col)
         rows = [*self.rows("new", range(8)), *self.rows("new", range(8, 12), "Bia")]
