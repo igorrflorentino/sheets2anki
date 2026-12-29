@@ -167,8 +167,9 @@ first one. If you say no, nothing in the deck changes, and you can correct the s
   spreadsheet is not stored there, in case you share your deck.
 - If you add a link that may lead to a tab you had connected before, the add-on compares the
   two. If they have the same rows, it continues with the same deck. If you have put another
-  tab in front since then, the questions in the deck tell to which tab it belongs. Your other
-  computers go on with the new tab, too, if they have the link of the button "Share".
+  tab in front since then, the questions in the deck tell to which tab it belongs. If you have
+  changed them all, the window says how to continue with the same deck. Your other computers
+  go on with the new tab, too, if they have the link of the button "Share".
 - A note whose type you changed in Anki to another one of the add-on gets its type back, and
   keeps its review history.
 - If the automatic backup fails, the add-on asks whether to go on. If you decline to delete the

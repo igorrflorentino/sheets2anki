@@ -212,6 +212,71 @@ class TestTheSameSpreadsheet:
         assert content().items() >= before.items()
         assert not asked
 
+    @pytest.mark.parametrize("computer", ["A", "B"])
+    @pytest.mark.parametrize("change", ["numbered again", "kept", "moved"])
+    def test_the_rows_changed_before_the_link(
+        self, col, use, publish, add_deck, content, asked, change, computer
+    ):
+        """
+        The user has the link of the button "Share", and takes the one in the address bar
+        after the rows got other numbers, or after those of most notes were gone.
+        """
+        # Regression: this counted as another tab, so all notes were made again.
+        old, new = rows("old", 40), {n: f"new {n}" for n in (101, 102, 103)}
+        add_deck(publish("S1", old))
+        sync()
+        content()
+        if change == "numbered again":
+            new = {1: "new"} | {n + 1: question for n, question in old.items()}
+        else:
+            publish("S1", old | new)
+            assert sync() == {"created": 3, "unchanged": 40}
+        if change == "moved":
+            col.set_deck(col.find_cards("old"), col.decks.id("Last year"))
+        before = content()
+        publish("S1", new)
+        asked.reply = False
+        expected = {} if change == "numbered again" else {"unchanged": 3}
+        assert sync() == expected
+        assert len(asked) == (change != "moved")
+
+        link = publish("S1", new, gid="0")
+        if computer == "A":
+            cm.disconnect_deck(link)
+        else:
+            use("B")
+        assert add_deck(link) == FIRST
+        assert sync() == expected
+
+        assert content() == before
+
+    def test_the_advice_if_the_notes_are_older(
+        self, col, use, publish, add_deck, content, asked
+    ):
+        """Like above, but the user has put most notes into a deck of their own before."""
+        # Regression: there, they are from rows that were gone, so nothing told which tab the
+        # deck belongs to. The user followed the advice, and all notes were made again.
+        old, new = rows("old", 30), {n: f"new {n}" for n in range(101, 113)}
+        link = publish("S1", old)
+        assert add_deck(link) == FIRST
+        sync()
+        col.set_deck(col.find_cards(""), col.decks.id("Last year"))
+        publish("S1", new)
+        assert sync() == {"created": 12}
+        before = content()
+        publish("S1", rows("another tab"))
+        with_gid = publish("S1", new, gid="0")
+        asked.reply = False
+        assert sync() == {}
+        assert "the button 'Share' always leads to the first tab" in asked.pop()
+
+        cm.disconnect_deck(link)
+        assert add_deck(with_gid) == FIRST
+        assert sync() == {"unchanged": 12}
+
+        assert content() == before
+        assert not asked
+
     @pytest.mark.parametrize("name", ["A", "C"])
     def test_a_tab_in_front_of_the_first_one(
         self, use, publish, add_deck, content, name

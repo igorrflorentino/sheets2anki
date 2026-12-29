@@ -5,6 +5,7 @@ import pytest
 from src import anki_ops
 from src import config_manager as cm
 from src import decks
+from src import templates_and_definitions as cols
 from src.deck_options import apply_automatic_deck_options_system
 from src.decks import connect_deck
 from src.decks import ensure_local_deck
@@ -317,6 +318,19 @@ class TestReconnecting:
 
         assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, gid)
 
+    @pytest.mark.parametrize("is_deleted", [False, True])
+    def test_a_disconnected_deck_without_notes(self, col, connect, is_deleted):
+        """Only the link tells that it belongs to the same spreadsheet."""
+        deck = connect("S1", gid="7")
+        cm.disconnect_deck(deck.url)
+        if is_deleted:
+            col.decks.remove([deck_id_of(cm.get_disconnected_decks()["S1#7"])])
+
+        again = connect("S1")
+
+        assert deck_name(col, again) == "Sheets2Anki::Biology"
+        assert [*cm.get_disconnected_decks()] == ["S1#7"] * is_deleted
+
     @pytest.mark.parametrize("count", [2, 5])
     def test_two_tabs_in_turns(self, col, connect, remote_deck, count):
         # Regression: only the last one was remembered, so the other one started from zero.
@@ -357,6 +371,91 @@ class TestReconnecting:
         assert in_doubt(link, "9") == {"S1#7": "7"}
         assert in_doubt(f"{link}#gid=8", "9") == {}
         assert decks.tabs_in_doubt(col, link, remote_deck()) == {}
+
+    @pytest.fixture
+    def goes_on(self, col, connect, remote_deck):
+        """
+        Tells whether a tab goes on with the deck that the spreadsheet had with a link that
+        names none. Each letter is a row.
+        """
+
+        def rows_of(letters):
+            return [(name, f"question {name}", "a", "true", "Ana") for name in letters]
+
+        def ask(current, older, linked, first):
+            """
+            Args:
+                current: The rows of the last synchronization.
+                older: Rows before that. The user has moved their notes out of the deck.
+                linked: The rows of the tab that the link names now.
+                first: Those of the tab that the other link leads to now.
+            """
+            deck = connect("S1")
+            deck.sync(*rows_of(older))
+            col.set_deck(col.find_cards(""), col.decks.id("Mine"))
+            deck.sync(*rows_of(current))
+            cm.disconnect_deck(deck.url)
+            now = {"S1#": remote_deck(*rows_of(first))}
+            content = remote_deck(*rows_of(linked))
+            link = f"{deck.url}#gid=7"
+            assert decks.tabs_in_doubt(col, link, content) == {"S1#": None}
+            return decks.preview_local_deck(col, link, "Biology", content, now)[1]
+
+        return ask
+
+    @pytest.mark.parametrize(
+        ("current", "older", "linked", "first", "expected"),
+        [
+            # What was there last tells first, although it is less.
+            ("abc", "defgh", "defgh", "abc", False),
+            ("abc", "defgh", "abc", "defgh", True),
+            # If it is in neither of them now, the older notes tell.
+            ("xyz", "defgh", "defgh", "abc", True),
+            ("xyz", "defgh", "abc", "defgh", False),
+            # The other one has more of them, although most of its rows are others.
+            ("abcdefghij", "", "abcd", "abcdeklmnopqrstuvwxyz", False),
+            ("abcdefghij", "", "abcde", "abcdeklmnopqrstuvwxyz", True),
+        ],
+    )
+    def test_the_first_tab_has_other_rows(
+        self, goes_on, current, older, linked, first, expected
+    ):
+        """What the notes come from is in the tab of the link, or in the first one."""
+        # Regression: if the user had kept many older notes, all of them counted. So the tab
+        # got a second deck, and all of its notes were made again.
+        assert goes_on(current, older, linked, first) == expected
+
+    @pytest.mark.parametrize(
+        ("current", "older", "expected"),
+        [
+            ("abcdefghi", "", True),
+            ("abcdefghij", "", False),
+            ("abc", "defghi", True),
+            ("abc", "defghij", False),
+        ],
+    )
+    def test_all_questions_are_others(self, goes_on, current, older, expected):
+        """
+        The linked tab is the first one, but has other questions. If there were only a few,
+        the user may have changed them. If not, another tab was the first one.
+        """
+        assert goes_on(current, older, "xyz", "xyz") == expected
+
+    @pytest.mark.parametrize("is_known", [False, True])
+    def test_a_hint_that_the_questions_are_others(
+        self, col, connect, remote_deck, is_known
+    ):
+        """It is only for a tab that gets a new deck."""
+        old, new = rows("old", 12), rows("new", 12)
+        for gid, content in [(None, old), ("7", new)][: 1 + is_known]:
+            deck = connect("S1", gid=gid, content=remote_deck(*content))
+            deck.sync(*content)
+            cm.disconnect_deck(deck.url)
+
+        link, content = f"{deck.url.partition('#')[0]}#gid=7", remote_deck(*new)
+        name = decks.deck_with_other_questions(col, link, content, {"S1#": content})
+
+        assert name == ("" if is_known else "Sheets2Anki::Biology")
 
     @pytest.mark.parametrize("gid, column", [("7", 1), ("7", 2), (None, 2)])
     def test_an_old_copy_of_a_tab(self, connect, remote_deck, gid, column):
@@ -598,12 +697,19 @@ class TestReconnecting:
         assert (stats.unchanged, stats.deleted) == (4, int(is_certain))
         assert asked == ([] if is_certain else [("Sheets2Anki::Biology", 1, 5, [])])
 
-    def test_two_tabs_that_were_put_together(self, connect, remote_deck):
-        """The new one goes on with the one that has most of its notes."""
+    @pytest.mark.parametrize("older", [0, 10])
+    def test_two_tabs_that_were_put_together(self, connect, remote_deck, older):
+        """
+        The new one goes on with the one that has most of its notes. Those of rows that were
+        gone before do not count.
+        """
         small, large = rows("DNA", 5)[3:], rows("DNA", 5)[:3]
+        kept = [(f"old {n}", "?", "a", "true", "Ana") for n in range(older)]
         ids = []
         for gid, content in (("7", small), ("8", large)):
             deck = connect("S1", gid=gid, content=remote_deck(*content))
+            if gid == "7" and kept:
+                deck.sync(*kept)
             deck.sync(*content)
             ids.append(deck.deck_id)
             cm.disconnect_deck(deck.url)
@@ -1076,8 +1182,10 @@ class TestTheSameTabWithAnotherLink:
 
     @pytest.fixture
     def restore(self, connect):
-        def disconnect_and_restore(before, now, title="Biology 2"):
+        def disconnect_and_restore(before, now, title="Biology 2", older=()):
             deck = connect("S1", gid=before)
+            if older:
+                deck.sync(*older)
             deck.sync(ROW)
             deck_id = deck.deck_id
             cm.disconnect_deck(deck.url)
@@ -1108,6 +1216,17 @@ class TestTheSameTabWithAnotherLink:
         assert {name, "of the present one"} == {*deck.info["note_types"].values()}
         assert deck.sync(ROW).unchanged == 1
         assert col.get_note(note_id).cards()[0].ivl == 30
+
+    def test_most_of_its_notes_are_older(self, col, restore, remote_deck):
+        """The user refused to delete them when their rows were gone."""
+        # Regression: they hid that the others are from this tab.
+        older = [(str(n), f"old {n}", "a", "true", "Ana") for n in range(2, 7)]
+        deck, deck_id = restore("0", None, older=older)
+        assert len(col.find_notes(f"tag:{cols.KEPT_TAG}")) == 5
+
+        found_id, *_ = ensure_local_deck(col, deck.key, remote_deck(ROW))
+
+        assert found_id == deck_id
 
     def test_the_first_deletion_needs_consent(self, col, restore, remote_deck):
         """It may be another tab after all, with some of the same rows."""

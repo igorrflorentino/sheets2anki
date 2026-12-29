@@ -247,6 +247,27 @@ class TestSource:
         assert not sheet.is_unrelated_to(notes)
 
     @pytest.mark.parametrize(
+        ("still_there", "with_other_ids", "expected"),
+        [(0, 0, True), (1, 8, True), (2, 0, False), (0, 9, True), (0, 10, False)],
+    )
+    def test_whether_it_is_another_tab(
+        self, remote_deck, still_there, with_other_ids, expected
+    ):
+        """The user may have numbered the rows again. But other tabs may repeat questions."""
+        numbers = {i: i for i in range(still_there)}
+        numbers |= {100 + i: 10 + i for i in range(with_other_ids)}
+        sheet = remote_deck(
+            *([str(i), f"q{n}"] for i, n in numbers.items()), ["99", "x"]
+        )
+        notes = [(f"Ana_{i}{end}", f"q{i}") for i in range(20) for end in ("", "_REV")]
+
+        assert sheet.has_other_questions([*notes, ("by hand", "q")]) == expected
+
+    @pytest.mark.parametrize("notes", [[], [("by hand", "q")]])
+    def test_nothing_tells_whether_it_is_another_tab(self, sheet, notes):
+        assert not sheet.has_other_questions(notes)
+
+    @pytest.mark.parametrize(
         ("questions", "rows", "expected"),
         [
             # There is a new row at the top, or in the middle, and all have new numbers.

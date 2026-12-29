@@ -852,7 +852,7 @@ class NoteSync:
         """
         in_rows = [(key, _question_of(notes[0])) for key, notes in existing.items()]
         replaced = self._replaced(in_rows, doomed)
-        if not replaced and not self.remote.knows_any(in_rows):
+        if not replaced and not self.remote.known(in_rows):
             # These may be outdated for long. So they only count if no other note tells that
             # this is still the same tab.
             replaced = self._replaced(in_rows, staying)

@@ -350,7 +350,7 @@ def _can_adopt(
     if ours != in_deck and not is_original:
         return False
     notes.intersection_update(anki_ops.note_ids_of_types(col, ours))
-    return _comes_from(col, remote_deck, notes)
+    return remote_deck.is_source_of(_questions_of(col, notes))
 
 
 def _made_for(
@@ -373,11 +373,6 @@ def _made_for(
 def _questions_of(col: Any, note_ids: Iterable[int]) -> list[tuple[str, ...]]:
     """Returns the ID and the question of notes."""
     return [*anki_ops.field_values(col, note_ids, cols.identifier, cols.question)]
-
-
-def _comes_from(col: Any, remote_deck: RemoteDeck, note_ids: Iterable[int]) -> bool:
-    """See ``RemoteDeck.is_source_of``."""
-    return remote_deck.is_source_of(_questions_of(col, note_ids))
 
 
 def _choose_local_deck(
@@ -492,15 +487,15 @@ def tabs_in_doubt(col: Any, url: str, remote_deck: RemoteDeck) -> dict[str, str 
     """
     _learn_from_marks(col, url)
     tabs, gid = _remembered_tabs(url), extract_gid(url)
-    same = tabs.get(tab_key(get_deck_id(url), gid))
-    is_known = same and not _led_elsewhere(col, remote_deck, same)
+    link = tab_key(get_deck_id(url), gid)
+    is_known = link in tabs and not _led_elsewhere(col, remote_deck, link, tabs[link])
     if is_known or not remote_deck.notes:
         return {}
     return {
         key: info["sheet_gid"]
         for key, info in tabs.items()
         if (info["sheet_gid"] is None) != (gid is None)
-        or _comes_from(col, remote_deck, _notes_of(col, info))
+        or _may_be_from(col, remote_deck, key, info)
     }
 
 
@@ -576,6 +571,31 @@ def _notes_of(col: Any, deck_info: dict[str, Any]) -> set[int]:
     return {*notes} - unclear_notes(deck_info)
 
 
+def _evidence(
+    col: Any, deck_key: str, deck_info: dict[str, Any]
+) -> list[list[tuple[str, ...]]]:
+    """
+    Returns the ID and the question of the notes that tell what was in the rows of a
+    disconnected tab: first of those that tell what was there last, then of all.
+
+    The others may be from rows that were gone long before: the user refused to delete them,
+    or has moved them out of the deck.
+    """
+    notes = _notes_of(col, deck_info)
+    latest = notes.intersection(
+        anki_ops.note_ids_in_decks(col, own_area(col, deck_key))
+    )
+    latest.difference_update(col.find_notes(f'"tag:{cols.KEPT_TAG}"'))
+    return [_questions_of(col, note_ids) for note_ids in (latest, notes) if note_ids]
+
+
+def _may_be_from(
+    col: Any, remote_deck: RemoteDeck, deck_key: str, deck_info: dict[str, Any]
+) -> bool:
+    """Checks whether notes of a disconnected tab come from this one."""
+    return any(map(remote_deck.is_source_of, _evidence(col, deck_key, deck_info)))
+
+
 def _connected_before(
     col: Any,
     url: str,
@@ -599,14 +619,15 @@ def _connected_before(
     if same or link in remembered:
         return same or link, True
 
-    fitting: Counter[str] = Counter()
+    fitting: dict[str, int] = {}
     for key, info in remembered.items():
-        notes = _notes_of(col, info)
+        evidence = _evidence(col, key, info)
         # If there is neither a note nor a deck, they may be in another profile.
-        if notes or local_deck(col, info):
-            other = other_tabs.get(key)
-            if remote_deck is None or _fits(col, remote_deck, notes, info, other):
-                fitting[key] = len(notes)
+        if evidence or local_deck(col, info):
+            if remote_deck is None:
+                fitting[key] = 0
+            elif _fits(remote_deck, evidence, info, other_tabs.get(key)):
+                fitting[key] = remote_deck.known(evidence[-1])
     return max(fitting, key=lambda key: fitting[key], default=""), False
 
 
@@ -616,16 +637,48 @@ def _same_tab(
     remembered: Mapping[str, dict[str, Any]],
     other_tabs: Mapping[str, RemoteDeck],
 ) -> str | None:
-    """Returns the disconnected tab that has the same content as the connected one now."""
-    content = remote_deck.content()
-    for key, info in remembered.items():
-        is_same = key in other_tabs and other_tabs[key].content() == content
-        if is_same and not _led_elsewhere(col, remote_deck, info):
+    """Returns the disconnected tab that is the same as the connected one."""
+    for key in _tabs_with_same_rows(remembered, remote_deck, other_tabs):
+        if not _led_elsewhere(col, remote_deck, key, remembered[key]):
             return key
     return None
 
 
-def _led_elsewhere(col: Any, remote_deck: RemoteDeck, info: dict[str, Any]) -> bool:
+def _tabs_with_same_rows(
+    remembered: Iterable[str],
+    remote_deck: RemoteDeck,
+    other_tabs: Mapping[str, RemoteDeck],
+) -> list[str]:
+    """Returns the disconnected tabs that have the same content as the connected one now."""
+    content = remote_deck.content()
+    tabs = {key: other_tabs[key] for key in remembered if key in other_tabs}
+    return [key for key, tab in tabs.items() if tab.content() == content]
+
+
+def deck_with_other_questions(
+    col: Any,
+    url: str,
+    remote_deck: RemoteDeck,
+    other_tabs: Mapping[str, RemoteDeck],
+) -> str:
+    """
+    Returns the name of a deck that may belong to the connected tab, although its notes have
+    other questions: its link named no tab, and leads to this one now. Only the user knows
+    whether it led to another one before, or whether they have changed the questions.
+
+    Returns:
+        "" if there is no such deck, or if the spreadsheet goes on with one that it had.
+    """
+    before_key, _ = _connected_before(col, url, remote_deck, other_tabs)
+    remembered = _remembered_tabs(url)
+    found = _tabs_with_same_rows(remembered, remote_deck, other_tabs)
+    deck = None if before_key or not found else local_deck(col, remembered[found[0]])
+    return deck["name"] if deck else ""
+
+
+def _led_elsewhere(
+    col: Any, remote_deck: RemoteDeck, deck_key: str, deck_info: dict[str, Any]
+) -> bool:
     """
     Checks whether the link of a disconnected tab leads to another one than before. That
     happens if it names none, and the user has put another tab in front.
@@ -633,15 +686,17 @@ def _led_elsewhere(col: Any, remote_deck: RemoteDeck, info: dict[str, Any]) -> b
     Args:
         remote_deck: What is in the tab the link leads to now.
     """
-    if info["sheet_gid"]:
+    if deck_info["sheet_gid"]:
         return False
-    return remote_deck.is_unrelated_to(_questions_of(col, _notes_of(col, info)))
+    evidence = _evidence(col, deck_key, deck_info)
+    questions = {question for notes in evidence for _, question in notes}
+    # A few notes tell nothing.
+    return len(questions) >= 10 and all(map(remote_deck.has_other_questions, evidence))
 
 
 def _fits(
-    col: Any,
     remote_deck: RemoteDeck,
-    note_ids: Iterable[int],
+    evidence: list[list[tuple[str, ...]]],
     info: dict[str, Any],
     other: RemoteDeck | None,
 ) -> bool:
@@ -649,18 +704,19 @@ def _fits(
     Checks whether the notes of a disconnected tab come from the one that is connected now.
 
     Args:
+        evidence: See ``_evidence``. The first notes that come from one of both tabs tell.
         other: What the link of the disconnected one leads to now, if that is known.
     """
-    notes = _questions_of(col, note_ids)
-    if not remote_deck.is_source_of(notes):
-        return False
-    if other is None:
-        return True
-    if info["sheet_gid"]:
-        # One may be a copy of the other. But if the user has moved the rows, they go on.
-        return not other.is_source_of(notes)
-    # Its link leads to the first tab, which was another one if the user has moved the tabs.
-    return remote_deck.similarity(notes) > other.similarity(notes)
+    for notes in evidence:
+        is_source = remote_deck.is_source_of(notes)
+        if other is not None and other.is_source_of(notes):
+            # One may be a copy of the other. But if its link leads to the first tab, that
+            # was another one if the user has moved the tabs.
+            fits_better = remote_deck.similarity(notes) > other.similarity(notes)
+            return is_source and fits_better and not info["sheet_gid"]
+        if is_source:
+            return True
+    return False
 
 
 class _Connection(NamedTuple):
@@ -895,8 +951,7 @@ def _go_on_with_same_tab(col: Any, deck_key: str, remote_deck: RemoteDeck) -> No
     for key, before in _remembered_tabs(url).items():
         if (before["sheet_gid"] is None) == (info["sheet_gid"] is None):
             continue
-        notes = _notes_of(col, before)
-        if not notes or not _comes_from(col, remote_deck, notes):
+        if not _may_be_from(col, remote_deck, key, before):
             continue
         add_knowledge(before, info)
         old_title = before["remote_deck_name"] or title

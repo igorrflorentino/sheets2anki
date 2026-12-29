@@ -268,6 +268,7 @@ class TestPreview:
 
         enter(dialog, url.replace("?usp=sharing", "#gid=7"))
         name = dialog.name_preview.text()
+        assert dialog.conflict_warning.isVisible() == (not still_there)
         dialog.add_button.click()
         [result] = syncDecks().deck_results
 
@@ -280,6 +281,34 @@ class TestPreview:
             assert (result.stats.created, result.stats.updated) == (12, 0)
             now = {i: col.get_note(i).fields for i in col.find_notes("")}
             assert before.items() <= now.items()
+
+    @pytest.mark.parametrize("is_title_taken", [False, True])
+    def test_all_questions_are_others(self, dialog, web, connect, is_title_taken):
+        """
+        Only the user knows whether the tab is the same as before: they may have put another
+        one in front. So the window tells them what to do if it is wrong.
+        """
+        deck = connect("S1", "Biology")
+        deck.sync(*self.many("last year"))
+        cm.disconnect_deck(deck.url)
+        if is_title_taken:
+            connect("S2", "Biology")
+        url = web.sheet("S1", [HEADERS, *self.many("this year")], title="Biology")
+        web.sheet("S1", [HEADERS, *self.many("this year")], gid="0")
+
+        enter(dialog, url.replace("?usp=sharing", "#gid=0"))
+
+        assert dialog.name_label.text() == "Deck will be created as:"
+        *others, warning = dialog.conflict_warning.text().split("\n\n")
+        assert dialog.conflict_warning.isVisible()
+        assert warning.startswith("⚠️ The notes in 'Sheets2Anki::Biology' have other q")
+        assert "paste the link of the button 'Share' instead" in warning
+        assert len(others) == is_title_taken
+
+        enter(dialog, url)
+        assert dialog.name_label.text() == "Continues with your existing deck:"
+        assert dialog.name_preview.text() == "Sheets2Anki::Biology"
+        assert not dialog.conflict_warning.isVisible()
 
     def test_the_link_led_to_another_tab_before(self, web, connect):
         # Regression: it continued with the deck of the tab that was the first one then.

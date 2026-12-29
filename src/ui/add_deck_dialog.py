@@ -30,6 +30,7 @@ from ..config_manager import get_download_settings
 from ..debug import add_debug_message
 from ..decks import connect_deck
 from ..decks import current_name
+from ..decks import deck_with_other_questions
 from ..decks import known_title
 from ..decks import preview_local_deck
 from ..decks import resolve_remote_name_conflict
@@ -61,6 +62,12 @@ _NOT_COMPARED = (
     "This spreadsheet was connected with another link before. What that one leads to could "
     "not be downloaded, so the add-on cannot compare the two ({}). Check below whether it "
     "goes on with the right deck, or paste the link again for another try."
+)
+_SAME_TITLE = "Another deck is already called '{}', so this one becomes '{}'."
+_OTHER_QUESTIONS = (
+    "The notes in '{}' have other questions, so this tab gets a deck of its own. If it is "
+    "the same tab as before, paste the link of the button 'Share' instead: then the add-on "
+    "goes on with that deck."
 )
 
 
@@ -557,27 +564,29 @@ class AddDeckDialog(QDialog):
             self.stats_layout.addWidget(card)
         self.stats_layout.addStretch()
 
-        self._show_deck_name()
+        self._show_deck_name(remote_deck)
         self.step2_group.setVisible(True)
         self._adjust_dialog_size()
 
-    def _show_deck_name(self) -> None:
-        local_name, exists = preview_local_deck(
-            mw.col, self._url(), self.title, self.remote_deck, self.other_tabs
-        )
-        remote_name = resolve_remote_name_conflict(self._url(), self.title)
-        has_conflict = remote_name != self.title and not exists
+    def _show_deck_name(self, remote_deck: RemoteDeck) -> None:
+        """Shows which deck the spreadsheet gets, and why it does not get another one."""
+        url, others = self._url(), self.other_tabs
+        name, exists = preview_local_deck(mw.col, url, self.title, remote_deck, others)
+        warnings = []
+        if not exists:
+            remote_name = resolve_remote_name_conflict(url, self.title)
+            if remote_name != self.title:
+                warnings.append(_SAME_TITLE.format(self.title, remote_name))
+            if other := deck_with_other_questions(mw.col, url, remote_deck, others):
+                warnings.append(_OTHER_QUESTIONS.format(other))
         self.name_label.setText(
             "Continues with your existing deck:"
             if exists
             else "Deck will be created as:"
         )
-        self.name_preview.setText(local_name)
-        self.conflict_warning.setText(
-            f"⚠️ Another deck is already called '{self.title}', so this one becomes "
-            f"'{remote_name}'."
-        )
-        self.conflict_warning.setVisible(has_conflict)
+        self.name_preview.setText(name)
+        self.conflict_warning.setText("\n\n".join(f"⚠️ {text}" for text in warnings))
+        self.conflict_warning.setVisible(bool(warnings))
 
     # -- adding ---------------------------------------------------------------
 

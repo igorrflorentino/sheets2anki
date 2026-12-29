@@ -175,9 +175,22 @@ class RemoteDeck:
         questions = {question for _, question in matches}
         return len(questions) >= 10 and 10 * sum(matches.values()) < len(matches)
 
-    def knows_any(self, notes: Iterable[tuple[str, ...]]) -> bool:
-        """Checks whether a row has the ID and the QUESTION of any of these notes."""
-        return any(self._matches(notes).values())
+    def has_other_questions(self, notes: Iterable[tuple[str, ...]]) -> bool:
+        """
+        Checks whether notes come from another tab, given their ID and QUESTION: fewer than
+        one of ten is in this one, and fewer than half of the questions have another ID now.
+        That is what the user would have done by numbering the rows again.
+        """
+        matches = self._matches(notes)
+        questions = {question for _, question in matches}
+        known = {text for texts in self._questions.values() for text in texts}
+        return 10 * sum(matches.values()) < len(matches) and (
+            2 * len(questions & known) < len(questions)
+        )
+
+    def known(self, notes: Iterable[tuple[str, ...]]) -> int:
+        """Counts the questions of these notes that are still in a row with the same ID."""
+        return sum(self._matches(notes).values())
 
     def renumbered(self, notes: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
         """

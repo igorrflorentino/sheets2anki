@@ -285,8 +285,12 @@ history:
   (`decks.tabs_in_doubt()`). If they have the same rows, they are the same tab, and it goes on
   with its deck. If not, it gets a deck of its own. But the user may have put another tab in
   front since then, or moved the rows to another one. So the questions of the notes count,
-  too (`decks._led_elsewhere()` and `decks._fits()`). If there is no reply for one of the two
-  tabs, only the questions tell, and the window says so.
+  too (`decks._led_elsewhere()` and `decks._fits()`). Notes that the user refused to delete,
+  or has moved out of the deck, may be from rows that were gone long before. So the others
+  tell first (`decks._evidence()`). If the tab has the same rows as the one in front, but the
+  notes have other questions, only the user knows whether it is the same tab, and the window
+  tells them what to do (`decks.deck_with_other_questions()`). If there is no reply for one of
+  the two tabs, only the questions tell, and the window says so.
 - **All computers use the same tab.** One of them may go on with a copy of the tab, while the
   link on another one names none. If that one still used the first tab, it would delete the
   notes for new rows of the copy. So if the link here names no tab, a sync uses the one that the
