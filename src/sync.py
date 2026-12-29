@@ -17,6 +17,7 @@ import traceback
 from collections.abc import Callable
 from collections.abc import Iterable
 from typing import Any
+from typing import NamedTuple
 
 from . import anki_ops
 from .ankiweb_sync import execute_ankiweb_sync_if_configured
@@ -46,6 +47,9 @@ from .decks import local_deck_ids
 from .decks import own_area
 from .image_processor import ImageProcessorError
 from .image_processor import process_images
+from .note_sync import OTHER_IDS
+from .note_sync import OTHER_QUESTIONS
+from .note_sync import OTHER_ROWS
 from .note_sync import NoteSync
 from .note_sync import disabled_students_hint
 from .note_types import update_existing_note_type_templates
@@ -71,6 +75,60 @@ from .ui.sync_summary_dialog import SyncSummaryDialog
 
 # Length of the progress bar for one deck, and for everything after the last one
 _BAR_PER_DECK = 100
+
+
+class _Question(NamedTuple):
+    """What the user is asked before many reviews may get lost."""
+
+    title: str
+    text: str  # with the ``count`` of the notes, and the name of the ``deck``
+    details: str
+    yes: str
+    no: str
+
+
+_ANOTHER_TAB = (
+    "The link of the button 'Share' always leads to the first tab. If you added this deck "
+    "with it, and another tab is the first one now, {}. Put the tabs back in order, and "
+    "synchronize again. Or disconnect this deck without deleting its local data, and add it "
+    "again with the link in the address bar of your browser while its tab is open."
+)
+_REPLACEMENTS = {
+    OTHER_IDS: _Question(
+        "Replace Questions?",
+        "The questions of {count} notes have other IDs in the spreadsheet of '{deck}' now."
+        "\n\nSynchronize anyway? Their review history stays with the former IDs. It goes to "
+        "other questions, or gets lost.",
+        "The ID tells which note belongs to a row, so it always has to stay with its "
+        "question. A new row needs an ID that no row had before, wherever you insert it."
+        "\n\nIf the rows were numbered again, or the column got another number format, keep "
+        "the notes. Give the rows their former IDs back, for example with the version "
+        "history in Google Sheets, and synchronize again.\n\n"
+        + _ANOTHER_TAB.format("keep the notes, too"),
+        "SYNCHRONIZE ANYWAY",
+        "KEEP NOTES",
+    ),
+    OTHER_QUESTIONS: _Question(
+        "Replace Questions?",
+        "Almost all questions of {count} notes are others in the spreadsheet of '{deck}' "
+        "now.\n\nReplace them? The notes keep the review history of the old questions.",
+        "This is right if you reworded, formatted or translated the questions.\n\n"
+        "If they are new questions, keep the notes. Give the new rows IDs that no row had "
+        "before, and synchronize again.\n\n"
+        + _ANOTHER_TAB.format("keep the notes, too"),
+        "REPLACE QUESTIONS",
+        "KEEP NOTES",
+    ),
+    OTHER_ROWS: _Question(
+        "Is This the Right Tab?",
+        "The spreadsheet has none of the {count} notes in '{deck}' any more. All of its "
+        "rows are new.\n\nSynchronize anyway?",
+        "This is right if you replaced all rows on purpose. You are asked about the old "
+        "notes in the next step.\n\n" + _ANOTHER_TAB.format("change nothing"),
+        "SYNCHRONIZE ANYWAY",
+        "CHANGE NOTHING",
+    ),
+}
 
 _is_running = False
 
@@ -448,47 +506,15 @@ class _SyncRun:
             destructive=True,
         )
 
-    def _confirm_replacement(
-        self, deck_name: str, count: int, have_other_ids: bool
-    ) -> bool:
-        if have_other_ids:
-            text = (
-                f"The questions of {count} notes in '{deck_name}' have other IDs in the "
-                f"spreadsheet now.\n\n"
-                f"Synchronize anyway? Their review history stays with the former IDs. It "
-                f"goes to other questions, or gets lost."
-            )
-            details = (
-                "The ID tells which note belongs to a row, so it always has to stay with "
-                "its question. A new row needs an ID that no row had before, wherever you "
-                "insert it.\n\n"
-                "If the rows were numbered again, or the column got another number "
-                "format, keep the notes. Give the rows their former IDs back, for example "
-                "with the version history in Google Sheets, and synchronize again."
-            )
-        else:
-            text = (
-                f"Almost all questions of the {count} notes in '{deck_name}' are others in "
-                f"the spreadsheet now.\n\n"
-                f"Replace them? The notes keep the review history of the old questions."
-            )
-            details = (
-                "This is right if you reworded, formatted or translated the questions.\n\n"
-                "If they are new questions, keep the notes. Give the new rows IDs that no "
-                "row had before, and synchronize again.\n\n"
-                "If another tab is the first one in the spreadsheet now, keep the notes, "
-                "too: the link of the button 'Share' always leads to the first tab. Put "
-                "the tabs back in order, and synchronize again. Or disconnect this deck "
-                "without deleting its local data, and add it again with the link in the "
-                "address bar of your browser while its tab is open."
-            )
+    def _confirm_replacement(self, deck_name: str, count: int, reason: str) -> bool:
+        question = _REPLACEMENTS[reason]
         return StyledMessageBox.question(
             self.dialog,
-            "Replace Questions?",
-            text,
-            detailed_text=details,
-            yes_text="SYNCHRONIZE ANYWAY" if have_other_ids else "REPLACE QUESTIONS",
-            no_text="KEEP NOTES",
+            question.title,
+            question.text.format(count=count, deck=deck_name),
+            detailed_text=question.details,
+            yes_text=question.yes,
+            no_text=question.no,
             destructive=True,
         )
 

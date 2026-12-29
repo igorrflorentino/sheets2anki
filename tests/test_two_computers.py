@@ -28,13 +28,17 @@ FIRST, SECOND = "Sheets2Anki::Biology", "Sheets2Anki::Biology_2"
 
 
 class Questions(list):
-    """What the add-on asked. The user says yes to everything, or no."""
+    """
+    What the add-on asked. The user says yes to everything, or no, or only no to the question
+    with the title ``refused``.
+    """
 
     reply = True
+    refused = None
 
     def ask(self, _parent, title, text, detailed_text="", **_):
         self.append(f"{title}\n{text}\n{detailed_text}")
-        return self.reply
+        return self.reply and title != self.refused
 
 
 @pytest.fixture(autouse=True)
@@ -250,17 +254,20 @@ class TestTheSameSpreadsheet:
 
         assert content() == before
 
-    def test_the_advice_if_the_notes_are_older(
-        self, col, use, publish, add_deck, content, asked
+    @pytest.mark.parametrize("change", ["kept", "moved"])
+    def test_the_advice_if_most_notes_are_older(
+        self, col, use, publish, add_deck, content, asked, change
     ):
-        """Like above, but the user has put most notes into a deck of their own before."""
-        # Regression: there, they are from rows that were gone, so nothing told which tab the
-        # deck belongs to. The user followed the advice, and all notes were made again.
+        """Like above, but the user has kept most notes, or has put them somewhere else."""
+        # Regression: these are from rows that were gone, so nothing told which tab the deck
+        # belongs to. The user followed the advice, and all notes were made again.
         old, new = rows("old", 30), {n: f"new {n}" for n in range(101, 113)}
         link = publish("S1", old)
         assert add_deck(link) == FIRST
         sync()
-        col.set_deck(col.find_cards(""), col.decks.id("Last year"))
+        if change == "moved":
+            col.set_deck(col.find_cards(""), col.decks.id("Last year"))
+        asked.refused = "Delete Notes?"
         publish("S1", new)
         assert sync() == {"created": 12}
         before = content()
@@ -269,13 +276,14 @@ class TestTheSameSpreadsheet:
         asked.reply = False
         assert sync() == {}
         assert "the button 'Share' always leads to the first tab" in asked.pop()
+        asked.clear()
 
         cm.disconnect_deck(link)
         assert add_deck(with_gid) == FIRST
         assert sync() == {"unchanged": 12}
 
         assert content() == before
-        assert not asked
+        assert len(asked) == (change == "kept")
 
     @pytest.mark.parametrize("name", ["A", "C"])
     def test_a_tab_in_front_of_the_first_one(
@@ -620,10 +628,11 @@ class TestKeptNotes:
         link = publish("S1", rows("old", 3))
         add_deck(link)
         sync()
-        asked.reply = False
+        asked.refused = "Delete Notes?"
         publish("S1", {n: f"new {n}" for n in range(11, 41)})
         assert sync() == {"created": 30}
         assert "no longer contains 3 of the 3 notes" in asked.pop()
+        assert "Is This the Right Tab?" in asked.pop()
         return link
 
     def test_the_other_computer_asks_too(self, use, add_deck, content, asked, link):

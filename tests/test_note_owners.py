@@ -49,7 +49,9 @@ class TestNotesOfTheUser:
         asked = []
 
         deck.sync(
-            ["9", "q", "a", "true", "Ana"], confirm_deletion=lambda *a: asked.append(a)
+            ["9", "q", "a", "true", "Ana"],
+            confirm_deletion=lambda *a: asked.append(a),
+            confirm_replacement=lambda *_: True,
         )
 
         assert asked == [("Sheets2Anki::Biology", 5, 5, [])]
@@ -645,7 +647,10 @@ class TestTheDeckOfLastYear:
         """The notes that are deleted now tell that last year's are not this year's."""
         this_year.sync(*self.NEW)
 
-        stats = this_year.sync(self.OLD[3], confirm_deletion=lambda *_: True)
+        yes = dict.fromkeys(
+            ("confirm_deletion", "confirm_replacement"), lambda *_: True
+        )
+        stats = this_year.sync(self.OLD[3], **yes)
 
         assert counts(stats) == {"created": 1, "deleted": 3}
 

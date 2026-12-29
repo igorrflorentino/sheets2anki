@@ -594,13 +594,29 @@ class TestOtherQuestions:
         report = syncDecks()
 
         [question] = asked
-        assert "Almost all questions of the 12 notes in 'Sheets2Anki::Bi" in question
+        assert "Almost all questions of 12 notes are others in the" in question
+        assert "another tab is the first one now, keep the notes, too" in question
         assert "[REPLACE QUESTIONS]" in question
         assert report.total_stats.updated == (12 if reply else 0)
         assert len(report.deck_results[0].stats.warnings) == (not reply)
         assert report.is_complete
         [history] = cm.get_global_student_config()["sync_history"].values()
         assert history["total_syncs"] == (2 if reply else 1)
+
+    @pytest.mark.parametrize("reply", [True, False])
+    def test_another_tab_with_other_ids(self, deck, publish, asked, reply):
+        publish("SHEET1", *[(str(n), f"new {n}", "a") for n in range(20, 32)])
+        asked.reply(reply, reply)
+
+        report = syncDecks()
+
+        assert len(asked) == (2 if reply else 1)
+        assert "Is This the Right Tab?" in asked[0]
+        assert "has none of the 12 notes in 'Sheets2Anki::Biology' any more" in asked[0]
+        assert "another tab is the first one now, change nothing" in asked[0]
+        assert "[SYNCHRONIZE ANYWAY]" in asked[0]
+        total = report.total_stats
+        assert (total.created, total.deleted) == ((12, 12) if reply else (0, 0))
 
     def test_the_rows_were_numbered_again(self, deck, publish, asked):
         publish("SHEET1", *[(str(n), f"q{n - 1}", "a") for n in range(13)])
@@ -609,7 +625,10 @@ class TestOtherQuestions:
         syncDecks()
 
         [question] = asked
-        assert "The questions of 12 notes in 'Sheets2Anki::Biology' have" in question
+        assert (
+            "12 notes have other IDs in the spreadsheet of 'Sheets2Anki::B" in question
+        )
+        assert "another tab is the first one now, keep the notes, too" in question
         assert "[SYNCHRONIZE ANYWAY]" in question
         assert [note["QUESTION"] for note in deck.notes().values()] == [
             f"q{n}" for n in range(12)
