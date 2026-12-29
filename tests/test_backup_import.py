@@ -7,9 +7,12 @@ another deck. Anki's importer leaves such notes alone (backup_import.py).
 
 import pytest
 
+from src import backup_decks
+from src import backup_import
 from src import backup_system as bs
 from tests.backups import ROW
 from tests.backups import ROW_2
+from tests.test_full_restore import move_to_filtered_deck
 
 pytestmark = pytest.mark.integration
 
@@ -214,6 +217,20 @@ class TestCards:
         bs.restore_backup(path)
 
         assert len(col.find_cards("deck:Exam")) == 2
+
+
+def test_what_a_package_has_of_a_note_that_stayed(col, deck, note_type, path):
+    """A filtered deck tells nothing about the spreadsheet of a note, but its home deck."""
+    note = deck.notes()["Ana_1"]
+    [card] = note.cards()
+    assert move_to_filtered_deck(col, f"nid:{note.id}") != card.did
+    backup_decks.export_decks(col, set(), path)
+    write(col, note, QUESTION="Other?")
+    col.set_deck(note.card_ids(), col.decks.id("Mine"))
+
+    imported = backup_import.import_next_to(col, str(path), True, set())
+
+    assert imported.twins[note.id][1:] == ({note_type.id}, card.did, ("Ana_1", "Q?"))
 
 
 class TestTexts:

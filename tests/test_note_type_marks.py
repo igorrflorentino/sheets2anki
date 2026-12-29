@@ -95,6 +95,15 @@ class TestReading:
         assert len({*marks.of_unknown([]).values()}) == 4
         assert add_type("S2#7") and len({*Marks(col).of_unknown([]).values()}) == 4
 
+    @pytest.mark.parametrize("made_for", ["S1#", "S1#7", "S1#8", "S2#7"])
+    def test_the_tab_of_a_mark(self, add_type, col, made_for):
+        """The gid is a part of the tab, also if there is none."""
+        note_type_id = add_type(made_for)
+        mark = read_marks(Marks(col).to_save())[str(note_type_id)]
+
+        tabs = ("S1#", "S1#7", "S1#8", "S2#", "S2#7", "S3#7")
+        assert [tab for tab in tabs if mark.is_of(tab)] == [made_for]
+
     @pytest.mark.parametrize(
         ("notes", "expected"),
         [

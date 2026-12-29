@@ -1779,9 +1779,9 @@ UNKNOWN, FOREIGN = made_card(None), made_card(None, is_foreign=True)
         # Only what was certain may be lost.
         (FIRST, PERHAPS_SECOND, False),
         (PERHAPS_FIRST, SECOND, True),
-        (FIRST, UNKNOWN, True),
         (UNKNOWN, SECOND, True),
         # The backup does not know the spreadsheet that the present one is from.
+        (FIRST, UNKNOWN, False),
         (FIRST, FOREIGN, False),
         (FOREIGN, SECOND, True),
         (FOREIGN, UNKNOWN, True),
@@ -1795,6 +1795,7 @@ def test_a_card_and_the_one_with_its_id(before, after, is_same):
 
 def test_a_note_that_is_also_in_the_backup():
     """Only the notes of spreadsheets that it does not know can be others."""
+    assert backup_decks._is_same(FIRST, UNKNOWN, {"another"})
     assert backup_decks._is_same(FIRST, FOREIGN, {"another"})
     assert backup_decks._is_same(FOREIGN, SECOND._replace(question="other"), set())
 
@@ -1827,10 +1828,10 @@ def test_cards_that_have_the_id_of_another_one():
 def test_whether_restored_cards_are_from_a_spreadsheet(rows, known, are_from_it):
     present = {made_card("S1#", question=number).row for number in known}
     plan = types.SimpleNamespace(rows={"S1#": present, "S2#": {FIRST.row}})
-    cards = [made_card(None, question=number) for number in rows]
+    found = {made_card(None, question=number).row for number in rows}
 
-    assert backup_decks._are_from(plan, "S1#", cards) == are_from_it
-    assert not backup_decks._are_from(plan, "S3#", cards)
+    assert backup_decks._are_from(plan, "S1#", found) == are_from_it
+    assert not backup_decks._are_from(plan, "S3#", found)
 
 
 def test_what_has_to_be_kept():
@@ -2302,10 +2303,20 @@ class TestCopyOfASpreadsheet:
     connected, it got the deck, with all notes.
     """
 
+    @pytest.fixture(params=["this version", "version 3.0.3"])
+    def path(self, request, col, deck, tmp_path):
+        """The backup from before that."""
+        path = tmp_path / "b.zip"
+        if request.param == "this version":
+            bs.create_backup(path, with_deck=True)
+        else:
+            deck.as_in_303()
+            old_backup(col, path)
+        return path
+
     @pytest.fixture(params=["Sheets2Anki::Biology", "Mine::Biology"])
-    def copy(self, request, col, deck, connect, remote_deck, study, tmp_path):
+    def copy(self, request, col, deck, path, connect, remote_deck, study):
         """It has one row more."""
-        bs.create_backup(tmp_path / "b.zip", with_deck=True)
         deck.forget()
         copy = connect("COPY", content=remote_deck(ROW, ROW_2, ROW_3))
         assert copy.sync(ROW, ROW_2, ROW_3).unchanged == 2
@@ -2314,12 +2325,12 @@ class TestCopyOfASpreadsheet:
         col.decks.rename(copy.deck_id, request.param)
         return copy
 
-    def test_restoring_the_settings(self, col, deck, copy, remote_deck, tmp_path):
+    def test_restoring_the_settings(self, col, deck, copy, remote_deck, path):
         # Regression: both had this deck. The next synchronization of the older one deleted
         # the note of row 3.
         before, deck_id = state(col), copy.deck_id
 
-        bs.restore_settings(tmp_path / "b.zip")
+        bs.restore_settings(path)
 
         assert decks.local_deck_ids(col) == {copy.key: deck_id}
         assert deck.info["note_types"] == {}  # Those in the backup belong to the copy.
@@ -2331,7 +2342,7 @@ class TestCopyOfASpreadsheet:
         assert state(col)[:3] == before
 
     @pytest.mark.parametrize("since_then", ["", "older", "another note type"])
-    def test_a_full_restore(self, col, deck, copy, tmp_path, since_then):
+    def test_a_full_restore(self, col, deck, copy, path, since_then):
         """The copy is not in the backup, so it keeps its notes. The other one gets its own."""
         rows = [ROW, ROW_2, ROW_3]
         if since_then == "older":  # than those in the backup, which Anki prefers then
@@ -2342,7 +2353,7 @@ class TestCopyOfASpreadsheet:
         before, name = state(col), deck_name(col, copy)
         has_its_name = name == "Sheets2Anki::Biology"
 
-        restored = bs.restore_backup(tmp_path / "b.zip")
+        restored = bs.restore_backup(path)
 
         assert restored.kept_cards == (3 if has_its_name else 0)
         assert deck_name(col, deck) == "Sheets2Anki::Biology"
@@ -2412,6 +2423,25 @@ class TestOnlyTheMarksTell:
         assert (restored.kept_cards, restored.deleted_cards) == (1, 0)
         stayed = {note.id: since[note.id] for note in (new, moved)}
         assert {row[0]: row for row in state(col)} == {**before, **stayed}
+
+    def test_a_note_of_another_one_is_in_its_deck(
+        self, col, deck, copy, connect, remote_deck, tmp_path
+    ):
+        """The user moved it there. Only its mark tells whose it is, not its question."""
+        [card] = copy(ROW, ROW_2)["Ana_1"].cards()
+        moved = deck.notes()["Ana_1"]
+        col.set_deck(moved.card_ids(), card.did)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before = state(col)
+        again = connect("COPY", "Biology 2026", content=remote_deck(ROW, ROW_2))
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert state(col) == before
+        assert str(moved.mid) not in again.info["note_types"]
+        for connected in (deck, again):
+            assert connected.sync(ROW, ROW_2).unchanged == 2
 
     def test_a_deck_somewhere_else(self, col, deck, copy, tmp_path):
         """A backup is only about the decks that the settings know, and the root deck."""

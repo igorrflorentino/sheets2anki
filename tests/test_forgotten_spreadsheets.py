@@ -19,12 +19,14 @@ from src import naming
 from tests.backups import deck_name
 from tests.backups import old_backup
 from tests.conftest import ConnectedDeck
+from tests.test_backup_import import NoteType
 
 pytestmark = pytest.mark.integration
 
 DECK = "Sheets2Anki::Biology"
 FIRST = [(str(i), f"First {i}?", "A", "true", "Ana") for i in range(1, 6)]
 SECOND = [(str(i), f"Second {i}?", "B", "true", "Ana") for i in range(3, 8)]
+CORRECTED = [(i, f"{question} Really?", *others) for i, question, *others in FIRST]
 
 
 def notes_in(col, deck=DECK):
@@ -141,6 +143,19 @@ class TestForgottenSpreadsheet:
         assert notes_in(col) == studied(FIRST, 1)
         assert notes_in(col, f"{DECK}_2") == studied(rows, 2)
 
+    def test_a_restored_note_was_moved(self, col, history, backup):
+        path = getattr(history, backup)
+        bs.restore_backup(path)
+        [note_id] = col.find_notes('"QUESTION:First 3?"')
+        col.set_deck(col.get_note(note_id).card_ids(), col.decks.id("Mine"))
+
+        assert bs.restore_backup(path).kept_cards == 5
+
+        # Regression: it came back next to the moved one.
+        assert notes_in(col, "Mine") == studied(FIRST[2:3], 1)
+        assert notes_in(col) == studied(FIRST[:2] + FIRST[3:], 1)
+        assert notes_in(col, f"{DECK}_2") == studied(SECOND, 2)
+
     def test_the_second_one_is_somewhere_else(self, col, history, backup):
         """Then the backup is not about it."""
         col.decks.rename(history.second.deck_id, "Mine")
@@ -214,6 +229,23 @@ class TestForgottenSpreadsheet:
 
         assert history.second.sync(*SECOND).deleted == 0
         assert {*present} <= {*notes_in(col, "Sheets2Anki")}
+
+
+def test_a_later_backup_has_others_with_the_same_guids(col, history, study, tmp_path):
+    """If the notes were overwritten, it has those of the second one instead."""
+    bs.create_backup(tmp_path / "since.zip", with_deck=True)
+    for note in history.second.notes().values():
+        study(note, reviews=9)
+    assert bs.restore_backup(history.after).kept_cards == 5
+    [note_id] = col.find_notes('"QUESTION:First 3?"')
+    col.set_deck(col.get_note(note_id).card_ids(), col.decks.id("Mine"))
+
+    bs.restore_backup(tmp_path / "since.zip")
+
+    assert notes_in(col, "Mine") == studied(FIRST[2:3], 1)
+    everywhere = sorted(notes_in(col, "Sheets2Anki"))
+    assert everywhere == studied(FIRST[:2] + FIRST[3:], 1) + studied(SECOND, 2)
+    assert history.second.sync(*SECOND).unchanged == 5
 
 
 @pytest.mark.parametrize("is_synchronized", [False, True])
@@ -941,10 +973,268 @@ class TestACopyOfIt:
         assert copy.sync(*FIRST).unchanged == 5
 
 
+class TestConnectedAgainSince:
+    """
+    The first spreadsheet is connected now, but not in the backup, which has its notes. It
+    was only connected on another computer then, or version 3.0.3 had forgotten it.
+    """
+
+    KNOWN_BY = pytest.mark.parametrize(
+        ("has_marks", "corrected"),
+        # With marks, or because at least half of the questions are the same
+        [(True, 0), (True, 2), (True, 5), (False, 0), (False, 2)],
+    )
+
+    @pytest.fixture
+    def path(self, col, sheet, tmp_path, has_marks):
+        path = tmp_path / "b.zip"
+        if has_marks:
+            cm.forget_deck(cm.disconnect_deck(sheet.url))
+            bs.create_backup(path, with_deck=True)
+        else:
+            sheet.forget()
+            old_backup(col, path)
+        return path
+
+    @pytest.fixture
+    def rows(self, corrected):
+        """What is in the spreadsheet now."""
+        return CORRECTED[:corrected] + FIRST[corrected:]
+
+    @pytest.fixture
+    def again(self, path, rows, connect, study):
+        """Since then, some questions were corrected, and each card was reviewed twice."""
+        again = connect("SHEET1")
+        assert again.sync(*FIRST).unchanged == 5
+        assert again.sync(*rows).created == 0
+        for note in again.notes().values():
+            study(note, reviews=2)
+        assert len(again.notes()) == 5
+        return again
+
+    @KNOWN_BY
+    def test_nothing_else(self, col, path, rows, again):
+        restored = bs.restore_backup(path)
+
+        # Regression: after all questions were corrected, the restored notes seemed to be
+        # those of another spreadsheet, although they had marks. So there were two of each.
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert notes_in(col) == studied(FIRST, 1)
+        assert again.sync(*rows).created == 0
+        assert notes_in(col) == sorted(studied(rows, 1))
+
+    @pytest.mark.parametrize("key", ["Ana_1", "Ana_5"])
+    @KNOWN_BY
+    def test_a_note_was_moved(self, col, path, rows, again, key):
+        moved = again.notes()[key]
+        col.set_deck(moved.card_ids(), col.decks.id("Mine"))
+
+        restored = bs.restore_backup(path)
+
+        # Regression: it came back next to the moved one.
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert notes_in(col, "Mine") == [(moved["QUESTION"], 2)]
+        assert notes_in(col) == [i for i in studied(FIRST, 1) if key[-1] not in i[0]]
+        assert again.sync(*rows).created == 0
+
+    @KNOWN_BY
+    def test_a_card_type_was_added(self, col, path, rows, again):
+        """So all notes stay, and their other cards come back."""
+        note_type = NoteType(col, again.notes()["Ana_1"].mid)
+        note_type.add_card_type("Mine")
+
+        restored = bs.restore_backup(path)
+
+        # Regression: all came back next to them.
+        assert (restored.kept_cards, restored.deleted_cards) == (5, 0)
+        assert notes_in(col) == studied(FIRST, 1)
+        assert again.sync(*rows).created == 0
+
+    @pytest.mark.parametrize(("has_marks", "corrected"), [(False, 3)])
+    @pytest.mark.parametrize("are_moved", [False, True])
+    def test_nothing_tells_whose_they_are(
+        self, col, path, rows, again, study, are_moved
+    ):
+        """
+        Those with other questions may be another spreadsheet's. So both stay. Rows that
+        were added since are no proof, although their notes have the same note type.
+        """
+        rows = [
+            *rows,
+            *([str(i), f"New {i}?", "A!", "true", "Ana"] for i in range(6, 9)),
+        ]
+        assert again.sync(*rows).created == 3
+        for note in again.notes().values():
+            study(note, reviews=2)
+            if are_moved:
+                col.set_deck(note.card_ids(), col.decks.id("Mine"))
+
+        restored = bs.restore_backup(path)
+
+        assert restored.deleted_cards == 0
+        if are_moved:
+            assert notes_in(col, "Mine") == sorted(studied(rows, 2))
+            assert notes_in(col) == studied(FIRST[:3], 1)
+        else:
+            assert restored.kept_cards == 6
+            others = sorted(studied(rows[:3] + rows[5:], 2))
+            assert notes_in(col, again.info["local_deck_name"]) == others
+            assert notes_in(col) == studied(FIRST, 1)
+        assert again.sync(*rows).unchanged == 8
+        assert len(col.find_notes("")) == 11
+
+    @pytest.mark.parametrize(("has_marks", "corrected"), [(False, 3)])
+    def test_the_others_tell_whose_they_are(self, col, path, rows, again):
+        """The user moved those with other questions, and all that come back are the same."""
+        moved = [again.notes()[f"Ana_{number}"] for number in range(1, 4)]
+        for note in moved:
+            col.set_deck(note.card_ids(), col.decks.id("Mine"))
+
+        restored = bs.restore_backup(path)
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert notes_in(col, "Mine") == sorted(studied(CORRECTED[:3], 2))
+        assert notes_in(col) == studied(FIRST[3:], 1)
+        assert again.sync(*rows).unchanged == 5
+
+
+class TestTheNoteTypeOfAnotherOne:
+    """
+    The user keeps the notes of the first spreadsheet under another name. Version 3.0.3 gave
+    those of the second one, which has the same title, the same note type. The first one was
+    only connected again after the backup. A synchronization has given its notes a note type
+    of their own since.
+    """
+
+    LAST_YEAR = "Sheets2Anki::Last year"
+
+    @pytest.fixture(params=["version 3.0.3", "is registered", "this version"])
+    def second(self, request, col, sheet, connect, study, use_note_type, tmp_path):
+        """
+        Version 3.0.3 only registered the note type for the second one if the user had moved
+        a card of the first one directly into its local deck.
+        """
+        [note_type_id] = sheet.info["note_types"]
+        col.decks.rename(sheet.deck_id, self.LAST_YEAR)
+        sheet.forget()
+        second = connect("SHEET2")
+        second.sync(*SECOND)
+        use_note_type(int(note_type_id), *second.notes().values())
+        for note in second.notes().values():
+            study(note, reviews=2)
+        second.as_in_303(note_types={})
+        if request.param == "is registered":
+            register(second, note_type_id)
+        if request.param != "this version":
+            old_backup(col, tmp_path / "b.zip")
+        assert second.sync(*SECOND).unchanged == 5
+        # Now, the settings know that the others are not from this one.
+        assert len(cm.unclear_notes(second.info)) == 5
+        if request.param == "this version":
+            bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        return second
+
+    @pytest.fixture(params=[0, 2])
+    def rows(self, request):
+        return CORRECTED[: request.param] + FIRST[request.param :]
+
+    @pytest.fixture
+    def first(self, col, second, rows, connect, remote_deck, study):
+        first = connect("SHEET1", content=remote_deck(*FIRST))
+        assert deck_name(col, first) == self.LAST_YEAR
+        assert first.sync(*FIRST).created == 0
+        assert first.sync(*rows).created == 0
+        for note in first.notes().values():
+            study(note, reviews=9)
+        own = {note.mid for note in first.notes().values()}
+        assert own.isdisjoint(note.mid for note in second.notes().values())
+        # So there is no reason for the second one to remember them any longer.
+        assert second.sync(*SECOND).unchanged == 5
+        assert not cm.unclear_notes(second.info)
+        return first
+
+    def test_nothing_else(self, col, first, second, rows, tmp_path):
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: the restored notes seemed to be those of the second one. So the
+        # present ones stayed next to them.
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert notes_in(col, self.LAST_YEAR) == studied(FIRST, 1)
+        assert first.sync(*rows).created == 0
+        # Both have the same note type again. But each only changes its own notes.
+        assert first.sync(*rows[1:]).deleted == 1
+        assert second.sync(*SECOND).unchanged == 5
+        assert second.sync(*SECOND[1:]).deleted == 1
+        assert notes_in(col, self.LAST_YEAR) == sorted(studied(rows[1:], 1))
+        assert notes_in(col) == studied(SECOND[1:], 2)
+
+    def test_a_note_was_moved(self, col, first, rows, tmp_path):
+        col.set_deck(first.notes()["Ana_3"].card_ids(), col.decks.id("Mine"))
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert notes_in(col, "Mine") == studied(FIRST[2:3], 9)
+        assert notes_in(col, self.LAST_YEAR) == studied(FIRST[:2] + FIRST[3:], 1)
+        assert first.sync(*rows).created == 0
+
+    @pytest.mark.parametrize("rows", [3], indirect=True)
+    def test_nothing_tells_whose_they_are(self, col, first, second, rows, tmp_path):
+        """They have the note type of the second one, and most questions are others."""
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: if the backup had been made by this version, the present ones were
+        # gone, and the next synchronization created them again.
+        assert (restored.kept_cards, restored.deleted_cards) == (5, 0)
+        both = sorted(studied(FIRST, 1) + studied(rows, 9))
+        decks = {self.LAST_YEAR, first.info["local_deck_name"]}
+        assert sorted(note for name in decks for note in notes_in(col, name)) == both
+        assert first.sync(*rows).unchanged == 5
+        assert second.sync(*SECOND).unchanged == 5
+        assert sorted(note for name in decks for note in notes_in(col, name)) == both
+
+    @pytest.mark.parametrize("rows", [4], indirect=True)
+    @pytest.mark.parametrize("key", ["Ana_1", "Ana_5"])
+    def test_a_note_was_moved_from_these(self, col, first, rows, key, tmp_path):
+        """If its question is the same, there is one of it. If not, there are two."""
+        moved = first.notes()[key]
+        col.set_deck(moved.card_ids(), col.decks.id("Mine"))
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert notes_in(col, "Mine") == [(moved["QUESTION"], 9)]
+        assert first.sync(*rows).unchanged == 5
+        assert len(col.find_notes("First")) == (10 if key == "Ana_1" else 9)
+
+    def test_its_deck_was_renamed_since(self, request, col, first, rows, tmp_path):
+        """So the restored notes have a deck of their own, and those of today stay."""
+        col.set_deck(first.notes()["Ana_3"].card_ids(), col.decks.id("Mine"))
+        col.decks.rename(first.deck_id, "Sheets2Anki::Older")
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert notes_in(col, "Mine") == studied(FIRST[2:3], 9)
+        assert notes_in(col, "Sheets2Anki::Older") == studied(rows[:2] + rows[3:], 9)
+        # The moved one does not come back, unless the backup says that it is from the
+        # second one.
+        is_registered = "is registered" in request.node.name
+        restored = FIRST if is_registered else FIRST[:2] + FIRST[3:]
+        assert notes_in(col, self.LAST_YEAR) == studied(restored, 1)
+        assert first.sync(*rows).unchanged == 5
+
+    def test_a_card_type_was_added(self, col, first, rows, tmp_path):
+        """So they stay as they are."""
+        NoteType(col, first.notes()["Ana_1"].mid).add_card_type("Mine")
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (10, 0)
+        assert notes_in(col, self.LAST_YEAR) == sorted(studied(rows, 9))
+        assert first.sync(*rows).unchanged == 5
+
+
 class TestTheirOwnNotes:
     """Version 3.0.3 also lost track of the note types of connected spreadsheets."""
-
-    CORRECTED = [(i, f"{q} Really?", *others) for i, q, *others in FIRST]
 
     @pytest.fixture
     def path(self, col, sheet, tmp_path):
@@ -962,7 +1252,7 @@ class TestTheirOwnNotes:
         return len(cm.foreign_notes(sheet.info))
 
     def test_some_questions_were_corrected_since(self, col, sheet, path):
-        rows = self.CORRECTED[:2] + FIRST[2:]
+        rows = CORRECTED[:2] + FIRST[2:]
         sheet.sync(*rows)
 
         assert self.restore(sheet, path) == 0
@@ -986,11 +1276,26 @@ class TestTheirOwnNotes:
         sheet.as_in_303(note_types={})
         old_backup(col, tmp_path / "b.zip")
         register(sheet, note_type_id)
-        sheet.sync(*self.CORRECTED[:corrected], *FIRST[corrected:count])
+        sheet.sync(*CORRECTED[:corrected], *FIRST[corrected:count])
 
         foreign = self.restore(sheet, tmp_path / "b.zip")
 
-        assert foreign == (0 if is_same else count)
+        # In any case, those that did not change are its own.
+        assert foreign == (0 if is_same else corrected)
+
+    def test_another_backup_tells_whose_they_are(self, col, sheet, path, tmp_path):
+        """What the user moved in between does not come back."""
+        old_backup(col, tmp_path / "other.zip")
+        sheet.sync(*CORRECTED[:3], *FIRST[3:])
+        assert self.restore(sheet, path) == 3
+        [note_id] = col.find_notes('"QUESTION:First 1?"')
+        assert note_id in cm.foreign_notes(sheet.info)
+        col.set_deck(col.get_note(note_id).card_ids(), col.decks.id("Mine"))
+
+        bs.restore_backup(tmp_path / "other.zip")
+
+        assert notes_in(col, "Mine") == studied(FIRST[:1], 1)
+        assert notes_in(col) == studied(FIRST[1:], 1)
 
     @pytest.mark.parametrize("are_left", [False, True])
     def test_the_deck_was_deleted_since(self, col, sheet, path, are_left):
@@ -1002,7 +1307,7 @@ class TestTheirOwnNotes:
         if are_left:
             col.set_deck(notes.pop("Ana_5").card_ids(), col.decks.id("Mine"))
         col.decks.remove([sheet.deck_id])
-        rows = self.CORRECTED[:2] + FIRST[2:]
+        rows = CORRECTED[:2] + FIRST[2:]
 
         assert self.restore(sheet, path) == len(notes)
 

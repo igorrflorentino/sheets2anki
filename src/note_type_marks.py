@@ -58,6 +58,11 @@ class Mark(NamedTuple):
         """The student and the kind of cards."""
         return self.student, self.kind
 
+    def is_of(self, tab: str) -> bool:
+        """Checks whether the note type was made for this tab (see ``Marks``)."""
+        spreadsheet, _, gid = tab.partition("#")
+        return (self.spreadsheet, self.gid) == (_hidden(spreadsheet), gid)
+
 
 def _read(stored: Any) -> Mark | None:
     """Returns a mark that was stored as a dictionary, or None if it is not a usable one."""

@@ -486,6 +486,12 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   gave those of a disconnected spreadsheet to the next one with the same title. If all notes
   they have are marked for another spreadsheet, or were created since the backup, the restore
   leaves it to the next sync to find out whose they are, by their questions (`later_notes.py`).
+- The backup may have notes of a spreadsheet that its settings do not know: it was only
+  connected on another computer then, or version 3.0.3 had forgotten it. If it is connected now,
+  there has to be a proof that these notes are the present ones: a mark in the backup, or the
+  questions, if at least half of them are the same. Otherwise, all notes whose questions are
+  others now exist twice, and the next sync goes on with the present ones
+  (`backup_decks._same_in_backup()`).
 - A spreadsheet is connected with the link it had then. If that names another tab than the
   one before, the user is told. But if its deck went on with another tab since the backup, such
   as a copy, the spreadsheet keeps the present link (`backup_settings.with_present_tabs()`): the

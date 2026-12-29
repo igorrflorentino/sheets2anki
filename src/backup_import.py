@@ -17,7 +17,10 @@ from typing import Any
 from typing import NamedTuple
 
 from . import anki_ops
+from .remote_deck import comparable
 from .templates_and_definitions import NOTE_FIELDS
+from .templates_and_definitions import identifier
+from .templates_and_definitions import question
 
 # What the notes that exist have at the end of their guids meanwhile. Their ids are negative.
 _ASIDE = " aside"
@@ -39,10 +42,20 @@ class ImportFailed(BackupError):
         )
 
 
+class Twin(NamedTuple):
+    """What a package has of a note that existed before the import."""
+
+    note_id: int
+    note_type_ids: set[int]  # its id, and the one in the package if that is another
+    deck_id: int  # of its first card
+    row: tuple[str, str]  # the key and the question, as ``comparable`` returns it
+
+
 class Imported(NamedTuple):
     """The notes in a package, after it was imported."""
 
     notes: set[int]  # All of them, also those that existed before
+    twins: dict[int, Twin]  # of those that existed before
     restored: set[int]  # Those that have the content they have in the package
     incomplete: set[int]  # Those in the collection that had already lacked some cards
 
@@ -85,6 +98,7 @@ def import_next_to(
         if guid + _ASIDE in present
     }
     _give_present_note_types(col, twins)
+    in_package = _read_twins(col, twins)
     # Its question, or the user, may have given a note another type since. Then it stays as
     # it is.
     types = dict(col.db.all("select id, mid from notes"))
@@ -102,7 +116,8 @@ def import_next_to(
     guids = col.db.all("select id, guid from notes")
     notes = {note_id for note_id, guid in guids if guid in imported}
     stayed, united = ({-i for i in found.values()} for found in (twins, same))
-    return Imported(notes, (notes - stayed) | (united & replaced), incomplete)
+    restored = (notes - stayed) | (united & replaced)
+    return Imported(notes, in_package, restored, incomplete)
 
 
 def _import_package(col: Any, path: str, merge_note_types: bool) -> None:
@@ -151,7 +166,7 @@ class _NoteTypes:
             i: [] if note_type["type"] else [t["name"] for t in note_type["tmpls"]]
             for i, note_type in note_types.items()
         }
-        self._originals = {
+        self.originals = {
             i: {i, note_type.get("originalId")} - {None}
             for i, note_type in note_types.items()
         }
@@ -171,7 +186,7 @@ class _NoteTypes:
         Checks whether Anki added one of these note types with the notes of the other one,
         because it was not allowed to merge the two.
         """
-        return not self._originals[first].isdisjoint(self._originals[second])
+        return not self.originals[first].isdisjoint(self.originals[second])
 
 
 def _give_present_note_types(col: Any, twins: dict[int, int]) -> None:
@@ -205,6 +220,28 @@ def _give_present_note_types(col: Any, twins: dict[int, int]) -> None:
         change = "update notes set mid = ?, flds = ? where id = ?"
         col.db.execute(change, now, content, restored)
         col.db.executemany("update cards set ord = ? where id = ?", numbers)
+
+
+def _read_twins(col: Any, twins: dict[int, int]) -> dict[int, Twin]:
+    """
+    Returns what the package has of the notes that existed before, by their own ids.
+
+    Args:
+        twins: See ``_give_present_note_types``.
+    """
+    note_types = _NoteTypes(col)
+    query = (
+        "select n.mid, n.flds, case c.odid when 0 then c.did else c.odid end"
+        " from notes n join cards c on c.nid = n.id where n.id = ? order by c.ord"
+    )
+    found = {}
+    for restored, note_id in twins.items():
+        note_type_id, content, deck_id = col.db.first(query, restored)
+        texts = _texts(note_types.fields[note_type_id], content)
+        row = texts.get(identifier, ""), comparable(texts.get(question, ""))
+        ids = note_types.originals[note_type_id]
+        found[-note_id] = Twin(restored, ids, deck_id, row)
+    return found
 
 
 def _unite_cards(col: Any, twins: dict[int, int]) -> None:
