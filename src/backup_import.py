@@ -144,9 +144,23 @@ def _own_note_types(col: Any) -> list[dict[str, Any]]:
     return [n for n in col.models.all() if int(n["id"]) not in of_add_on]
 
 
-def _names_of_parts(note_type: dict[str, Any]) -> list[list[str]]:
-    """Returns the names of the fields and of the card types of a note type."""
-    return [[part["name"] for part in note_type[key]] for key in ("flds", "tmpls")]
+def _is_same_part(part: dict[str, Any], other: dict[str, Any]) -> bool:
+    """
+    Checks whether Anki takes two fields, or two card types, for the same one. Those from
+    older versions have no id.
+    """
+    if part.get("id") and other.get("id"):
+        return bool(part["id"] == other["id"])
+    return bool(part["name"] == other["name"])
+
+
+def _has_same_parts(note_type: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Checks whether two versions of a note type have the same fields and card types."""
+    return all(
+        len(note_type[key]) == len(other[key])
+        and all(map(_is_same_part, note_type[key], other[key]))
+        for key in ("flds", "tmpls")
+    )
 
 
 def _keep_own_note_types(col: Any, note_types: list[dict[str, Any]]) -> None:
@@ -163,14 +177,15 @@ def _keep_own_note_types(col: Any, note_types: list[dict[str, Any]]) -> None:
     """
     models = col.models
     changed = [n for n in note_types if models.get(n["id"]) != n]
-    if any(_names_of_parts(models.get(n["id"])) != _names_of_parts(n) for n in changed):
+    if not all(_has_same_parts(models.get(n["id"]), n) for n in changed):
         raise ImportFailed("Some of your own note types would change.")
 
     def store(note_type: dict[str, Any], suffix: str = "") -> None:
         renamed = {**note_type, "name": note_type["name"] + suffix}
         models.update_dict(renamed, skip_checks=True)
 
-    # One that is new here may have the name of one of these now.
+    # One that is new here may have the name of one of these now. And if fields have other
+    # names there, Anki also changes these in the design, but not the second time.
     names = {n["name"].casefold() for n in changed}
     for note_type in changed:
         store(note_type, _ASIDE)

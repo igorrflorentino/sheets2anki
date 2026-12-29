@@ -492,7 +492,8 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
 - The note types of the user do not change. If they removed a field or a card type since the
   backup, Anki would put it back, for their notes in all decks. In this case, the restored notes
   get a second note type instead, whose name ends with "+". If the backup comes from another
-  computer, Anki may also take over the name and the design from there. This is undone.
+  computer, Anki may also take over the design from there, and the names of the note type, its
+  fields and its card types. This is undone.
 - Anki can only tell what is in a package by importing it. So a full restore imports it, looks
   for cards that would be lost, and starts again without touching those
   (`backup_decks.replace_decks()`).

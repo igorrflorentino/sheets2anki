@@ -420,9 +420,20 @@ class TestNoteTypes:
         assert names_of_note_types(col) == note_types | {"Basic (and reversed card)+"}
         assert deck.sync(ROW, ROW_2).unchanged == 2
 
-    @pytest.mark.parametrize("can_merge", [True, False])
+    @pytest.mark.parametrize(
+        ("can_merge", "is_renamed"), [(True, False), (True, True), (False, False)]
+    )
     def test_a_backup_that_comes_back_from_another_computer(
-        self, col, mw, own_type, add_basic, path, tmp_path, monkeypatch, can_merge
+        self,
+        col,
+        mw,
+        own_type,
+        add_basic,
+        path,
+        tmp_path,
+        monkeypatch,
+        can_merge,
+        is_renamed,
     ):
         """
         There, the user has note types of their own with the same names. So Anki had to
@@ -459,6 +470,11 @@ class TestNoteTypes:
             add(there, "three", "Sheets2Anki::Mine")
             changed = there.models.get(own_type.id)
             changed["css"], changed["tmpls"][1]["qfmt"] = "p {}", "{{Front}}{{Back}}"
+            if is_renamed:
+                # Regression: the backup could not be restored.
+                changed["tmpls"][0]["name"], changed["tmpls"][1]["name"] = "2", "1"
+                there.models.rename_field(changed, changed["flds"][0], "Before")
+                there.models.rename_field(changed, changed["flds"][1], "Front")
             there.models.update_dict(changed)
             there.db.execute("update notetypes set mtime_secs = mtime_secs + 100")
             bs.create_backup(path, with_deck=True)
