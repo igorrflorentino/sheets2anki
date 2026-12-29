@@ -1015,6 +1015,50 @@ class TestLocalDeck:
 
         assert found == (new_id, "Sheets2Anki::Biology", False)
 
+    @pytest.mark.parametrize("gid", [None, "7"])
+    @pytest.mark.parametrize("told_by", ["marks", "questions"])
+    def test_a_deck_that_another_computer_brought_back(
+        self, col, connect, remote_deck, gid, told_by
+    ):
+        """
+        It was deleted here, or a restore on the other computer gave it another id. It has
+        the name that the user gave it.
+        """
+        deck = connect(gid=gid)
+        deck.sync(ROW)
+        col.decks.rename(deck.deck_id, "Medicine::Bio")
+        deck_id = deck.deck_id
+        content = remote_deck(ROW)
+        if told_by == "marks":
+            content = None
+        else:
+            without_marks(col)
+        cm.update_deck_info(deck.key, local_deck_id=12345)
+
+        # Regression: only decks with the title of the spreadsheet were looked at. So it got
+        # a new one, and all notes were created again.
+        found = ensure_local_deck(col, deck.key, content)
+
+        assert found == (deck_id, "Medicine::Bio", False)
+
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Biology", "Medicine::Bio"])
+    def test_the_tab_that_is_followed(self, col, connect, remote_deck, name):
+        """
+        The link here names no tab, but the one on another computer does. All questions were
+        corrected there.
+        """
+        deck = connect("S1")
+        deck.sync(ROW)
+        [note_type_id] = map(int, deck.info["note_types"])
+        put_mark(col, note_type_id, "S1#7", "Ana", "Basic")
+        col.decks.rename(deck.deck_id, name)
+        deck_id = deck.deck_id
+        cm.update_deck_info(deck.key, followed_gid="7", local_deck_id=12345)
+
+        found = ensure_local_deck(col, deck.key, remote_deck(OTHER_ROW))
+
+        assert found == (deck_id, name, False)
+
     def test_the_name_a_deck_has_now(self, col, connect):
         deck = connect()
         col.decks.rename(deck.deck_id, "Renamed")

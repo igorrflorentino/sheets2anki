@@ -2,6 +2,7 @@
 
 import contextlib
 import dataclasses
+import itertools
 import json
 import types
 from pathlib import Path
@@ -17,6 +18,7 @@ from src import meta_store
 from src import naming
 from src.backup_system import BackupError
 from src.deck_options import apply_automatic_deck_options_system
+from src.note_type_marks import Marks
 from src.note_types import update_existing_note_type_templates
 from tests.backups import ROW
 from tests.backups import ROW_2
@@ -28,6 +30,7 @@ from tests.backups import edit_zip
 from tests.backups import old_backup
 from tests.backups import rows_in
 from tests.backups import state
+from tests.conftest import without_marks
 
 pytestmark = pytest.mark.integration
 
@@ -636,15 +639,16 @@ class TestFullRestore:
             write(path, data)
 
         monkeypatch.setattr(meta_store, "_write_atomic", limited_disk)
-        # The settings, their copy, the same with the name of the deck, ...
-        for possible in range(4):
+        with pytest.raises(cm.MetaStoreError, match="No space left"):
+            restore(path)
+        for possible in itertools.count():
             left = possible
-            with pytest.raises(cm.MetaStoreError, match="No space left"):
+            with contextlib.suppress(cm.MetaStoreError):
                 restore(path)
+                break
             assert (state(col), cm.get_meta()) == (before, meta)
 
-        left = 100
-        restore(path)
+        assert possible > 2  # The settings and their copy, more than once
         assert cm.get_meta() != meta
 
     @pytest.mark.parametrize("restore", [bs.restore_backup, bs.restore_settings])
@@ -1186,6 +1190,16 @@ class TestFullRestore:
         assert [row[:3] + row[5:8] for row in state(col)] == before
         assert cm.get_ai_assistance_config()["api_key"] == "old key"
         assert not (tmp_path / "addon" / "config.json").exists()
+
+    def test_note_types_without_a_mark(self, col, deck, add_basic, tmp_path):
+        """Only those of the add-on tell that their notes were restored."""
+        without_marks(col)
+        add_basic("Sheets2Anki::Mine")
+        old_backup(col, tmp_path / "old.zip")
+
+        bs.restore_backup(tmp_path / "old.zip")
+
+        assert Marks(col).restored == {int(i) for i in deck.info["note_types"]}
 
 
 class TestConnectedSince:
@@ -2091,12 +2105,14 @@ class TestNamesThatAreTaken:
         assert rows_in(col, inner) == ["Ana_1"]
         assert inner.sync(ROW).unchanged == 1
 
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Biology", "Sheets2Anki::biology"])
     def test_a_deck_the_spreadsheet_had_before(
-        self, col, deck, connect, remote_deck, add_basic, tmp_path
+        self, col, deck, connect, remote_deck, add_basic, tmp_path, name
     ):
         """It has another one now. The user has cards in both."""
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         before = deck.deck_id
+        col.decks.rename(before, name)
         other_row = ("1", "something else", "x", "true", "Ana")
         cm.disconnect_deck(deck.url)
         connect("OTHER", content=remote_deck(other_row)).sync(other_row)
@@ -2202,6 +2218,82 @@ class TestNamesThatAreTaken:
 
         assert [self.options(col, deck_id) for deck_id in ids] == before
         assert deck_name(col, deck) == "Uni::Medicine::Bio"
+
+
+class TestTheSameDeck:
+    """
+    The local deck of a spreadsheet keeps its id, by which the settings of other computers
+    know it. Everything else of it is as in the backup.
+    """
+
+    BIOLOGY = "Sheets2Anki::Biology"
+
+    @staticmethod
+    def options(col, deck):
+        return TestNamesThatAreTaken.options(col, deck.deck_id)
+
+    @staticmethod
+    def set_limit(col, name, limit):
+        """Gives a deck options and texts of its own, or without a limit those of a new one."""
+        if limit:
+            TestNamesThatAreTaken.use_own_options(col, name, limit)
+        else:
+            new = {"conf": 1, "desc": "", "newLimit": None}
+            col.decks.update_dict({**col.decks.by_name(name), **new})
+
+    @pytest.mark.parametrize("name", [BIOLOGY, "Sheets2Anki::Mine::Bio", "Medicine"])
+    @pytest.mark.parametrize("then, now", [(None, 7), (5, None), (5, 7)])
+    def test_its_options(self, col, deck, tmp_path, then, now, name):
+        self.set_limit(col, self.BIOLOGY, then)
+        before = self.options(col, deck)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        self.set_limit(col, self.BIOLOGY, now)
+        assert self.options(col, deck) != before
+        col.decks.rename(deck.deck_id, name)
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: it was another deck with the same name.
+        assert self.options(col, deck) == before
+        assert not col.decks.id_for_name("Sheets2Anki::Mine")
+
+    def test_one_that_was_empty(self, col, deck, connect, tmp_path):
+        """It is not in the package, so nothing tells what its options were."""
+        empty = connect("SHEET2", "Physics")
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        empty.sync(ROW)
+        self.set_limit(col, "Sheets2Anki::Physics", 7)
+        before = self.options(col, empty)
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert self.options(col, empty) == before
+        assert rows_in(col, empty) == []
+
+    @pytest.mark.parametrize("is_hidden", [False, True])
+    def test_whether_its_subdecks_are_hidden(self, col, deck, tmp_path, is_hidden):
+        """That is as it was before the restore."""
+        look = {"collapsed": is_hidden, "browserCollapsed": is_hidden}
+        there = dict.fromkeys(look, not is_hidden)
+        col.decks.update_dict({**col.decks.get(deck.deck_id), **there})
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        col.decks.update_dict({**col.decks.get(deck.deck_id), **look})
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert col.decks.get(deck.deck_id).items() >= look.items()
+
+    def test_the_one_in_use(self, col, deck, tmp_path):
+        """The spreadsheet had another one in between, which is left without cards."""
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        before, now = deck.deck_id, col.decks.id("Mine")
+        cm.link_local_deck(deck.key, now, "Mine")
+        assert cm.local_deck_candidates(deck.info) == [now, before]
+
+        bs.restore_backup(tmp_path / "b.zip")
+
+        assert (deck.deck_id, deck_name(col, deck)) == (now, self.BIOLOGY)
+        assert not anki_ops.get_deck(col, before)
 
 
 class TestCopyOfASpreadsheet:

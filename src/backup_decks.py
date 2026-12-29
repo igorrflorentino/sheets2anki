@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field
 from functools import partial
+from itertools import count
 from pathlib import Path
 from typing import Any
 from typing import NamedTuple
@@ -48,6 +49,7 @@ from .note_sync import FEW_NOTES
 from .note_sync import is_managed_tag
 from .note_type_marks import Mark
 from .note_type_marks import Marks
+from .note_type_marks import flag_restored
 from .note_type_marks import remove_later_marks
 from .note_type_marks import remove_wrong_marks
 from .note_types import added_card_types
@@ -62,6 +64,8 @@ from .templates_and_definitions import question
 
 # What Anki stores of a deck that does not belong to its options and texts
 _IDENTITY = ("id", "name", "mod", "usn")
+# Whether its subdecks are hidden in the list of decks, and in the Browser
+_LOOK = ("collapsed", "browserCollapsed")
 
 
 # =============================================================================
@@ -322,43 +326,84 @@ def _in_the_way(
     return [deck for deck in col.decks.all() if is_one(deck)]
 
 
-def _give_names_of_backup(
+def _decks_that_go_on(
     col: Any,
     names: dict[str, str],
     local_decks: dict[str, list[int]],
-    owned: Container[int],
-    others: Container[int],
-) -> list[_Displaced]:
+    doomed: Container[int],
+) -> dict[int, str]:
     """
-    Gives the local decks the names they have in the backup. Anki goes by the name, and puts
-    the cards into the deck that has it.
+    Returns the local decks that get the cards from the backup, with their names in it.
+
+    They keep their ids: that is how the settings of other computers with this collection
+    know them. If a tab has several, it is the one in use. But if another one has the right
+    name already, and stays in any case, that is where the user has cards of their own.
 
     Args:
-        names: These names, by tab.
-        local_decks: The decks of each tab.
-        owned: All decks that belong to a spreadsheet.
-        others: Decks that must not get cards from the backup, whatever their names are.
+        names, local_decks: See ``_Plan``.
+        doomed: The decks that would not stay.
+    """
+    found = {}
+    for tab, name in names.items():
+        decks = local_decks[tab]
+        staying = (
+            deck_id
+            for deck_id in decks
+            if deck_id not in doomed
+            and col.decks.name(deck_id).casefold() == name.casefold()
+        )
+        if decks:
+            found[next(staying, decks[0])] = name
+    return found
+
+
+def _make_room(
+    col: Any,
+    plan: "_Plan",
+    going_on: dict[int, str],
+    doomed: set[int],
+    keep_cards: set[int],
+) -> list[_Displaced]:
+    """
+    Removes the decks that are replaced, and gives those that go on the names they have in
+    the backup. Anki goes by the name, and puts the cards into the deck that has it.
+
+    Args:
+        going_on: See ``_decks_that_go_on``.
+        doomed: The decks to remove, unless they go on.
+        keep_cards: Cards that stay, and their decks with them.
 
     Returns:
-        These, and all others with such a name. For the time being, they have another one.
+        All others that have such a name. For the time being, they have another one.
     """
-    own: dict[int, str] = {}
-    for tab, name in names.items():
-        ids = [i for i in local_decks[tab] if anki_ops.own_deck(col, i)]
-        # If there are several, the one that is called so already
-        ids.sort(key=lambda i: col.decks.name(i).casefold() != name.casefold())
-        own.update(dict.fromkeys(ids[:1], name))
-    in_the_way = _in_the_way(col, names.values(), own, others)
-    now = {deck_id: col.decks.name(deck_id) for deck_id in own}
+    in_the_way = _in_the_way(col, plan.names.values(), going_on, plan.apart)
+    now = {deck_id: col.decks.name(deck_id) for deck_id in going_on}
     now |= {int(deck["id"]): deck["name"] for deck in in_the_way}
-    displaced = [_displaced(deck, now, owned) for deck in in_the_way]
-    # All of them first get names that nothing in the package has, ...
-    for number, deck_id in enumerate(now):
-        col.decks.rename(deck_id, f"{naming.ROOT_DECK} restore {number}")
-    # ... so that no name is taken. Anki creates missing parents, so they come first.
-    for deck_id in sorted(own, key=lambda deck_id: own[deck_id].count("::")):
-        col.decks.rename(deck_id, own[deck_id])
+    displaced = [_displaced(deck, now, plan.owned) for deck in in_the_way]
+    # All of them first get names that nothing in the package has, so that no name is taken.
+    # And Anki also removes everything below a deck.
+    numbers = count()
+    for deck_id in going_on:
+        col.decks.rename(deck_id, f"{naming.ROOT_DECK} restore {next(numbers)}")
+    anki_ops.remove_decks(col, doomed - going_on.keys(), keep_cards)
+    displaced = [d for d in displaced if anki_ops.get_deck(col, d.deck_id)]
+    for deck in displaced:
+        col.decks.rename(deck.deck_id, f"{naming.ROOT_DECK} restore {next(numbers)}")
+    # Anki creates missing parents, so they come first.
+    for deck_id, name in sorted(going_on.items(), key=lambda deck: deck[1].count("::")):
+        col.decks.rename(deck_id, name)
+        _reset(col, deck_id)
     return displaced
+
+
+def _reset(col: Any, deck_id: int) -> None:
+    """
+    Gives a deck the options and texts of a new one. If it exists, Anki only takes over
+    from a package what differs from these.
+    """
+    deck = col.decks.get(deck_id)
+    kept = {name: deck[name] for name in (*_IDENTITY, *_LOOK)}
+    col.decks.update_dict({**col.decks.new_deck_legacy(False), **kept})
 
 
 def _displaced(
@@ -367,7 +412,7 @@ def _displaced(
     """
     Args:
         names: The present names of all decks that get another one.
-        owned: See ``_give_names_of_backup``.
+        owned: See ``_Plan``.
     """
     by_name = {name.casefold(): deck_id for deck_id, name in names.items()}
     name, parent_id = deck["name"], None
@@ -381,7 +426,7 @@ def _displaced(
 
 def _give_names_back(col: Any, displaced: list[_Displaced]) -> None:
     """
-    Ends what ``_give_names_of_backup`` began.
+    Ends what ``_make_room`` began.
 
     If a name is taken, one of both decks gets a number: the restored one if the other is the
     user's own, and else the other one.
@@ -403,6 +448,11 @@ def _give_names_back(col: Any, displaced: list[_Displaced]) -> None:
         col.decks.rename(
             deck.deck_id, free_name(name) if restored and not deck.is_users else name
         )
+
+
+def _cards_below(col: Any, deck_id: int) -> list[int]:
+    """Returns the cards in a deck and its subdecks."""
+    return anki_ops.card_ids_in_decks(col, anki_ops.deck_tree_ids(col, deck_id))
 
 
 def _put_options_back(col: Any, decks: Iterable[dict[str, Any]]) -> None:
@@ -743,11 +793,12 @@ def _replace_everything(
     replaced = _notes_of(col, plan.cards)
     # Anki only restores the review history of a card that does not exist.
     col.remove_cards_and_orphaned_notes(list(plan.cards - kept.cards))
-    decks_of_others = plan.owned - plan.decks
-    anki_ops.remove_decks(col, set(_root_tree(col)) - decks_of_others, kept.cards)
-    displaced = _give_names_of_backup(
-        col, plan.names, plan.local_decks, plan.owned, plan.apart
+    doomed = set(_root_tree(col)) - (plan.owned - plan.decks)
+    going_on = _decks_that_go_on(
+        col, plan.names, plan.local_decks, anki_ops.empty_decks(col, doomed)
     )
+    before = [col.decks.get(deck_id) for deck_id in going_on]
+    displaced = _make_room(col, plan, going_on, doomed, kept.cards)
     others = set(col.db.list("select id from cards"))
     decks_before = {int(deck["id"]) for deck in col.decks.all()}
     imported = import_next_to(col, package, merge_note_types, replaced)
@@ -755,7 +806,9 @@ def _replace_everything(
     # Those that had no cards are not in the package, so they are created here.
     found = {tab: int(col.decks.id(name)) for tab, name in plan.names.items()}
     _give_names_back(col, displaced)
-    _put_options_back(col, plan.other_decks)
+    # Those without cards in the backup are not in the package, so it told nothing of them.
+    unknown = [d for d in before if others.issuperset(_cards_below(col, int(d["id"])))]
+    _put_options_back(col, [*plan.other_decks, *unknown])
     _look_for_same_tab(col, plan, found)
 
     stored = _with_added_note_types(col, plan.stored)
@@ -765,6 +818,7 @@ def _replace_everything(
     having = {i: [t for t in then if i in then[t]["note_types"]] for i in returned}
     remove_wrong_marks(col, having, known_tabs)
     restore_meta(settings_to_restore(plan.present, stored, with_decks=True))
+    flag_restored(col, map(int, returned.keys() & map(str, note_type_kinds(col))))
     _settle_notes(stored, returned)
     later_notes = LaterNotes(col, get_meta(), stored, plan.created)
     relink_local_decks(col, found, is_replaced=later_notes.have_replaced)
@@ -1138,7 +1192,7 @@ def replace_decks(
         stored: The settings in the backup, with the tabs of today (see
             ``backup_settings.with_present_tabs``). The present ones must know all of its
             decks (see ``backup_settings.learn_decks``).
-        known_tabs: Those in the backup, with the links of then, and in the settings before.
+        known_tabs: See ``remove_wrong_marks``.
         marks: What the note types were made for, by id (see ``note_type_marks``).
         created: When the backup was made.
         package: Path of the Anki package in the backup.

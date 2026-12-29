@@ -17,6 +17,8 @@ from src.decks import own_area
 from src.note_type_marks import Marks
 from src.sync import syncDecks
 from tests import tabs
+from tests.backups import old_backup
+from tests.conftest import without_marks
 from tests.tabs import rows
 from tests.tabs import sync
 
@@ -591,6 +593,103 @@ class TestKeptNotes:
         assert sync() == {"unchanged": 32}
 
 
+class TestARestoredBackup:
+    """
+    The user restores a complete backup on computer A. Its settings then know whose the
+    restored notes are, but those of computer B do not.
+    """
+
+    @pytest.fixture
+    def path(self, tmp_path):
+        return tmp_path / "backup.zip"
+
+    @pytest.mark.parametrize("is_synchronized", [False, True])
+    def test_a_copy_of_the_tab_went_on_since(
+        self, use, publish, add_deck, content, path, is_synchronized
+    ):
+        """Only computer B has connected the copy."""
+        add_deck(publish("S1", rows("q"), gid="0"))
+        assert sync() == {"created": 12}
+        content()
+        backup_system.create_backup(path, with_deck=True)
+        use("B")
+        assert add_deck(publish("S1", rows("q"), gid="7")) == FIRST
+        publish("S1", {**rows("q"), 1: "corrected 1", 13: "new 13"}, gid="7")
+        assert sync() == {"created": 1, "updated": 1, "unchanged": 11}
+        use("A")
+        if is_synchronized:
+            assert sync() == {"created": 12}
+
+        assert backup_system.restore_backup(path).kept_cards == 13
+
+        # Regression: the restored notes counted as those of the copy, too. So computer A
+        # deleted the one for its new row, and computer B created all of its notes again.
+        before = content()
+        assert len(before) == 25
+        for name in "ABAB":
+            use(name)
+            assert sync() == {"unchanged": 12 if name == "A" else 13}
+        assert content() == before
+
+    @pytest.fixture
+    def last_year(self, col, use, publish, connect, content, moved, path):
+        """
+        Version 3.0.3 forgot last year's spreadsheet, and deleted its notes. The one of this
+        year got its deck and its note type. That was so on both computers.
+        """
+        first = connect("OLD")
+        publish("OLD", rows("old", 8))
+        assert sync() == {"created": 8}
+        content()
+        # The ids are the time in milliseconds. What is restored later is not from today.
+        col.db.execute("update cards set id = id - 10000, nid = nid - 10000")
+        col.db.execute("update notes set id = id - 10000")
+        note_types = first.info["note_types"]
+        first.as_in_303()
+        old_backup(col, path)
+        cards = [first.notes()[f"Ana_{row}"].cards()[0].id for row in moved]
+        col.set_deck(cards, col.decks.id("Exam"))
+        col.remove_notes([note.id for note in first.notes().values()])
+        first.forget()
+
+        second = connect("NEW")
+        second.as_in_303(note_types=note_types)
+        settings = cm.get_meta()
+        publish("NEW", rows("new", 4))
+        assert sync() == {"created": 4}
+        without_marks(col)
+        for name in "BA":
+            use(name)
+            cm.save_meta(settings)
+            assert sync() == {"unchanged": 4}
+
+    # If the user had moved some of them, they stay, and the note type never got a mark.
+    @pytest.mark.parametrize("moved", [(), (5, 6, 7)])
+    def test_the_notes_of_last_year(
+        self, col, use, publish, content, path, last_year, moved
+    ):
+        assert bool(Marks(col).to_save()) == (not moved)
+        backup_system.restore_backup(path)
+        before = content()
+        assert len(before) == 12
+
+        # Regression: it looked as if the user had moved them out of the deck of this year.
+        # So they got the content of new rows with their numbers.
+        use("B")
+        publish("NEW", rows("new", 8))
+        assert sync() == {"created": 4, "unchanged": 4}
+
+        after = content()
+        assert after.items() >= before.items()
+        use("A")
+        changes = {"created": len(moved)} if moved else {}
+        assert sync() == {**changes, "unchanged": 16 - len(moved)}
+        assert content().items() >= after.items()
+        for name in "BA":
+            use(name)
+            assert sync() == {"unchanged": 8 if name == "B" else 16}
+
+
 class TestAnotherTab:
     """
     Two tabs of one spreadsheet are like two spreadsheets. But a link that names no tab may
@@ -808,6 +907,35 @@ class TestTheTabInUse:
                 assert sync() == {"unchanged": 12}
 
         assert content() == before
+        assert not asked
+
+    @pytest.mark.parametrize("gid", ["0", "7"])
+    @pytest.mark.parametrize("order", ["A", "BA"])
+    def test_a_backup_of_the_other_computer(
+        self, col, use, publish, connect, content, asked, tmp_path, gid, order
+    ):
+        """The link in the backup names the tab, which is the first one or a copy of it."""
+        connect("B", gid, rows("q"))
+        latest = {**rows("q"), 13: "new 13"}
+        publish("S1", latest, gid=gid)
+        assert sync() == {"created": 1, "unchanged": 12}
+        col.set_deck(col.find_cards("ID:Ana_1"), col.decks.id("Mine"))
+        before = content()
+        backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
+
+        use("A")
+        backup_system.restore_backup(tmp_path / "b.zip")
+        latest[1] = "corrected 1"
+        for link in (gid, None) if gid == "0" else (gid,):
+            publish("S1", latest, gid=link)
+
+        # Regression: the restore removed the marks. So computer A used the first tab, where
+        # the new row is missing, and created the note in the other deck again.
+        use(order[0])
+        assert sync() == {"updated": 1, "unchanged": 12}
+        use("A")
+        assert sync() == {"unchanged": 13}
+        assert content().keys() == before.keys()
         assert not asked
 
     def test_a_third_computer(self, publish, connect, asked):

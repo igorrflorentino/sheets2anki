@@ -96,6 +96,17 @@ def home_deck_id(card: Any) -> int:
     return int(card.odid or card.did)
 
 
+def empty_decks(col: Any, deck_ids: Iterable[int]) -> set[int]:
+    """
+    Returns those of these decks that have no cards, and nothing below them but others that
+    have none. Cards that only visit a filtered deck belong to the one they came from.
+    """
+    empty = set(deck_ids)
+    query = "select distinct case odid when 0 then did else odid end from cards"
+    empty -= set(_ids_from_cards(col, query + " where {}", empty))
+    return {did for did in empty if empty.issuperset(deck_tree_ids(col, did))}
+
+
 def remove_decks(
     col: Any, deck_ids: Iterable[Any], keep_cards: Iterable[int] = ()
 ) -> int:
@@ -116,11 +127,8 @@ def remove_decks(
     before = int(col.note_count())
     cards = set(card_ids_in_decks(col, doomed)) - set(keep_cards)
     col.remove_cards_and_orphaned_notes(list(cards))
-    query = "select distinct case odid when 0 then did else odid end from cards"
-    doomed -= set(_ids_from_cards(col, query + " where {}", doomed))
-    whole_trees = [did for did in doomed if doomed.issuperset(deck_tree_ids(col, did))]
-    if whole_trees:
-        col.decks.remove(whole_trees)
+    if empty := empty_decks(col, doomed):
+        col.decks.remove(list(empty))
     return before - int(col.note_count())
 
 

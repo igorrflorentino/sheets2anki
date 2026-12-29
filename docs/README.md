@@ -242,7 +242,9 @@ This is the most important rule of the code, because breaking it costs users the
 history:
 
 - **Notes are found by their note type and their `ID` field**, never by the names of decks
-  or note types. The ids of the note types are stored for each connected deck.
+  or note types. The ids of the note types are stored for each connected deck. The local deck
+  is found by its id, too. If there is none with that id, the notes in the others tell which
+  one it is (`decks.ensure_local_deck()`), before a new one is created.
 - **Notes of other note types are never changed or deleted.** They belong to the user, or to
   another spreadsheet. The same is true for notes the user made with a note type of the
   add-on: their ID does not start with the name of a student.
@@ -259,7 +261,10 @@ history:
   spreadsheet with the same title, such as the one of last year: older versions used the same
   note types for both. So they are left alone, unless one has the question of its row
   (`NoteSync._elsewhere()`). This is only examined once for each note type, and stored as
-  `unclear_notes`: all other notes stay ours, wherever the user moves them.
+  `unclear_notes`: all other notes stay ours, wherever the user moves them. But after a restore
+  on any computer, there may be more notes of another spreadsheet. The note type tells that (see
+  the marks below). If nothing was unclear before, it is examined again. Else its notes in the
+  decks of other spreadsheets only go on with a row that has their question.
 - **A row may move to another spreadsheet**, and the user may move its note along. So a row
   goes on with any note in its deck that has its ID and its question. But if the note type is
   marked for another spreadsheet, this only counts if the row has no note of its own: the
@@ -273,7 +278,8 @@ history:
   questions tell, and corrects the settings before each sync (`decks.apply_marks()`). A
   note type that version 3.0.3 made gets its mark after the first sync, if all of its notes
   are from the spreadsheet. Backups contain the marks, too: a mark that a note type only got
-  later says nothing about the notes that a restore brings back.
+  later says nothing about the notes that a restore brings back. So the restore removes it, and
+  leaves a sign for the other computers instead (`note_type_marks.flag_restored()`).
 - **A link may not name its tab.** Then it leads to the first one, maybe the same that another
   link names. When the user connects such a spreadsheet, both are downloaded
   (`decks.tabs_in_doubt()`). If they have the same rows, they are the same tab, and it goes on
@@ -471,12 +477,15 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   names first, and others with such a name get another one for the time being. After that, a
   name that two decks want stays with the deck of the user. If both belong to spreadsheets, the
   restored deck gets it.
+- The local decks keep their ids (`backup_decks._decks_that_go_on()`): that is how the settings
+  of other computers with the same collection know them. Their options and texts are those in the
+  backup.
 - Spreadsheets that were connected since then stay connected, also if only the settings are
   restored. No two of them ever share a deck.
 - What only the backup tells about a deck or a note type may not be true any more: version 3.0.3
   gave those of a disconnected spreadsheet to the next one with the same title. If all notes
-  they have were created since the backup, the restore leaves it to the next sync to find out
-  whose they are, by their questions (`later_notes.py`).
+  they have are marked for another spreadsheet, or were created since the backup, the restore
+  leaves it to the next sync to find out whose they are, by their questions (`later_notes.py`).
 - A spreadsheet is connected with the link it had then. If that names another tab than the
   one before, the user is told. But if its deck went on with another tab since the backup, such
   as a copy, the spreadsheet keeps the present link (`backup_settings.with_present_tabs()`): the

@@ -17,6 +17,7 @@ from src.naming import BASIC
 from src.naming import CLOZE
 from src.note_type_marks import Mark
 from src.note_type_marks import Marks
+from src.note_type_marks import flag_restored
 from src.note_type_marks import move_marks
 from src.note_type_marks import put_mark
 from src.note_type_marks import read_marks
@@ -413,6 +414,20 @@ class TestBackups:
         # Nobody has named the tab of this one.
         assert marks.of("S1#").keys() == {first}
 
+    @pytest.mark.usefixtures("no_one_way_sync")
+    def test_what_a_restore_leaves_behind(self, col, add_type):
+        """If a note type has no mark, other computers have to look at its notes again."""
+        marked, unmarked, other = add_type(), add_type(), add_type()
+        remove_later_marks(col, [unmarked, other], {})
+
+        flag_restored(col, [marked, unmarked])
+
+        assert Marks(col).restored == {unmarked}
+        assert Marks(col).of("S1#7").keys() == {marked}
+        put_mark(col, unmarked, "S1#7", "Ana", BASIC)
+        assert Marks(col).restored == set()
+        assert Marks(col).of("S1#7").keys() == {marked, unmarked}
+
 
 class TestSettings:
     """The marks correct what the settings know (see ``register_marked``)."""
@@ -530,6 +545,59 @@ class TestSettings:
 
         assert deck.info["unclear_notes"] == {note_type_id: [7]}
 
+    @pytest.mark.parametrize(
+        ("unclear", "tab", "is_examined"),
+        [
+            ([], None, False),
+            # Those that were unclear do not exist any more.
+            ([5], None, False),
+            # As long as one of them does, there is no mark that could be missing.
+            (["Ana_1", 5], None, True),
+            ([], "SHEET1#", True),
+            ([], "SHEET1#7", True),
+            ([], "SHEET2#", False),
+        ],
+    )
+    def test_a_mark_that_is_missing(self, col, connect, unclear, tab, is_examined):
+        """A restore on another computer has removed it. So its notes are examined again."""
+        deck = connect()
+        deck.sync(*self.ROWS)
+        note = deck.notes()["Ana_1"]
+        without_marks(col)
+        ids = [
+            note.id if unclear_id == "Ana_1" else unclear_id for unclear_id in unclear
+        ]
+        cm.update_deck_info(deck.key, unclear_notes={str(note.mid): ids})
+        if tab:
+            put_mark(col, note.mid, tab, "Ana", BASIC)
+
+        types = note_types.DeckNoteTypes(col, deck.url, [deck.deck_id])
+
+        assert types.unclear_notes == ({*ids} if is_examined else set())
+        # The note type of another spreadsheet is not looked at at all.
+        is_ours = tab != "SHEET2#"
+        assert types.unexamined == (
+            {note.mid} if is_ours and not is_examined else set()
+        )
+
+    def test_a_note_type_of_two_spreadsheets(self, col, connect):
+        """Its notes in other decks are not looked at. If only one has it, they are again."""
+        deck, other = connect("S1"), connect("S2")
+        deck.sync(*self.ROWS)
+        note = deck.notes()["Ana_1"]
+        without_marks(col)
+        cm.update_deck_info("S1", unclear_notes={str(note.mid): [note.id]})
+        cm.update_deck_info("S2", note_types=deck.info["note_types"])
+
+        types = note_types.DeckNoteTypes(col, deck.url, [deck.deck_id])
+        assert not types.unclear_notes | types.unexamined
+        types.save()
+
+        cm.update_deck_info("S2", note_types={})
+        types = note_types.DeckNoteTypes(col, deck.url, [deck.deck_id])
+        assert types.unexamined == {note.mid}
+        assert other.info["unclear_notes"] == {}
+
     def test_notes_that_may_be_of_another_one(self, col, connect):
         """Then the note type does not get a mark, because it would be wrong for these."""
         deck = connect("S1")
@@ -543,5 +611,11 @@ class TestSettings:
         assert not Marks(col).of("S1#")
 
         types.settle(note.id)
+        types.save()
         types.mark()
+        # Since the others were examined, a restore on another computer may have brought back
+        # more of them.
+        assert not Marks(col).of("S1#")
+
+        deck.sync(*self.ROWS)
         assert Marks(col).of("S1#").keys() == {note.mid}

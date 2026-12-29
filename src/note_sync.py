@@ -662,7 +662,9 @@ class NoteSync:
 
         The latter are what was there when the note types were examined, and did not come
         from this spreadsheet for certain. If the user keeps the deck of last year, most
-        notes in this deck have a counterpart there, which one that was moved has not.
+        notes in this deck have a counterpart there, which one that was moved has not. And
+        if a restore has brought back notes since then, they may be among those that are
+        where the add-on puts the notes of another spreadsheet.
         """
         types = self.note_types
         unexamined = types.unexamined
@@ -695,7 +697,14 @@ class NoteSync:
             {i: {note for note, mid in new.items() if mid == i} for i in unexamined}
         )
         unclear = types.unclear_notes
-        return {note.id for note in elsewhere} - unclear, doubtful & unclear
+        doubtful &= unclear
+        restored = types.restored - unexamined
+        doubtful |= {
+            note.id
+            for note in elsewhere
+            if note.mid in restored and self._is_in_place(note.id)
+        }
+        return {note.id for note in elsewhere} - unclear - doubtful, doubtful
 
     def _ours_among(self, notes: Mapping[int, int]) -> set[int]:
         """

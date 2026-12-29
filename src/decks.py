@@ -247,6 +247,17 @@ def _claimed_deck_ids(col: Any, deck_key: str) -> set[int]:
     return {did for key, did in local_deck_ids(col).items() if key != deck_key}
 
 
+def _tab_of(deck_key: str) -> str:
+    """
+    Returns the key of the tab that a spreadsheet is synchronized with.
+
+    Args:
+        deck_key: The key of the spreadsheet, or of a tab that is not connected yet.
+    """
+    info = get_known_decks().get(deck_key)
+    return tab_in_use(deck_key, info) if info else deck_key
+
+
 def _marks_allow(
     col: Any, deck: dict[str, Any], tab: str, has_known_name: bool
 ) -> bool | None:
@@ -312,7 +323,7 @@ def _can_adopt(
     if not tree or deck["dyn"] or _claimed_deck_ids(col, deck_key) & set(tree):
         return False
     info = get_known_decks().get(deck_key)
-    tab = tab_of(deck_key, info) if info else deck_key
+    tab = _tab_of(deck_key)
     is_original = _is_original_name(deck["name"], remote_name)
     had_name = info is not None and info["local_deck_name"] == deck["name"]
     is_certain = _marks_allow(col, deck, tab, is_original or had_name)
@@ -395,13 +406,16 @@ def _deck_with_notes_of(
     Finds the local deck of a spreadsheet by the notes in it, whatever the user called it.
 
     On a new computer the settings do not know it, because AnkiWeb only has the collection.
+    On others it may have another id than they know, because it was deleted, and came back
+    when the user restored a backup.
 
     Args:
-        remote_deck: See ``_can_adopt``. Without it, only marked note types tell.
+        deck_key, remote_deck: See ``_can_adopt``. Without the content, only marked note
+            types tell.
     """
     rows = remote_deck.notes if remote_deck else ()
     students = {student for row in rows for student in row_students(row)}
-    marked = Marks(col).of(deck_key)
+    marked = Marks(col).of(_tab_of(deck_key))
     students.update(mark.student for mark in marked.values())
     note_types = marked or note_types_by_title(col, remote_name, students)
     found: Counter[str] = Counter()
@@ -833,7 +847,8 @@ def ensure_local_deck(
     """
     Returns the local deck of a connected spreadsheet, recreating it if it was deleted.
 
-    A deck the user renamed or moved is still the same deck: it is found by id.
+    A deck the user renamed or moved is still the same deck: it is found by id, or else by
+    the notes in it.
 
     Args:
         remote_deck: See ``_can_adopt``.
@@ -844,13 +859,14 @@ def ensure_local_deck(
     if remote_deck and not local_deck(col, get_remote_decks()[deck_key]):
         _go_on_with_same_tab(col, deck_key, remote_deck)
     info = get_remote_decks()[deck_key]
+    title = info["remote_deck_name"]
     deck = local_deck(col, info)
+    if not deck:
+        deck = _deck_with_notes_of(col, title, deck_key, remote_deck)
     if deck:
         name = deck["name"]
     else:
-        name, deck = _choose_local_deck(
-            col, info["remote_deck_name"], deck_key, remote_deck
-        )
+        name, deck = _choose_local_deck(col, title, deck_key, remote_deck)
     deck_id = int(deck["id"] if deck else col.decks.id(name))
     name = col.decks.name(deck_id)
     if not deck:

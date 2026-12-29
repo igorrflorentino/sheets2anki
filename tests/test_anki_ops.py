@@ -103,6 +103,28 @@ class TestFilteredDecks:
 
 
 class TestRemoval:
+    def test_decks_without_cards(self, col, add_basic, filtered):
+        """Anki removes everything below a deck. So that must not have cards, either."""
+        add_basic("With cards")
+        add_basic("Above::With cards")
+        add_basic("Visited")
+        cram = filtered("Cram", "deck:Visited")
+        for name in ("Empty::Child", "Not listed::Child"):
+            col.decks.id(name)
+        listed = {deck["name"] for deck in col.decks.all()} - {"Not listed::Child"}
+        ids = [col.decks.id_for_name(name) for name in listed]
+        assert cram in ids
+
+        empty = anki_ops.empty_decks(col, ids)
+
+        assert {col.decks.name(deck_id) for deck_id in empty} == {
+            "Default",
+            "Empty",
+            "Empty::Child",
+            "Cram",
+        }
+        assert anki_ops.empty_decks(col, []) == set()
+
     def test_a_deck_takes_only_its_own_notes(self, col, add_basic):
         for deck in ("Bio_1", "Bio_1::Child"):
             add_basic(deck)

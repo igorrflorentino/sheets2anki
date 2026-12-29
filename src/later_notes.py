@@ -132,14 +132,14 @@ class LaterNotes:
             doubtful |= some.ids - certain
         return is_proven, doubtful
 
-    def _are_replaced(self, tab: str, notes: Iterable[_Notes]) -> bool:
-        is_proven, doubtful = self._look_at(tab, notes)
-        return bool(doubtful) and not is_proven
+    def _are_replaced(self, tab: str, notes: list[_Notes]) -> bool:
+        """Checks whether there are notes, and all of them are, or may be, from others."""
+        return bool(notes) and not self._look_at(tab, notes)[0]
 
     def have_replaced(self, tab: str, deck: dict[str, Any]) -> bool:
         """
-        Checks whether a deck only has notes that may be from another tab. Those that are not
-        where the add-on puts them tell nothing: the user has moved them there.
+        Checks whether a deck only has notes that are, or may be, from another tab. Those
+        that are not where the add-on puts them tell nothing: the user has moved them there.
         """
         deck_ids = {*decks_for_notes(self._col, deck)}
         return self._are_replaced(tab, self._notes_in(deck_ids))
@@ -147,8 +147,8 @@ class LaterNotes:
     def without_replaced(self) -> dict[str, Any]:
         """
         Returns the settings of the backup for ``learn_decks``, without the decks and note
-        types that only have notes that may be from another tab. If those of a tab also have
-        others, these notes are ``foreign_notes``.
+        types that only have notes that are, or may be, from another tab. If those of a tab
+        also have others, the ones that may be from another tab are ``foreign_notes``.
         """
         stored = copy.deepcopy(self._stored)
         for tab, info in decks_by_tab(stored).items():

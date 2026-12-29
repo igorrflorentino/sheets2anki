@@ -11,6 +11,7 @@ from src import anki_ops
 from src import config_manager
 from src import note_types
 from src.naming import CLOZE
+from src.note_type_marks import flag_restored
 from src.note_type_marks import put_mark
 from src.student_manager import remove_student_data
 from tests.conftest import FULL
@@ -602,6 +603,25 @@ class TestTheDeckOfLastYear:
         assert counts(this_year.sync(*rows)) == {"unchanged": 2, "updated": 1}
         assert this_year.info["unclear_notes"] == unclear
 
+    def test_a_note_that_a_restore_brought_back(
+        self, col, last_year, this_year, unchanged
+    ):
+        """The settings of another computer do not know yet that it may be last year's."""
+        this_year.sync(*self.NEW)
+        old, moved = last_year["Ana_4"], this_year.notes()["Ana_1"]
+        unclear = this_year.info["unclear_notes"]
+        unclear[str(old.mid)].remove(old.id)
+        config_manager.update_deck_info(this_year.key, unclear_notes=unclear)
+        flag_restored(col, [old.mid])
+        col.set_deck(moved.card_ids(), col.decks.id("Mine"))
+
+        rows = (["1", "corrected", "b", "true", "Ana"], *self.NEW[1:])
+        stats = this_year.sync(*rows, ["4", "new 4", "b", "true", "Ana"])
+
+        assert counts(stats) == {"unchanged": 2, "updated": 1, "created": 1}
+        assert col.get_note(moved.id)["QUESTION"] == "corrected"
+        assert "another question: Ana_4." in stats.warnings[0]
+
     def test_the_deck_of_this_year_was_emptied(self, col, this_year, unchanged):
         col.remove_notes([note.id for note in this_year.notes().values()])
 
@@ -720,12 +740,20 @@ class TestMovedNotes:
 
         assert counts(stats) == {"updated": 1, "unchanged": 2}
 
-    def test_a_deck_moved_out_of_the_other_one(self, col, deck, after_an_update):
+    @pytest.mark.parametrize("is_restored", [False, True])
+    def test_a_deck_moved_out_of_the_other_one(
+        self, col, deck, after_an_update, is_restored
+    ):
         """It looks like the one of another spreadsheet, but the note type is known."""
         deck.sync(*self.ROWS)
+        note_type_ids = map(int, deck.info["note_types"])
         col.decks.rename(col.decks.id("Sheets2Anki::Biology::Ana"), "Languages::Ana")
         assert not deck.notes()
-        after_an_update()
+        if is_restored:  # on another computer
+            without_marks(col)
+            flag_restored(col, note_type_ids)
+        else:
+            after_an_update()
 
         stats = deck.sync(*self.edited(self.ROWS[:1]), *self.ROWS[1:])
 

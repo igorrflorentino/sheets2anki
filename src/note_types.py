@@ -185,6 +185,9 @@ class DeckNoteTypes:
         self._tab = tab_in_use(self._deck_key, deck_info)
         self._marked = marks.of(self._tab)
         self._in_doubt = marks.in_doubt(self._tab)
+        # Those with notes that a restore has brought back, on any computer. They may be from
+        # another spreadsheet.
+        self.restored = marks.restored
         # Certainly those of another spreadsheet, or of another tab
         self.marked_for_others = marks.of_others(self._tab)
         self._foreign = note_types_of_other_decks(self._deck_key)
@@ -195,14 +198,36 @@ class DeckNoteTypes:
         for note_type_id, owner in self.owners.items():
             if owner[0] and col.models.get(note_type_id):
                 self._use(note_type_id, owner)
-        # If another spreadsheet has a note type, too, its notes in other decks are not
-        # looked at. If it does not any more, they have to be examined again.
         self._unclear = {
             int(note_type_id): set(note_ids)
             for note_type_id, note_ids in deck_info["unclear_notes"].items()
-            if int(note_type_id) not in self._foreign
+            if self._is_still_examined(int(note_type_id), note_ids)
         }
+        self._examined_now: set[int] = set()
         self._names: dict[int, str] = {}  # of those found or created since then
+
+    def _is_still_examined(self, note_type_id: int, unclear: Iterable[int]) -> bool:
+        """
+        Checks whether what an earlier synchronization found out about the notes in other
+        decks still counts.
+
+        If another spreadsheet has the note type, too, they are not looked at. If it does
+        not any more, that has to be done again.
+
+        A note type gets a mark if there is nothing unclear. If one has none, a restore on
+        some computer has removed it, because it brought back notes that may be from another
+        spreadsheet.
+
+        Args:
+            unclear: The notes that were unclear then.
+        """
+        if note_type_id in self._foreign:
+            return False
+        student, _ = self.owners.get(note_type_id, (None, ""))
+        if not student or note_type_id in {*self._marked, *self._in_doubt}:
+            return True  # Without a student, it never gets a mark.
+        notes = note_ids_of_types(self._col, [note_type_id])
+        return not {*unclear}.isdisjoint(notes)
 
     @property
     def exclusive(self) -> set[int]:
@@ -239,6 +264,7 @@ class DeckNoteTypes:
         others are ours from now on, wherever the user moves them.
         """
         self._unclear.update(unclear)
+        self._examined_now.update(unclear)
 
     def settle(self, *note_ids: int) -> None:
         """Remembers that notes come from this spreadsheet after all."""
@@ -258,11 +284,13 @@ class DeckNoteTypes:
 
     def mark(self) -> None:
         """
-        Marks the note types that have nothing but notes of this spreadsheet. A
-        synchronization must have examined them before.
+        Marks the note types that have nothing but notes of this spreadsheet. This
+        synchronization must have examined them, unless they already have a mark: it may
+        name the tab now.
         """
         unclear = self.unclear_notes
-        for note_type_id in self.exclusive & self._unclear.keys():
+        certain = {*self._examined_now, *self._marked, *self._in_doubt}
+        for note_type_id in self.exclusive & self._unclear.keys() & certain:
             student, kind = self.owners.get(note_type_id, (None, ""))
             if not student or not self._col.models.get(note_type_id):
                 continue

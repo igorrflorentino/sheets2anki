@@ -270,4 +270,4 @@ class TestKnownNow:
         if tab == TAB:
             assert judged == {**ALL_KNOWN, "note types": ["Ana"], "foreign": ["Bia_1"]}
         else:
-            assert judged == {**NOTHING_KNOWN, "note types": ["Ana"]}
+            assert judged == NOTHING_KNOWN

@@ -323,6 +323,8 @@ class TestACopyOfTheTab:
         restored = restore()
 
         assert restored.kept_cards == (13 if is_complete else 0)
+        # If both have notes with the same note type now, it must not have a mark.
+        assert bool(Marks(col).of("S1#7")) != is_complete
         assert sync() == {"unchanged": 12}
         [info] = cm.get_remote_decks().values()
         assert info["sheet_gid"] == gid

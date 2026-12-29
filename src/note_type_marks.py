@@ -12,6 +12,9 @@ name of the note type, or the questions of its notes tell:
 - one that version 3.0.3 made is marked by the first synchronization that finds nothing but
   notes of the spreadsheet with it, in any deck (see ``note_sync``). That version used the
   same ones for two spreadsheets with the same title. These stay without a mark.
+
+If a restore brings back notes that may be from another spreadsheet, their note type loses its
+mark. That tells all computers to look at its notes again (see ``DeckNoteTypes``).
 """
 
 import copy
@@ -29,6 +32,8 @@ from . import naming
 
 # Where the mark is in a note type
 _KEY = "sheets2anki"
+# What is there after a restore, until it is certain again whose the notes are
+_RESTORED = {"restored": True}
 
 
 @cache
@@ -87,9 +92,13 @@ class Marks:
 
     def __init__(self, col: Any) -> None:
         self._by_spreadsheet: dict[str, dict[int, Mark]] = defaultdict(dict)
+        # Those without a mark whose notes a restore has brought back (see ``flag_restored``)
+        self.restored: set[int] = set()
         for note_type in col.models.all():
             if mark := _mark_of(note_type):
                 self._by_spreadsheet[mark.spreadsheet][int(note_type["id"])] = mark
+            elif note_type.get(_KEY) == _RESTORED:
+                self.restored.add(int(note_type["id"]))
         self._marked = {i for marks in self._by_spreadsheet.values() for i in marks}
 
     def to_save(self) -> dict[str, dict[str, str]]:
@@ -243,8 +252,10 @@ def remove_wrong_marks(
 
     Args:
         tabs: The tabs that have each note type in these settings, by its id.
-        known_tabs: Those that have or had a deck of their own. If the link in the settings
-            names no tab, the mark of any other one is right (see ``Marks.gid_of``).
+        known_tabs: Those that had a deck of their own here before, and those in the backup,
+            with the links of then, that no computer uses any more. If the link in the
+            settings names no tab, the mark of any other one is right (see
+            ``decks.choose_tab``).
     """
 
     def is_wrong(mark: Mark, tab: str) -> bool:
@@ -258,6 +269,19 @@ def remove_wrong_marks(
         mark = _mark_of(note_type)
         if mark and any(is_wrong(mark, tab) for tab in keys):
             _store(col, note_type, None)
+
+
+def flag_restored(col: Any, note_type_ids: Iterable[int]) -> None:
+    """
+    Stores in note types without a mark that a restore has brought back notes with them.
+
+    If some of its notes were unclear, a note type had none before. So nothing else tells
+    other computers that there are more of them now.
+    """
+    for note_type_id in note_type_ids:
+        note_type = col.models.get(note_type_id)
+        if not _mark_of(note_type):
+            _store(col, note_type, _RESTORED)
 
 
 def _store(col: Any, note_type: dict[str, Any], mark: dict[str, Any] | None) -> None:

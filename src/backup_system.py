@@ -534,7 +534,10 @@ def restore_backup(path: str | Path) -> Restored:
             "'Restore Settings' to restore it."
         )
     before = get_meta_or_defaults()
-    known_tabs = decks_by_tab(before).keys() | decks_by_tab(settings).keys()
+    # If the marks name a tab, some computer uses it. So does this one if its link names none.
+    marks = Marks(col)
+    left_tabs = {tab for tab in decks_by_tab(settings) if not marks.of(tab)}
+    known_tabs = decks_by_tab(before).keys() | left_tabs
     with tempfile.TemporaryDirectory() as folder, undone_on_failure():
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)

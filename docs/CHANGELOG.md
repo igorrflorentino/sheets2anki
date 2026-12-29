@@ -181,6 +181,7 @@ first one. If you say no, nothing in the deck changes, and you can correct the s
 - After a full restore, Anki asks which side to keep in the next AnkiWeb sync, like after
   restoring a backup of Anki itself. Before, synchronizing failed on all devices once you
   deleted a restored card. The window tells you what to do first, so that no reviews are lost.
+  After that, your other computers go on with the restored decks, even if you renamed them.
 - Spreadsheets that you connected after a backup stay connected when you restore it. The
   restored settings take effect in your cards at once. If one of your own decks has the name of
   a restored one by now, the restored one gets a number.
