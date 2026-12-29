@@ -234,6 +234,8 @@ class NoteSync:
         self._known_types = {*self.note_types.registered}
         self._examined_types = self._known_types - self.note_types.unexamined
         self._kept: set[int] = set()  # see ``_kept_beside_rows``
+        # Warnings about notes that do not matter if the user refuses the synchronization
+        self._remarks: list[str] = []
         self._subdeck_ids: dict[str, int] = {}
         self._scratch: Any = None
 
@@ -262,7 +264,9 @@ class NoteSync:
         existing, outdated, moved = self._existing_notes(wanted)
         doomed = self._doomed(outdated)
         if not self._may_replace(wanted, existing, doomed, [*outdated, *moved]):
+            self.stats.refused = 1
             return self.stats
+        self.stats.warnings.extend(self._remarks)
         self.note_types.save()
         self.synced_students = {note.student for note in wanted.values()}
         for done, note in enumerate(wanted.values(), 1):
@@ -576,7 +580,7 @@ class NoteSync:
         left_alone |= self._add_missing_notes(found, wanted, doubtful)
         left_alone |= self._add_missing_notes(found, wanted, of_others)
         if left_alone := left_alone - found.keys():
-            self.stats.warnings.append(
+            self._remarks.append(
                 f"{len(left_alone)} note(s) in Anki have the '{cols.identifier}' of a "
                 f"row, but another question: {_listed(left_alone)}. They may come from "
                 f"another spreadsheet, or you kept them, so they stay as they are, and "
@@ -588,7 +592,7 @@ class NoteSync:
         for key in copies:
             found[key].sort(key=partial(_fitness, wanted=wanted[key]), reverse=True)
         if copies:
-            self.stats.warnings.append(
+            self._remarks.append(
                 f"{len(copies)} note(s) exist more than once in Anki, with the same "
                 f"'{cols.identifier}': {_listed(copies)}. Only the one that fits the "
                 f"spreadsheet best is synchronized, or else the one with most reviews. "
@@ -621,10 +625,9 @@ class NoteSync:
         if copies:
             self.stats.warnings.append(
                 f"{len(copies)} note(s) were created, although another deck has one with "
-                f"the same '{cols.identifier}' and question: {_listed(copies)}. Older "
-                f"versions of this add-on put some notes into the deck of another "
-                f"spreadsheet with the same title. These stay as they are, because they "
-                f"may belong there. Delete them in the Browser if you do not need them."
+                f"the same '{cols.identifier}' and question: {_listed(copies)}. These may "
+                f"belong to another spreadsheet, so they stay as they are. Delete them in "
+                f"the Browser if you do not need them."
             )
 
     def _may_be_of(self, wanted: WantedNote, note: Any) -> bool:

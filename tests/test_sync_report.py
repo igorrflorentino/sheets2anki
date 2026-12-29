@@ -63,6 +63,23 @@ class TestStats:
         assert not report_of(result("A"), errors=["No backup"]).is_complete
         assert report_of(result("A"), errors=["No backup"]).error_count == 1
 
+    @pytest.mark.parametrize(
+        ("others", "successful", "is_complete", "has_failed"),
+        [
+            ([], 0, False, False),
+            ([result("B")], 1, False, False),
+            ([result("B", success=False)], 0, False, False),
+        ],
+    )
+    def test_a_deck_that_the_user_did_not_want_to_change(
+        self, others, successful, is_complete, has_failed
+    ):
+        """This is neither a success nor a failure."""
+        report = report_of(result("A", SyncStats(refused=1)), *others)
+
+        assert report.successful_decks == successful
+        assert (report.is_complete, report.has_failed) == (is_complete, has_failed)
+
 
 class TestSummaryView:
     def test_metrics_of_the_spreadsheet(self):
@@ -135,6 +152,8 @@ class TestSummaryView:
             (SyncStats(), {}, "no notes to synchronize"),
             (SyncStats(), {"was_cancelled": True}, None),
             (SyncStats(created=1), {}, None),
+            (SyncStats(refused=1), {}, None),
+            (SyncStats(unchanged=1, refused=1), {}, None),
             (SyncStats(), {"errors": ["No backup"]}, None),
         ],
     )
@@ -159,20 +178,22 @@ class TestSummaryView:
 
 class TestDetailedView:
     def test_one_block_for_each_deck(self):
-        failed = SyncStats(warnings=["odd <row>"])
+        failed = SyncStats(warnings=["odd <row>"], refused=1)
         failed.add_error("line 1\nline 2")
         report = report_of(
             result("R&D", was_new_deck=True),
             result("B", failed, success=False, error_message="Finished with errors"),
+            result("C", SyncStats(refused=1)),
         )
 
-        first, second = generate_detailed_html_view(report).split("• • •")
+        first, second, third = generate_detailed_html_view(report).split("• • •")
 
         assert "✅ 1. R&amp;D" in first and "NEW" in first
         assert "❌ 2. B</h2>" in second and "NEW" not in second
         assert '<p class="error">❌ Finished with errors</p>' in second
         assert "<li>line 1<br>line 2</li>" in second
         assert "<li>odd &lt;row&gt;</li>" in second
+        assert "⏸️ 3. C</h2>" in third
 
 
 class TestErrorsView:

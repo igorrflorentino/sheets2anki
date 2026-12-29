@@ -205,7 +205,8 @@ def generate_simplified_view(report: SyncReport) -> str:
         _messages("⚠️ Warnings", _of_all_decks(report, "warnings")),
         _changed_notes(stats),
     ]
-    if not (stats.has_changes() or report.error_count or report.was_cancelled):
+    is_explained = report.error_count or report.was_cancelled or stats.refused
+    if not (stats.has_changes() or is_explained):
         reason = (
             "All notes were already up to date."
             if stats.unchanged
@@ -220,7 +221,9 @@ def generate_simplified_view(report: SyncReport) -> str:
 
 def _deck_block(number: int, result: DeckSyncResult) -> str:
     new = ' <span class="success-bold">NEW</span>' if result.was_new_deck else ""
-    icon = "✅" if result.success else "❌"
+    icon = "⏸️" if result.stats.refused else "✅"
+    if not result.success:
+        icon = "❌"
     problem = ""
     if result.error_message:
         problem = f'<p class="error">❌ {_escape(result.error_message)}</p>'

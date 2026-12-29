@@ -1225,6 +1225,25 @@ class TestOtherQuestions:
         assert (changes, refused) == ({"created": 13}, [12])
         assert not confirm
 
+    def test_the_warnings_after_a_refusal(self, deck, confirm):
+        """What would happen to the notes does not matter then."""
+        rows = self.rows("q", range(30))
+        deck.sync(*rows)
+        assert "no longer contains 12 of 30" in deck.sync(*rows[12:]).warnings[0]
+        moved = [[str(n), *row[1:]] for n, row in enumerate(rows[12:])]
+
+        # Regression: another one said that the rows get notes of their own, and that the
+        # user should delete the old ones.
+        stats = deck.sync(*moved, confirm_replacement=confirm)
+
+        [warning] = stats.warnings
+        assert "the questions of 18 notes have other IDs" in warning
+        assert (counts(stats), stats.refused) == ({}, 1)
+        confirm.reply = True
+        stats = deck.sync(*moved, confirm_replacement=confirm)
+        assert "the rows get notes of their own" in stats.warnings[0]
+        assert stats.created and not stats.refused
+
     def test_all_rows_are_gone(self, col, deck, confirm):
         """That there is no row at all is no reason to delete anything."""
         deck.sync(*self.rows("old"))

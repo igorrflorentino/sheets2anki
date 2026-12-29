@@ -599,12 +599,12 @@ class TestOtherQuestions:
         assert "[REPLACE QUESTIONS]" in question
         assert report.total_stats.updated == (12 if reply else 0)
         assert len(report.deck_results[0].stats.warnings) == (not reply)
-        assert report.is_complete
+        assert (report.is_complete, report.has_failed) == (reply, False)
         [history] = cm.get_global_student_config()["sync_history"].values()
         assert history["total_syncs"] == (2 if reply else 1)
 
     @pytest.mark.parametrize("reply", [True, False])
-    def test_another_tab_with_other_ids(self, deck, publish, asked, reply):
+    def test_another_tab_with_other_ids(self, deck, publish, asked, log, reply):
         publish("SHEET1", *[(str(n), f"new {n}", "a") for n in range(20, 32)])
         asked.reply(reply, reply)
 
@@ -617,6 +617,8 @@ class TestOtherQuestions:
         assert "[SYNCHRONIZE ANYWAY]" in asked[0]
         total = report.total_stats
         assert (total.created, total.deleted) == ((12, 12) if reply else (0, 0))
+        refused = "⏸️ Sheets2Anki::Biology: Nothing was changed"
+        assert (refused in log) == (not reply)
 
     def test_the_rows_were_numbered_again(self, deck, publish, asked):
         publish("SHEET1", *[(str(n), f"q{n - 1}", "a") for n in range(13)])

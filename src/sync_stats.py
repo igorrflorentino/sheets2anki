@@ -16,6 +16,8 @@ class SyncStats:
     errors: int = 0
     unchanged: int = 0
     skipped: int = 0
+    # Decks that were not changed, because the user said no to ``ConfirmReplacement``
+    refused: int = 0
 
     # Metrics of the spreadsheet (see RemoteDeck)
     remote_total_table_lines: int = 0
@@ -105,7 +107,9 @@ class SyncReport:
     @property
     def successful_decks(self) -> int:
         """Number of decks synchronized without errors."""
-        return sum(result.success for result in self.deck_results)
+        return sum(
+            result.success and not result.stats.refused for result in self.deck_results
+        )
 
     @property
     def error_count(self) -> int:
@@ -121,5 +125,6 @@ class SyncReport:
     def has_failed(self) -> bool:
         """Checks that nothing at all could be synchronized."""
         stats = self.total_stats
-        has_result = self.successful_decks or stats.has_changes() or stats.unchanged
+        has_notes = stats.has_changes() or stats.unchanged
+        has_result = self.successful_decks or stats.refused or has_notes
         return not self.is_complete and not has_result

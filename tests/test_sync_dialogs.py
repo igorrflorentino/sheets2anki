@@ -147,6 +147,10 @@ class TestSummary:
                 "⚠️ Synchronization Completed with Issues",
             ),
             (
+                report_of(deck_result(stats=SyncStats(refused=1))),
+                "⚠️ Synchronization Completed with Issues",
+            ),
+            (
                 report_of(deck_result(), errors=["No backup"]),
                 "⚠️ Synchronization Completed with Issues",
             ),

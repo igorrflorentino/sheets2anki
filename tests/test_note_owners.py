@@ -213,7 +213,7 @@ class TestSpreadsheetsWithTheSameTitle:
         assert counts(stats) == {"created": 2, "unchanged": 3}
         assert len(stats.warnings) == is_forgotten
         for warning in stats.warnings:
-            # It also stays if it belongs to a copy of this spreadsheet.
+            # It may also belong to a copy of this spreadsheet.
             assert "1 note(s) were created, although another deck has one" in warning
             assert "question: Ana_5." in warning
         stats = second.sync(*rows)

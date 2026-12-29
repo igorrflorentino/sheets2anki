@@ -403,6 +403,8 @@ class _SyncRun:
                 problem = "Finished with errors"
                 count = deck.stats.errors
                 self._log(f"⚠️ {deck.name}: Finished with {count} error(s)")
+            elif deck.stats.refused:
+                self._log(f"⏸️ {deck.name}: Nothing was changed")
             else:
                 self._log(f"✅ {deck.name}: Synchronization finished")
         finally:
