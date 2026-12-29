@@ -5,11 +5,15 @@ They do if one of their cards stays: the backup does not have it, or the user mo
 another deck. Anki's importer leaves such notes alone (backup_import.py).
 """
 
+import copy
+
 import pytest
+from anki.collection import Collection
 
 from src import backup_decks
 from src import backup_import
 from src import backup_system as bs
+from src import paths
 from tests.backups import ROW
 from tests.backups import ROW_2
 from tests.test_full_restore import move_to_filtered_deck
@@ -415,6 +419,62 @@ class TestNoteTypes:
         assert restored.kept_cards == len(kept)
         assert names_of_note_types(col) == note_types | {"Basic (and reversed card)+"}
         assert deck.sync(ROW, ROW_2).unchanged == 2
+
+    @pytest.mark.parametrize("can_merge", [True, False])
+    def test_a_backup_that_comes_back_from_another_computer(
+        self, col, mw, own_type, add_basic, path, tmp_path, monkeypatch, can_merge
+    ):
+        """
+        There, the user has note types of their own with the same names. So Anki had to
+        rename those of this computer when the backup was restored.
+        """
+        name = "Basic (and reversed card)"
+
+        def add(collection, front, deck):
+            """Adds a note with only one card: the other one asks for the back."""
+            note = collection.new_note(collection.models.by_name(name))
+            note["Front"] = front
+            collection.add_note(note, collection.decks.id(deck))
+
+        add(col, "one", "Sheets2Anki::Mine")
+        add(col, "two", "French")
+        basic = add_basic("Sheets2Anki::Mine").mid
+        study_all(col, 10)
+        cards, names = intervals(col), names_of_note_types(col)
+        bs.create_backup(path, with_deck=True)
+        if can_merge:
+            # The user may have got such a template with a shared deck.
+            broken = col.models.get(basic)
+            broken["tmpls"][0]["afmt"] = "{{Gone}}"
+            col.models.update_dict(broken, skip_checks=True)
+        else:
+            NoteType(col, basic).remove_field("Back")
+        before = [copy.deepcopy(col.models.get(i)) for i in (own_type.id, basic)]
+
+        there = Collection(str(tmp_path / "there.anki2"))
+        with monkeypatch.context() as patch:
+            patch.setattr(mw, "col", there)
+            patch.setattr(paths, "addon_dir", lambda: str(tmp_path))
+            bs.restore_backup(path)
+            add(there, "three", "Sheets2Anki::Mine")
+            changed = there.models.get(own_type.id)
+            changed["css"], changed["tmpls"][1]["qfmt"] = "p {}", "{{Front}}{{Back}}"
+            there.models.update_dict(changed)
+            there.db.execute("update notetypes set mtime_secs = mtime_secs + 100")
+            bs.create_backup(path, with_deck=True)
+        there.close()
+        # A bug in Anki: now it creates the cards again when the design changes.
+        col.fix_integrity()
+        bs.restore_backup(path)
+
+        # Regression: all notes with these note types had the names and the design from there.
+        for note_type in before:
+            now = col.models.get(note_type["id"])
+            assert {**now, "mod": 0, "usn": 0} == {**note_type, "mod": 0, "usn": 0}
+        added = {f"{name}+"} if can_merge else {f"{name}+", "Basic+"}
+        assert names_of_note_types(col) == names | added
+        from_there = {("one", "Card 2"): 0, ("three", "Card 1"): 0}
+        assert intervals(col) == cards | from_there
 
     def test_the_cards_of_clozes_have_no_names(self, col, deck, own_type, path):
         """If the user moved one away, the note gets the other one back."""

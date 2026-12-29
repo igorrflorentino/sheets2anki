@@ -178,10 +178,11 @@ first one. If you say no, nothing in the deck changes, and you can correct the s
   in this deck, until the deck and the spreadsheet agree again.
 - A complete backup also has the decks that you moved out of "Sheets2Anki" or disconnected, and
   the cards that you moved from there to other decks.
-- A "Full Restore" leaves all your other decks alone, and cards of your own that are not in the
-  backup. It deletes the cards the add-on created since the backup, and tells how many they
-  were. The next sync creates them again as new cards, if their rows are still marked for it.
-  "Undo" cannot take a restore back, but the safety backup that is created before it can.
+- A "Full Restore" leaves all your other decks and your own note types alone, and cards of your
+  own that are not in the backup. It deletes the cards the add-on created since the backup, and
+  tells how many they were. The next sync creates them again as new cards, if their rows are
+  still marked for it. "Undo" cannot take a restore back, but the safety backup that is created
+  before it can.
 - After a full restore, Anki asks which side to keep in the next AnkiWeb sync, like after
   restoring a backup of Anki itself. Before, synchronizing failed on all devices once you
   deleted a restored card. The window tells you what to do first, so that no reviews are lost.

@@ -79,15 +79,18 @@ def import_next_to(
         ImportFailed: What was changed has to be undone.
     """
     before = _NoteTypes(col)
+    own_note_types = _own_note_types(col)
     cards = {*col.db.list("select id from cards")}
     incomplete = _incomplete_notes(col)
     # If the id of a note is taken, Anki also mixes up the card types of its cards.
     col.db.execute("update notes set guid = guid || ?, id = -id", _ASIDE)
     col.db.execute("update cards set nid = -nid")
     _import_package(col, path, merge_note_types)
-    # While Anki merges note types, it generates all missing cards of the notes. They would
+    cards.update(col.db.list("select id from cards where nid > 0"))
+    _keep_own_note_types(col, own_note_types)
+    # While Anki changes note types, it generates all missing cards of the notes. They would
     # be in the place of those in the package, or hide that some are missing.
-    now = col.db.list("select id from cards where nid < 0")
+    now = col.db.list("select id from cards")
     generated = [(card_id,) for card_id in now if card_id not in cards]
     col.db.executemany("delete from cards where id = ?", generated)
     present = dict(col.db.all("select guid, id from notes where id < 0"))
@@ -127,29 +130,55 @@ def _import_package(col: Any, path: str, merge_note_types: bool) -> None:
     options = ImportAnkiPackageOptions(
         merge_notetypes=merge_note_types, with_scheduling=True, with_deck_configs=True
     )
-    own_note_types = _own_note_types(col)
     try:
         request = ImportAnkiPackageRequest(package_path=path, options=options)
         col.import_anki_package(request)
     except Exception as e:
         raise ImportFailed(e) from e
     anki_ops.reread_note_types(col)
-    if own_note_types.items() - _own_note_types(col).items():
-        # Those in other decks would get back what the user has removed.
+
+
+def _own_note_types(col: Any) -> list[dict[str, Any]]:
+    """Returns the user's own note types."""
+    of_add_on = anki_ops.add_on_note_type_ids(col)
+    return [n for n in col.models.all() if int(n["id"]) not in of_add_on]
+
+
+def _names_of_parts(note_type: dict[str, Any]) -> list[list[str]]:
+    """Returns the names of the fields and of the card types of a note type."""
+    return [[part["name"] for part in note_type[key]] for key in ("flds", "tmpls")]
+
+
+def _keep_own_note_types(col: Any, note_types: list[dict[str, Any]]) -> None:
+    """
+    Gives the user's own note types the names and the design back that they had before an
+    import. The package may have newer ones if the backup comes from another computer. Anki
+    then uses these for all notes with the note type, in other decks, too.
+
+    Args:
+        note_types: What ``_own_note_types`` returned before.
+
+    Raises:
+        ImportFailed: Such notes would also get back what the user has removed.
+    """
+    models = col.models
+    changed = [n for n in note_types if models.get(n["id"]) != n]
+    if any(_names_of_parts(models.get(n["id"])) != _names_of_parts(n) for n in changed):
         raise ImportFailed("Some of your own note types would change.")
 
+    def store(note_type: dict[str, Any], suffix: str = "") -> None:
+        renamed = {**note_type, "name": note_type["name"] + suffix}
+        models.update_dict(renamed, skip_checks=True)
 
-def _own_note_types(col: Any) -> dict[int, tuple[tuple[str, ...], ...]]:
-    """Returns the names of the fields and card types of the user's own note types."""
-    of_add_on = anki_ops.add_on_note_type_ids(col)
-    return {
-        int(note_type["id"]): tuple(
-            tuple(part["name"] for part in note_type[parts])
-            for parts in ("flds", "tmpls")
-        )
-        for note_type in col.models.all()
-        if int(note_type["id"]) not in of_add_on
-    }
+    # One that is new here may have the name of one of these now.
+    names = {n["name"].casefold() for n in changed}
+    for note_type in changed:
+        store(note_type, _ASIDE)
+    for note_type in models.all():
+        if note_type["name"].casefold() in names:
+            store(note_type, "+")
+    for note_type in changed:
+        store(note_type)
 
 
 class _NoteTypes:
