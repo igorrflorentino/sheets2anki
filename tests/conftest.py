@@ -50,6 +50,7 @@ import aqt.profiles
 import aqt.taskman
 import pytest
 from anki.collection import Collection
+from anki.httpclient import HttpClient
 from aqt import gui_hooks
 from aqt.qt import QAbstractButton
 from aqt.qt import QApplication
@@ -292,8 +293,14 @@ class FakeWeb:
 @pytest.fixture(autouse=True)
 def web(monkeypatch):
     """Replaces the network."""
+
+    def refuse(_client, url, **_):
+        raise OSError(f"The tests must not use the network: {url}")
+
     fake = FakeWeb()
     monkeypatch.setattr(urllib.request, "urlopen", fake.urlopen)
+    # Anki's own one, with which the add-on asks for AnkiWeb
+    monkeypatch.setattr(HttpClient, "get", refuse)
     return fake
 
 
