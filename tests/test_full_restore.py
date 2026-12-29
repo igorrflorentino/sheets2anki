@@ -16,6 +16,8 @@ from src import config_manager as cm
 from src import decks
 from src import meta_store
 from src import naming
+from src.backup_import import Imported
+from src.backup_import import Twin
 from src.backup_system import BackupError
 from src.deck_options import apply_automatic_deck_options_system
 from src.note_type_marks import Marks
@@ -1858,6 +1860,25 @@ class TestPlanning:
 
         numbers = {(card.origin.key, card.origin.number) for card in cards}
         assert numbers == {("Ana_1", "Mine"), ("Ana_1", 0), ("Ana_2", 0), ("Ana_2", 2)}
+
+    @pytest.mark.parametrize("is_marked", [True, False])
+    def test_a_note_type_that_anki_added_again(self, col, is_marked):
+        """It has another id now. The mark of the one in the backup is still a proof."""
+        card = made_card("S1#", question="corrected", note_id=1)
+        plan = types.SimpleNamespace(
+            known={1: card},
+            later_notes={card.guid: 1},
+            rows={},
+            stored=cm.complete_meta({}),
+        )
+        twin = Twin(note_id=9, note_type_ids={5, 6}, deck_id=0, row=("Ana_1", "old"))
+        imported = Imported({9}, {card.note_id: twin}, set(), set())
+        mark = types.SimpleNamespace(is_of=lambda tab: tab == "S1#")
+        marks = {"5": mark} if is_marked else {}
+
+        same = backup_decks._same_in_backup(col, plan, {}, imported, marks)
+
+        assert same == ({1} if is_marked else set())
 
     def test_the_first_note_of_a_row(self, deck):
         """That is the oldest one, in whatever order the cards come."""
