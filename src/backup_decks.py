@@ -1272,12 +1272,15 @@ def _missing_cards(
     for card_id, card in now.items():
         if card.note_id in in_package and card_id not in plan.later_cards:
             in_backup[card.content].append(card)
+    owners = deck_owners(col)
 
     def is_copy(card: _Card) -> bool:
         # Two spreadsheets may have the same row. If it is known which one the card is from,
-        # one in the backup that may be from any proves nothing.
+        # one in the backup that may be from any proves nothing, unless it is in the deck of
+        # this one: then the next synchronization goes on with it.
         return any(
-            card.origin.tab in (None, original.origin.tab)
+            card.origin.tab
+            in (None, original.origin.tab or owners.get(original.deck_id))
             and card.is_unchanged_copy(original)
             for original in in_backup[card.content]
         )

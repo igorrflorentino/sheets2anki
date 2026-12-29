@@ -16,6 +16,8 @@ from src import backup_system as bs
 from src import config_manager as cm
 from src import decks
 from src import naming
+from src.note_type_marks import put_mark
+from src.note_types import create_model
 from tests.backups import deck_name
 from tests.backups import old_backup
 from tests.conftest import ConnectedDeck
@@ -1231,6 +1233,64 @@ class TestTheNoteTypeOfAnotherOne:
         assert (restored.kept_cards, restored.deleted_cards) == (10, 0)
         assert notes_in(col, self.LAST_YEAR) == sorted(studied(rows, 9))
         assert first.sync(*rows).unchanged == 5
+
+
+def test_two_computers_disagree(col, sheet, connect, study, use_note_type, tmp_path):
+    """
+    Two connected spreadsheets had the same title. So version 3.0.3 used the same note type
+    for both, and lost track of it. On this computer, the second one had its last notes. The
+    other computer took them for those of the first one, and created new ones for the second
+    one, but in the deck of the first one: there, the decks had each other's names.
+    """
+    second = connect("SHEET2", "Physics")
+    second.sync(*SECOND)
+    name = naming.note_type_name("Biology", "Ana", naming.BASIC)
+    note_type_id = create_model(col, name, naming.BASIC)["id"]
+    notes = second.notes().values()
+    use_note_type(note_type_id, *notes)
+    for note in notes:
+        study(note, reviews=2)
+    second.as_in_303(note_types={})
+    old_backup(col, tmp_path / "b.zip")
+    put_mark(col, note_type_id, "SHEET1#", "Ana", naming.BASIC)
+    col.remove_notes([note.id for note in notes])
+    assert second.sync(*SECOND).created == 5
+    cards = [i for note in second.notes().values() for i in note.card_ids()]
+    col.set_deck(cards, sheet.deck_id)
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    # Regression: the new ones stayed next to those in the backup.
+    assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+    for _ in range(2):
+        assert sheet.sync(*FIRST).unchanged == 5
+        assert second.sync(*SECOND).created == 0
+        assert notes_in(col) == studied(FIRST, 1)
+        assert notes_in(col, "Sheets2Anki::Physics") == studied(SECOND, 2)
+
+
+def test_a_note_of_the_first_one_is_no_copy(col, sheet, connect, study, tmp_path):
+    """
+    The user had moved it into the deck of the second one. Since then, they have moved it
+    back, and the second one has got the same row. Its new note is somewhere else.
+    """
+    second = connect("SHEET2", "Physics")
+    second.sync(*SECOND)
+    first, home = sheet.notes()["Ana_1"], sheet.notes()["Ana_2"].cards()[0].did
+    col.set_deck(first.card_ids(), second.deck_id)
+    bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    col.set_deck(first.card_ids(), home)
+    assert second.sync(FIRST[0], *SECOND).created == 1
+    study(second.notes()["Ana_1"], reviews=9)
+    col.set_deck(second.notes()["Ana_1"].card_ids(), col.decks.id("Sheets2Anki::Exam"))
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    assert (restored.kept_cards, restored.deleted_cards) == (1, 0)
+    for _ in range(2):
+        assert second.sync(FIRST[0], *SECOND).unchanged == 6
+        assert sheet.sync(*FIRST).unchanged == 5
+    assert notes_in(col, "Sheets2Anki::Exam") == studied(FIRST[:1], 9)
 
 
 class TestTheirOwnNotes:
