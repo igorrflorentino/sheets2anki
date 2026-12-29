@@ -31,6 +31,7 @@ from ..debug import add_debug_message
 from ..decks import connect_deck
 from ..decks import current_name
 from ..decks import deck_with_other_questions
+from ..decks import deck_with_same_questions
 from ..decks import known_title
 from ..decks import preview_local_deck
 from ..decks import resolve_remote_name_conflict
@@ -68,6 +69,11 @@ _OTHER_QUESTIONS = (
     "The notes in '{}' have other questions, so this tab gets a deck of its own. If it is "
     "the same tab as before, paste the link of the button 'Share' instead: then the add-on "
     "goes on with that deck."
+)
+_SAME_QUESTIONS = (
+    "'{}' has questions of this tab, too, but it belongs to another one. So this tab gets a "
+    "deck of its own, and its questions start from zero there. Only notes that you kept when "
+    "their rows were gone go on, with their review history."
 )
 
 
@@ -579,6 +585,8 @@ class AddDeckDialog(QDialog):
                 warnings.append(_SAME_TITLE.format(self.title, remote_name))
             if other := deck_with_other_questions(mw.col, url, remote_deck, others):
                 warnings.append(_OTHER_QUESTIONS.format(other))
+            elif other := deck_with_same_questions(mw.col, url, remote_deck):
+                warnings.append(_SAME_QUESTIONS.format(other))
         self.name_label.setText(
             "Continues with your existing deck:"
             if exists

@@ -498,6 +498,8 @@ class _SyncRun:
                 "This is right if you removed those rows, or students, on purpose.\n\n"
                 "If something went wrong in the spreadsheet, keep the notes, correct "
                 "the spreadsheet and synchronize again.\n\n"
+                "If the rows are in another tab now, keep the notes, too. Once you have "
+                "added that tab, they go on with it, with their review history.\n\n"
                 f"If they are those of another spreadsheet, or a copy you made in Anki, "
                 f"keep them. They get the tag '{KEPT_TAG}', so that you find them in the "
                 f"Browser. Move them to a deck of their own: there, they stay as they are, "

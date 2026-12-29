@@ -310,6 +310,33 @@ class TestPreview:
         assert dialog.name_preview.text() == "Sheets2Anki::Biology"
         assert not dialog.conflict_warning.isVisible()
 
+    @pytest.mark.parametrize("in_both", [0, 1, 12])
+    def test_a_tab_with_questions_of_another_one(
+        self, dialog, web, connect, remote_deck, in_both
+    ):
+        """
+        The other one was connected with its own link, too, so it keeps its deck. The user
+        may not expect that the questions of this one start from zero.
+        """
+        first, second = self.many("q"), self.many("others")
+        second[:in_both] = first[:in_both]
+        for gid, questions in ("0", first), ("5", self.many("unit 5")):
+            deck = connect("S1", "Biology", gid, remote_deck(*questions))
+            deck.sync(*questions)
+            cm.disconnect_deck(deck.url)
+            web.sheet("S1", [HEADERS, *questions], gid=gid)
+        rows = [HEADERS, *second, ["13", "one more", "a", "true", ""]]
+        url = web.sheet("S1", rows, title="Biology", gid="7")
+
+        enter(dialog, url.replace("?usp=sharing", "#gid=7"))
+
+        assert dialog.name_preview.text() == "Sheets2Anki::Biology_3"
+        warning = dialog.conflict_warning.text()
+        assert dialog.conflict_warning.isVisible() == (in_both > 0)
+        if in_both:
+            assert warning.startswith("⚠️ 'Sheets2Anki::Biology' has questions of this")
+            assert "its questions start from zero" in warning
+
     def test_the_link_led_to_another_tab_before(self, web, connect):
         # Regression: it continued with the deck of the tab that was the first one then.
         first, second = self.many("last year"), self.many("this year")

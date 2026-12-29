@@ -58,7 +58,8 @@ review history, and introduces automatic checks for every change to the code.
   those of another spreadsheet. The latter is the case when it deletes notes of an earlier
   version for the first time. Those that you keep get the tag `sheets2anki::kept`. They stay
   as they are, even if a new row gets their ID, and your other computers ask before they
-  delete them, too. A sheet without any valid row deletes nothing.
+  delete them, too. If you add another tab of the spreadsheet that has their rows now, they go
+  on with it. A sheet without any valid row deletes nothing.
 
 ### 🧠 Review history that was reset
 In these cases, notes were deleted and created again, and all their cards were new:

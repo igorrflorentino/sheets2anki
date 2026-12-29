@@ -194,6 +194,9 @@ class DeckNoteTypes:
         self._anywhere = note_counts(col)
         self._marked = marks.of(self._tab)
         self._in_doubt = marks.in_doubt(self._tab)
+        self._of_all_tabs = {
+            i for ids in marks.tabs_of(self._deck_key).values() for i in ids
+        }
         # Those with notes that a restore has brought back, on any computer. They may be from
         # another spreadsheet.
         self.restored = marks.restored
@@ -246,6 +249,19 @@ class DeckNoteTypes:
     def foreign(self) -> set[int]:
         """Note types that only belong to other spreadsheets."""
         return self._foreign - self.registered
+
+    @property
+    def of_other_tabs(self) -> set[int]:
+        """
+        Note types that are marked for other tabs of this spreadsheet. Leaves out those to
+        which the user added card types: a note that gets another note type would lose these
+        cards.
+        """
+        return {
+            i
+            for i in self._of_all_tabs - self.registered
+            if len(self._col.models.get(i)["tmpls"]) == 1
+        }
 
     @property
     def unexamined(self) -> set[int]:

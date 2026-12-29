@@ -667,6 +667,84 @@ class TestKeptNotes:
         assert sync() == {"unchanged": 32}
 
 
+class TestKeptNotesOfAnotherTab:
+    """
+    Another tab is the first one now, so rows are gone. The user does what the add-on says:
+    they keep the notes, and add the tab that has these rows, on any computer.
+    """
+
+    @pytest.fixture(autouse=True)
+    def link(self, use, publish, add_deck, content, asked):
+        """The link of the button "Share". The notes of its tab are studied."""
+        link = publish("S1", rows("old", 30))
+        assert add_deck(link) == FIRST
+        sync()
+        content()
+        asked.refused = "Delete Notes?"
+        return link
+
+    @pytest.fixture
+    def connect(self, use, publish, add_deck, link):
+        """Adds a tab on a computer: ``connect("B", questions, "7")``."""
+
+        def connect_tab(computer, questions, gid=None):
+            use(computer)
+            if cm.get_remote_decks():
+                cm.disconnect_deck(link)
+            return add_deck(publish("S1", questions, gid=gid))
+
+        return connect_tab
+
+    @pytest.mark.parametrize("computer", ["A", "B"])
+    @pytest.mark.parametrize("count", [3, 10, 20])
+    def test_both_have_some_rows(
+        self, publish, content, asked, connect, count, computer
+    ):
+        """The other tab, which is for the exam, has some of the questions."""
+        before = content()
+        publish("S1", rows("old", count))
+        assert sync() == {"unchanged": count}
+        assert f"no longer contains {30 - count} of the 30 notes" in asked.pop()
+
+        # Regression: the few notes that had a row were from both, and fitted the other tab
+        # better. So the right one got a new deck, and all notes were made again.
+        assert connect(computer, rows("old", 30), "0") == FIRST
+        assert sync() == {"unchanged": 30}
+
+        assert content() == before
+        assert not asked
+
+    @pytest.mark.parametrize("computer", ["A", "B"])
+    @pytest.mark.parametrize("is_moved", [False, True])
+    def test_no_row_is_in_both(
+        self, col, publish, content, asked, connect, link, is_moved, computer
+    ):
+        """
+        The other tab has the next unit, or the old rows are in an archive now. The deck has
+        the new notes, too, so it goes on with their tab.
+        """
+        new = {number: f"new {number}" for number in range(31, 51)}
+        publish("S1", new)
+        assert sync() == {"created": 20}
+        assert "no longer contains 30 of the 30 notes" in asked.pop()
+        assert "Is This the Right Tab?" in asked.pop()
+        if is_moved:
+            col.set_deck(col.find_cards("old"), col.decks.id("Last year"))
+        before = content()
+
+        # Regression: the notes stayed where they were, and all of them were made again.
+        assert connect(computer, rows("old", 30), "7") == SECOND
+        assert sync() == {"updated": 30}
+
+        assert content() == before
+        assert in_deck(col, "S1") == (set() if is_moved else {"old"})
+        assert sync() == {"unchanged": 30}
+        assert connect(computer, new) == FIRST
+        assert sync() == {"unchanged": 20}
+        assert content() == before
+        assert not asked
+
+
 class TestARestoredBackup:
     """
     The user restores a complete backup on computer A. Its settings then know whose the

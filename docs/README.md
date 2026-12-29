@@ -285,13 +285,14 @@ history:
   link names. When the user connects such a spreadsheet, both are downloaded
   (`decks.tabs_in_doubt()`). If they have the same rows, they are the same tab, and it goes on
   with its deck. If not, it gets a deck of its own. But the user may have put another tab in
-  front since then, or moved the rows to another one. So the questions of the notes count,
-  too (`decks._led_elsewhere()` and `decks._fits()`). Notes that the user refused to delete,
-  or has moved out of the deck, may be from rows that were gone long before. So the others
-  tell first (`decks._evidence()`). If the tab has the same rows as the one in front, but the
-  notes have other questions, only the user knows whether it is the same tab, and the window
-  tells them what to do (`decks.deck_with_other_questions()`). If there is no reply for one of
-  the two tabs, only the questions tell, and the window says so.
+  front since then, or moved the rows to another one. So the questions of the notes count, too
+  (`decks._led_elsewhere()` and `decks._fits()`). Notes that the user refused to delete, or has
+  moved out of the deck, may be from rows that were gone long before. So the others tell first
+  (`decks._evidence()`). If these come from both tabs, all notes tell which one fits better:
+  the right one also has the rows of those that the user kept. If the tab has the same rows as
+  the one in front, but the notes have other questions, only the user knows whether it is the
+  same tab, and the window tells them what to do (`decks.deck_with_other_questions()`). If
+  there is no reply for one of the two tabs, only the questions tell, and the window says so.
 - **All computers use the same tab.** One of them may go on with a copy of the tab, while the
   link on another one names none. If that one still used the first tab, it would delete the
   notes for new rows of the copy. So if the link here names no tab, a sync uses the one that the
@@ -347,6 +348,12 @@ history:
   of such a note, but another question, gets a note of its own. If its row is back with the
   same question, the note goes on, and loses the tag. Notes that the user had moved to another
   deck before their row was deleted get the tag, too, although nobody asked about them.
+- **The rows of kept notes may be in another tab now.** If the user adds that one, and it gets
+  a deck of its own, the notes go on there with their review history
+  (`NoteSync._kept_in_other_tabs()`). They get the note types of that tab, which AnkiWeb cannot
+  merge. All other notes stay with the tab they came from. If the new tab has rows of these,
+  too, the window says that their questions start from zero
+  (`decks.deck_with_same_questions()`).
 - It also asks if the notes may be those of another spreadsheet, or a copy that the user made
   of a note: if a sync wants to delete notes whose note type this version has not examined
   before, if a tab only got its deck because of the questions, or if several notes with one ID

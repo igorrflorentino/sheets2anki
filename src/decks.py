@@ -682,6 +682,20 @@ def deck_with_other_questions(
     return deck["name"] if deck else ""
 
 
+def deck_with_same_questions(col: Any, url: str, remote_deck: RemoteDeck) -> str:
+    """
+    Returns the name of the deck of another tab that has most questions of the connected one,
+    or "" if none has any.
+    """
+    found = [
+        (remote_deck.known(evidence[-1]), deck["name"])
+        for key, info in _remembered_tabs(url).items()
+        if (deck := local_deck(col, info)) and (evidence := _evidence(col, key, info))
+    ]
+    count, name = max(found, default=(0, ""))
+    return name if count else ""
+
+
 def _led_elsewhere(
     col: Any, remote_deck: RemoteDeck, deck_key: str, deck_info: dict[str, Any]
 ) -> bool:
@@ -717,9 +731,12 @@ def _fits(
         is_source = remote_deck.is_source_of(notes)
         if other is not None and other.is_source_of(notes):
             # One may be a copy of the other. But if its link leads to the first tab, that
-            # was another one if the user has moved the tabs.
-            fits_better = remote_deck.similarity(notes) > other.similarity(notes)
-            return is_source and fits_better and not info["sheet_gid"]
+            # was another one if the user has moved the tabs. That one also has the rows of
+            # the notes that the user kept, so all of them count here.
+            ours, theirs = (
+                tab.similarity(evidence[-1]) for tab in (remote_deck, other)
+            )
+            return is_source and ours > theirs and not info["sheet_gid"]
         if is_source:
             return True
     return False

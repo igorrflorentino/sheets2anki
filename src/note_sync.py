@@ -9,6 +9,8 @@ What a sync may touch, for one deck:
 - its *area*, the local deck and its subdecks without those of other spreadsheets;
 - notes of its own note types that the user moved elsewhere: they are updated where they
   are, and never moved back or deleted. One in the area comes first;
+- notes of another tab of the spreadsheet that the user kept when their rows were gone from
+  it, if these rows are in this one now;
 - nothing else. Notes of other note types belong to the user or to another spreadsheet,
   and so do those the user made by hand with a note type of the add-on.
 
@@ -27,6 +29,7 @@ from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from functools import partial
 from typing import Any
 
@@ -41,8 +44,10 @@ from .config_manager import get_enabled_students
 from .config_manager import get_remote_decks
 from .config_manager import is_auto_remove_disabled_students
 from .config_manager import is_sync_missing_students_notes
+from .config_manager import spreadsheet_of
 from .config_manager import update_deck_info
 from .debug import add_debug_message
+from .decks import deck_owners
 from .decks import get_subdeck_name
 from .decks import local_deck
 from .decks import main_deck_name
@@ -233,7 +238,10 @@ class NoteSync:
         # and those of which one has looked at every note
         self._known_types = {*self.note_types.registered}
         self._examined_types = self._known_types - self.note_types.unexamined
+        # The notes that the user kept when their rows were gone, wherever they are
+        self._tagged = {*col.find_notes(f'"tag:{cols.KEPT_TAG}"')}
         self._kept: set[int] = set()  # see ``_kept_beside_rows``
+        self._of_other_tabs: set[int] = set()  # see ``_kept_in_other_tabs``
         # Warnings about notes that do not matter if the user refuses the synchronization
         self._remarks: list[str] = []
         self._subdeck_ids: dict[str, int] = {}
@@ -261,6 +269,7 @@ class NoteSync:
         self._recognize_restored_notes()
         self._kept = self._kept_beside_rows(wanted)
         self.note_types.adopt_by_name(partial(self._is_our_type, wanted))
+        self._of_other_tabs = self._kept_in_other_tabs()
         existing, outdated, moved = self._existing_notes(wanted)
         doomed = self._doomed(outdated)
         if not self._may_replace(wanted, existing, doomed, outdated + moved):
@@ -447,10 +456,19 @@ class NoteSync:
         """
         return {
             note_id
-            for note_id in self.col.find_notes(f'"tag:{cols.KEPT_TAG}"')
+            for note_id in self._tagged
             if self._key_of(self.col.get_note(note_id)) in wanted
             and not self._is_source_of([note_id])
         }
+
+    def _kept_in_other_tabs(self) -> set[int]:
+        """
+        Returns the notes that the user kept when their rows were gone from other tabs of this
+        spreadsheet. If such a row is in this tab now, the note goes on with it.
+        """
+        if not self._tagged:
+            return set()
+        return self._anywhere_of_types(self.note_types.of_other_tabs) & self._tagged
 
     def _is_our_type(self, wanted: Mapping[str, WantedNote], note_type_id: int) -> bool:
         """
@@ -580,6 +598,7 @@ class NoteSync:
         moved, doubtful = self._elsewhere(found, outdated, wanted)
         left_alone |= self._add_missing_notes(found, wanted, moved, are_ours=True)
         left_alone |= self._add_missing_notes(found, wanted, doubtful)
+        of_others |= self._of_other_tabs
         left_alone |= self._add_missing_notes(found, wanted, of_others)
         if left_alone := left_alone - found.keys():
             self._remarks.append(
@@ -1015,13 +1034,21 @@ class NoteSync:
             self._area.add(deck_id)
         return self._subdeck_ids[name]
 
+    @cached_property
+    def _area_of_all_tabs(self) -> set[int]:
+        """The decks of this spreadsheet, also those of tabs that are not connected."""
+        owners = deck_owners(self.col)
+        return {i for i, tab in owners.items() if spreadsheet_of(tab) == self._deck_key}
+
     def _move_cards(self, note: Any, target: int) -> list[str]:
         """Moves cards to their subdeck, unless the user keeps them outside the area."""
+        is_of_other_tab = note.id in self._of_other_tabs
+        area = self._area_of_all_tabs if is_of_other_tab else self._area
         in_place: list[Any] = []
         in_filtered: list[Any] = []
         for card in note.cards():
             home = anki_ops.home_deck_id(card)
-            if home != target and home in self._area:
+            if home != target and home in area:
                 (in_filtered if card.odid else in_place).append(card)
         if in_place:
             self.col.set_deck([card.id for card in in_place], target)
