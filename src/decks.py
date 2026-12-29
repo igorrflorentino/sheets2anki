@@ -49,6 +49,7 @@ from .note_types import note_types_of_other_decks
 from .note_types import register_marked
 from .note_types import rename_deck_in_note_types
 from .options_groups import rename_options_group
+from .remote_deck import FEW_NOTES
 from .remote_deck import RemoteDeck
 from .remote_deck import row_students
 from .sheet_url import extract_gid
@@ -725,8 +726,9 @@ def _led_elsewhere(
         return False
     evidence = _evidence(col, deck_key, deck_info)
     questions = {question for notes in evidence for _, question in notes}
-    # A few notes tell nothing.
-    return len(questions) >= 10 and all(map(remote_deck.has_other_questions, evidence))
+    if len(questions) < FEW_NOTES:
+        return False
+    return all(map(remote_deck.has_other_questions, evidence))
 
 
 def _fits(

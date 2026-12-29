@@ -393,7 +393,8 @@ class TestReconnecting:
             return decks.tabs_in_doubt(col, url, content[gid])
 
         assert in_doubt(f"{link}#gid=7", None) == {}  # They were connected before.
-        assert in_doubt(link, "7") == {}
+        assert in_doubt(link, None) == {}
+        assert in_doubt(link, "7") == {"S1#7": "7"}  # This is the first one now.
         assert in_doubt(f"{link}#gid=8", "9") == {"S1#": None}
         assert in_doubt(f"{link}#gid=8", "7") == {"S1#": None, "S1#7": "7"}
         assert in_doubt(link.replace("S1", "S2"), "7") == {}
@@ -459,17 +460,19 @@ class TestReconnecting:
     @pytest.mark.parametrize(
         ("current", "older", "expected"),
         [
-            ("abcdefghi", "", True),
-            ("abcdefghij", "", False),
-            ("abc", "defghi", True),
-            ("abc", "defghij", False),
+            ("ab", "", True),
+            ("abc", "", False),
+            ("a", "b", True),
+            ("a", "bc", False),
         ],
     )
     def test_all_questions_are_others(self, goes_on, current, older, expected):
         """
-        The linked tab is the first one, but has other questions. If there were only a few,
-        the user may have changed them. If not, another tab was the first one.
+        The linked tab is the first one, but has other questions. If there were only one or
+        two, the user may have changed them. If not, another tab was the first one.
         """
+        # Regression: that took ten questions. The notes of fewer got those of this tab, also
+        # in the decks of the user.
         assert goes_on(current, older, "xyz", "xyz") == expected
 
     @pytest.mark.parametrize("is_known", [False, True])
