@@ -298,7 +298,10 @@ history:
   the tab in the link, and `followed_gid` the one that the marks name instead. If that changes,
   the user is asked before the next deletion in the deck: the notes for some rows may only be
   gone because it is another tab. They are asked, too, if the link here names a tab, but the
-  one on the computer that marked the notes does not.
+  one on the computer that marked the notes does not. That tab, and not the link, also tells
+  which note types belong to the deck (`note_types.register_marked()`). If the settings
+  remember two tabs of the spreadsheet, a mark that names none proves nothing: the note type
+  stays with the tab that has it.
 - **A name is no proof.** A deck or note type with the right name that is neither registered
   nor marked is only taken over if its notes come from the spreadsheet: at least half of them
   must have an ID and a question that are in it (`RemoteDeck.is_source_of()`). This is judged
@@ -505,6 +508,9 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   as a copy, the spreadsheet keeps the present link (`backup_settings.with_present_tabs()`): the
   notes are those of that tab now, and the one in the backup may be outdated or deleted. The
   user is told so.
+- If the link names no tab, it may have led to another one when the backup was made. So the
+  decks, the note types and their marks tell which one it was
+  (`backup_settings.tell_tabs_apart()`). If it is not the present one, both keep their decks.
 - Options groups that still exist keep their values, as whenever Anki imports a package: other
   decks of the user may have the same ones.
 - The settings take effect in the cards at once. There is one exception: mobile support stays
