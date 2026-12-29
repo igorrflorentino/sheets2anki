@@ -458,6 +458,7 @@ class TestFullRestore:
         [
             ({}, [], 0),
             ({}, ["leech", "SHEETS2ANKI::Topics::other"], 0),
+            ({}, ["marked"], 0),  # The older one has it, too.
             ({}, ["exam"], 1),
             ({"QUESTION": "another"}, [], 1),
             ({"ANSWER": "another"}, [], 1),
@@ -1760,6 +1761,22 @@ class TestPlanning:
         expected = pytest.raises(backup_decks._SameTab)
         with expected if is_same else contextlib.nullcontext():
             backup_decks._look_for_same_tab(col, plan, found)
+
+    def test_what_tells_the_cards_of_a_note_apart(self, col, deck):
+        """It must not depend on the order that the user has given the card types."""
+        deck.sync(ROW, ("2", "{{c1::a}} {{c3::b}}", "A2!", "true", "Ana"))
+        note_type, mine = deck.notes()["Ana_1"].note_type(), col.models.new_template(
+            "Mine"
+        )
+        mine["qfmt"] = "{{ANSWER}}"
+        col.models.add_template(note_type, mine)
+        col.models.reposition_template(note_type, mine, 0)
+        col.models.update_dict(note_type)
+
+        cards = backup_decks._cards_by_id(col, ("ana_",)).values()
+
+        numbers = {(card.origin.key, card.origin.number) for card in cards}
+        assert numbers == {("Ana_1", "Mine"), ("Ana_1", 0), ("Ana_2", 0), ("Ana_2", 2)}
 
     def test_students_only_one_of_both_knows(self):
         """Their notes are also those of the add-on."""
