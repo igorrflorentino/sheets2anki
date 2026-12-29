@@ -262,6 +262,7 @@ class NoteSync:
         for done, note in enumerate(wanted.values(), 1):
             self._apply(note, next(iter(existing.get(note.key, ())), None))
             self.progress(done, len(wanted))
+        self._report_copies(wanted.keys() - existing.keys())
         if outdated and self.remote.valid_note_lines == 0:
             self._report_empty_sheet(len(outdated))
         else:
@@ -590,6 +591,35 @@ class NoteSync:
         used = {note.id for notes in found.values() for note in notes}
         staying = filter(self._is_ours, map(self.col.get_note, sorted(moved - used)))
         return found, outdated, ((self._key_of(note), note) for note in staying)
+
+    def _report_copies(self, created: set[str]) -> None:
+        """
+        Tells about notes in other decks that have the ID and the question of a new one.
+
+        If two spreadsheets had the same title, and one was disconnected, version 3.0.3 gave
+        the other one's new notes its deck and its note types. But such notes may also be
+        those of a copy of this spreadsheet that it forgot, so they do not go on here.
+
+        Args:
+            created: The keys of the new notes.
+        """
+        types = self.note_types
+        known = types.registered | types.foreign
+        others = anki_ops.add_on_note_type_ids(self.col) - known
+        copies = {
+            key
+            for note_id in (self._anywhere_of_types(others) if created else ())
+            if (key := self._key_of(self.col.get_note(note_id))) in created
+            and self._is_source_of([note_id])
+        }
+        if copies:
+            self.stats.warnings.append(
+                f"{len(copies)} note(s) were created, although another deck has one with "
+                f"the same '{cols.identifier}' and question: {_listed(copies)}. Older "
+                f"versions of this add-on put some notes into the deck of another "
+                f"spreadsheet with the same title. These stay as they are, because they "
+                f"may belong there. Delete them in the Browser if you do not need them."
+            )
 
     def _may_be_of(self, wanted: WantedNote, note: Any) -> bool:
         """

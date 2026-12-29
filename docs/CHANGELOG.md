@@ -103,6 +103,9 @@ first one. If you say no, nothing in the deck changes, and you can correct the s
 - An error while searching for notes created all of them a second time.
 - Two new rows with the same ID led to two notes. Now there is one, with the content of the
   last row.
+- If two spreadsheets had the same title, and you disconnected one of them, each sync created
+  the new notes of the other one again, in the deck of the first one. They come into their own
+  deck now, and the summary of the sync tells you if there are such copies.
 - If the title of a spreadsheet could not be read, its deck was renamed to a part of its id.
 - A sheet without the column `QUESTION` emptied all questions. It is reported now.
 - Links with `/u/0/` were refused, and the tab in a link was ignored. New decks use the tab whose

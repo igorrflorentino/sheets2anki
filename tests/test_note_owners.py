@@ -187,6 +187,37 @@ class TestSpreadsheetsWithTheSameTitle:
             note.load()
             assert note["QUESTION"].startswith("old")
 
+    @pytest.mark.parametrize("is_forgotten", [False, True])
+    def test_new_notes_in_the_deck_of_the_other_one(
+        self, col, connect, students, is_forgotten
+    ):
+        """
+        Version 3.0.3 put them there once the other one was disconnected, and made them
+        again in each synchronization.
+        """
+        students("Ana")
+        first, second = connect("S1"), connect("S2")
+        first.sync(*self.OLD)
+        second.sync(*self.NEW)
+        copy = col.new_note(first.notes()["Ana_0"].note_type())
+        copy["ID"], copy["QUESTION"], copy["ANSWER"] = "Ana_5", "new 5", "b"
+        col.add_note(copy, first.notes()["Ana_0"].cards()[0].did)
+        if is_forgotten:
+            first.forget()
+        rows = [*self.NEW, *([str(n), f"new {n}", "b", "true", "Ana"] for n in (5, 6))]
+
+        stats = second.sync(*rows)
+
+        assert counts(stats) == {"created": 2, "unchanged": 3}
+        assert len(stats.warnings) == is_forgotten
+        for warning in stats.warnings:
+            # It also stays if it belongs to a copy of this spreadsheet.
+            assert "1 note(s) were created, although another deck has one" in warning
+            assert "question: Ana_5." in warning
+        stats = second.sync(*rows)
+        assert counts(stats) == {"unchanged": 5}
+        assert not stats.warnings
+
     @pytest.mark.parametrize("are_settings_lost", [False, True])
     def test_a_copy_of_the_spreadsheet(self, col, connect, students, are_settings_lost):
         """Both have a deck, and the first one has a student more until now."""
