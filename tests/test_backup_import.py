@@ -221,10 +221,56 @@ class TestCards:
         copy.fields = [*deck.notes()["Ana_1"].fields]
         copy["ANSWER"] = "changed"
         col.add_note(copy, col.decks.id("Exam"))
+        col.db.execute("update notes set usn = 5, mod = 5")
 
         bs.restore_backup(path)
 
         assert len(col.find_cards("deck:Exam")) == 2
+        copy.load()
+        assert (copy.usn, copy.mod) == (5, 5)  # The note itself did not change.
+
+    def test_a_text_is_back(self, col, deck, note_type, path):
+        """With it, there is a card of a card type that was added since."""
+        note_type.add_field("Hint")
+        note = deck.notes()["Ana_1"]
+        write(col, note, Hint="then")
+        bs.create_backup(path, with_deck=True)
+        note.load()
+        write(col, note, Hint="")
+        note_type.add_card_type("Mine", front="Hint")
+        note_type.add_card_type("Other")
+        assert intervals(col, "ID:Ana_1").keys() == {
+            ("Ana_1", "Card 1"),
+            ("Ana_1", "Other"),
+        }
+
+        bs.restore_backup(path)
+
+        assert intervals(col, "ID:Ana_1").keys() == {
+            ("Ana_1", "Card 1"),
+            ("Ana_1", "Mine"),
+            ("Ana_1", "Other"),
+        }
+
+
+def test_two_notes_whose_ids_are_taken(col, add_basic):
+    """Each gets another id, and keeps its cards."""
+    notes = [add_basic("Mine", text) for text in ("a", "b", "c", "d")]
+    ids = {"a": -5, "b": -1004, "c": 5, "d": 1004}
+    cards = {note["Front"]: note.card_ids() for note in notes}
+    for note in notes:
+        new_id = ids[note["Front"]]
+        aside = backup_import._ASIDE if new_id < 0 else ""
+        change = "update notes set id = ?, guid = guid || ? where id = ?"
+        col.db.execute(change, new_id, aside, note.id)
+        col.db.execute("update cards set nid = ? where nid = ?", new_id, note.id)
+
+    backup_import._put_back(col)
+
+    found = {note["Front"]: note for note in map(col.get_note, col.find_notes(""))}
+    assert {text: note.card_ids() for text, note in found.items()} == cards
+    assert (found["a"].id, found["b"].id) == (5, 1004)
+    assert {note.guid for note in found.values()} == {note.guid for note in notes}
 
 
 def test_what_a_package_has_of_a_note_that_stayed(col, deck, note_type, path):
