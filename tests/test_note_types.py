@@ -8,6 +8,7 @@ import pytest
 
 from src import anki_ops
 from src import config_manager as cm
+from src import decks
 from src import naming
 from src import note_types
 from src import templates_and_definitions as cols
@@ -375,6 +376,7 @@ class TestDeckNoteTypes:
         cm.register_note_types(second.url, {shared: "x"})
         if not has_marks:
             without_marks(col)
+        decks.apply_marks(col)
 
         types = self.types(col, first)
         assert types.registered == {mine, shared}

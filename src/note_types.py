@@ -9,6 +9,7 @@ note types also have a mark that says it (see ``note_type_marks``).
 import copy
 import re
 from collections.abc import Callable
+from collections.abc import Container
 from collections.abc import Iterable
 from collections.abc import Mapping
 from typing import Any
@@ -25,11 +26,9 @@ from .config_manager import get_global_student_config
 from .config_manager import get_known_decks
 from .config_manager import get_meta
 from .config_manager import get_remote_decks
-from .config_manager import known_decks
 from .config_manager import register_note_types
 from .config_manager import save_meta
 from .config_manager import tab_in_use
-from .config_manager import tab_of
 from .config_manager import unique_names
 from .config_manager import update_deck_info
 from .debug import add_debug_message
@@ -93,15 +92,21 @@ def note_type_owners(
     return owners
 
 
-def note_types_of_deck(col: Any, deck_info: dict[str, Any]) -> set[int]:
+def note_types_of_deck(
+    col: Any, deck_info: dict[str, Any], students: list[str] | None = None
+) -> set[int]:
     """
     Returns the note types registered for a deck.
 
     Leaves out those of the user's own. Older versions also registered them, if they had
     cards in the local deck.
+
+    Args:
+        students: See ``note_type_owners``.
     """
     registered = {int(note_type_id) for note_type_id in deck_info["note_types"]}
-    return registered & add_on_note_type_ids(col) | note_type_owners(deck_info).keys()
+    owners = note_type_owners(deck_info, students)
+    return registered & add_on_note_type_ids(col) | owners.keys()
 
 
 def note_types_of_other_decks(deck_key: str) -> set[int]:
@@ -114,28 +119,29 @@ def note_types_of_other_decks(deck_key: str) -> set[int]:
     }
 
 
-def register_marked(col: Any) -> Marks:
+def register_marked(
+    deck_info: dict[str, Any], tab: str, marks: Marks, of_others: Container[int]
+) -> None:
     """
-    Corrects in the settings which note types belong to each spreadsheet, connected or not,
-    as far as their marks tell. ``decks.apply_marks`` does the same for the decks, too.
+    Corrects which note types belong to a spreadsheet, connected or not, as far as their
+    marks tell.
 
-    Returns:
-        The marks.
+    Args:
+        deck_info: What the settings know about it. This is changed.
+        tab: The one that its notes come from (see ``decks.gid_in_use``).
+        of_others: The note types of the others. A mark that names no tab proves nothing
+            about these: another tab may have been the first one at that time.
     """
-    marks = Marks(col)
-    meta = get_meta()
-    for deck_key, info in known_decks(meta).items():
-        tab, registered = tab_of(deck_key, info), info["note_types"]
-        others = marks.of_others(tab)
-        for note_type_id in [i for i in registered if int(i) in others]:
-            del registered[note_type_id]
-        for note_type_id, mark in marks.of(tab).items():
-            name = naming.note_type_name(info["remote_deck_name"], *mark.owner)
+    registered, is_named = deck_info["note_types"], not tab.endswith("#")
+    wrong = marks.of_others(tab)
+    for note_type_id in [i for i in registered if int(i) in wrong]:
+        del registered[note_type_id]
+    for note_type_id, mark in marks.of(tab).items():
+        if is_named or note_type_id not in of_others:
+            name = naming.note_type_name(deck_info["remote_deck_name"], *mark.owner)
             registered.setdefault(str(note_type_id), name)
             # Whoever marked it has examined its notes.
-            info["unclear_notes"].setdefault(str(note_type_id), [])
-    save_meta(meta)
-    return marks
+            deck_info["unclear_notes"].setdefault(str(note_type_id), [])
 
 
 def note_types_by_title(
@@ -165,24 +171,27 @@ def note_types_by_title(
 class DeckNoteTypes:
     """
     Finds the note types of one spreadsheet, creating those that do not exist yet. Corrects
-    the settings before (see ``register_marked``).
+    what the settings know about them before (see ``register_marked``).
 
     Args:
         deck_ids: The local decks of the spreadsheet.
     """
 
     def __init__(self, col: Any, url: str, deck_ids: Iterable[int]) -> None:
-        marks = register_marked(col)
         self._col = col
         self._url = url
         self._deck_key = get_deck_id(url)
-        deck_info = get_remote_decks()[self._deck_key]
+        self._foreign = note_types_of_other_decks(self._deck_key)
+        marks, meta = Marks(col), get_meta()
+        deck_info = meta["decks"][self._deck_key]
+        self._tab = tab_in_use(self._deck_key, deck_info)
+        register_marked(deck_info, self._tab, marks, self._foreign)
+        save_meta(meta)
         self._deck = deck_info["remote_deck_name"]
         self.owners = note_type_owners(deck_info)
         self.registered = note_types_of_deck(col, deck_info)
         self._in_deck = note_counts(col, deck_ids)
         self._anywhere = note_counts(col)
-        self._tab = tab_in_use(self._deck_key, deck_info)
         self._marked = marks.of(self._tab)
         self._in_doubt = marks.in_doubt(self._tab)
         # Those with notes that a restore has brought back, on any computer. They may be from
@@ -190,7 +199,6 @@ class DeckNoteTypes:
         self.restored = marks.restored
         # Certainly those of another spreadsheet, or of another tab
         self.marked_for_others = marks.of_others(self._tab)
-        self._foreign = note_types_of_other_decks(self._deck_key)
         self._foreign |= self.marked_for_others
         # Whether the settings know the note types of any notes in the deck
         self.knows_deck = any(self._in_deck[i] for i in self.registered)

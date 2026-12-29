@@ -768,6 +768,120 @@ class TestAnotherTab:
         use("B")
         assert sync() == {"unchanged": 12}
 
+    def test_each_was_the_first_one(self, use, publish, add_deck, content, asked):
+        """
+        The user had the links that name both tabs, and then that of the button "Share". It
+        led to another one on each computer. So the marks do not tell the tabs apart.
+        """
+        first, second = rows("first"), rows("second", 20)
+
+        def connect(questions, gid=None):
+            for info in cm.get_remote_decks().values():
+                cm.disconnect_deck(info["remote_deck_url"])
+            return add_deck(publish("S1", questions, gid=gid))
+
+        for computer in "AB":
+            use(computer)
+            assert connect(second, "5") == FIRST
+            sync()
+            assert connect(first, "0") == SECOND
+            sync()
+        before = content()
+        use("A")
+        assert connect(first) == SECOND
+        assert sync() == {"unchanged": 12}
+        use("B")
+        assert connect(second) == FIRST
+        assert sync() == {"unchanged": 20}
+
+        # Regression: the notes of both tabs counted as those of the first one here. So it
+        # seemed to be another one, and all its notes were made again.
+        use("A")
+        assert connect(first, "0") == SECOND
+        assert sync() == {"unchanged": 12}
+
+        assert content() == before
+        assert not asked
+
+
+class TestATabInFront:
+    """
+    Both computers have the link of the button "Share". Then the teacher puts a new tab in
+    front. On computer B, the user keeps the notes and wants both: the former tab with the
+    link that names it, as the add-on advises, and the new one with that of the button.
+    """
+
+    @pytest.fixture(autouse=True)
+    def connect(self, use, publish, add_deck, content, asked):
+        """Gives this computer the link of a tab."""
+
+        def connect_tab(questions, gid=None):
+            for info in cm.get_remote_decks().values():
+                cm.disconnect_deck(info["remote_deck_url"])
+            return add_deck(publish("S1", questions, "Ana, Bia", gid=gid))
+
+        for computer in "AB":
+            use(computer)
+            assert connect_tab(rows("old")) == FIRST
+            sync()
+        content()
+        publish("S1", rows("new", 20), "Ana, Bia")
+        asked.reply = False
+        assert sync() == {}
+        assert "Replace Questions" in asked.pop()
+        assert connect_tab(rows("old"), "0") == FIRST
+        assert sync() == {"unchanged": 24}
+        assert connect_tab(rows("new", 20)) == SECOND
+        assert sync() == {"created": 40}
+        return connect_tab
+
+    def test_new_rows(self, use, publish, content, asked):
+        # Regression: computer A goes on with the former tab, because the marks name it. But
+        # it also took over the note types of the new one, whose link names no tab. So its
+        # notes got the text of the new rows.
+        before = content()
+        publish("S1", rows("old", 14), "Ana, Bia", gid="0")
+
+        use("A")
+        assert sync() == {"created": 4, "unchanged": 24}
+        use("B")
+        assert sync() == {"unchanged": 40}
+
+        assert before.items() <= content().items()
+        assert not asked
+
+    @pytest.mark.parametrize("synchronized", [True, False])
+    def test_the_other_computer_wants_both_too(
+        self, use, connect, content, asked, synchronized
+    ):
+        before = content()
+        use("A")
+        if synchronized:
+            assert sync() == {"unchanged": 24}
+
+        assert connect(rows("new", 20)) == SECOND
+        assert sync() == {"unchanged": 40}
+        assert connect(rows("old"), "0") == FIRST
+        assert sync() == {"unchanged": 24}
+
+        assert content() == before
+        assert not asked
+
+    def test_going_back(self, use, connect, content, asked):
+        """Computer A must not give the notes of the new tab the mark of the former one."""
+        before = content()
+        use("A")
+        assert sync() == {"unchanged": 24}
+
+        use("B")
+        assert connect(rows("old"), "0") == FIRST
+        assert sync() == {"unchanged": 24}
+        assert connect(rows("new", 20)) == SECOND
+        assert sync() == {"unchanged": 40}
+
+        assert content() == before
+        assert not asked
+
 
 class TestTheTabInUse:
     """
@@ -936,6 +1050,33 @@ class TestTheTabInUse:
         use("A")
         assert sync() == {"unchanged": 13}
         assert content().keys() == before.keys()
+        assert not asked
+
+    @pytest.mark.parametrize("count", [1, 5])
+    def test_a_backup_from_before_the_first_clozes(
+        self, use, publish, connect, content, asked, tmp_path, count
+    ):
+        # Regression: this computer did not know that the note type for clozes is one of this
+        # deck, because the link of the other one names the tab. So a restore kept the notes
+        # that had it, next to those in the backup.
+        connect("B", "7", rows("q"))
+        before = content()
+        use("A")
+        backup_system.create_backup(tmp_path / "a.zip", with_deck=True)
+        clozes = {n: f"{{{{c1::cloze}}}} {n}" for n in range(1, count + 1)}
+        publish("S1", rows("q") | clozes, gid="7")
+        use("B")
+        assert sync() == {"updated": count, "unchanged": 12 - count}
+
+        use("A")
+        restored = backup_system.restore_backup(tmp_path / "a.zip")
+
+        assert restored.kept_cards == 0
+        assert content() == before
+        for name in "AB":
+            use(name)
+            sync()
+            assert content().keys() == before.keys()
         assert not asked
 
     def test_a_third_computer(self, publish, connect, asked):

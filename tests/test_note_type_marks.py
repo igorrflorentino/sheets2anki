@@ -458,7 +458,7 @@ class TestBackups:
 
 
 class TestSettings:
-    """The marks correct what the settings know (see ``register_marked``)."""
+    """The marks correct what the settings know (see ``decks.apply_marks``)."""
 
     ROWS = tuple((str(n), f"q{n}", "a", "true", "Ana") for n in range(3))
 
@@ -482,7 +482,7 @@ class TestSettings:
         deck.sync(*self.ROWS)
         [note_type_id] = map(int, deck.info["note_types"])
         deck.as_in_303()
-        note_types.register_marked(col)
+        decks.apply_marks(col)
         assert not Marks(col).of("S1#")
 
         deck.sync(*self.ROWS)
@@ -526,7 +526,7 @@ class TestSettings:
         if not is_connected:
             cm.disconnect_deck(first.url)
 
-        note_types.register_marked(col)
+        decks.apply_marks(col)
 
         known = {
             info["remote_deck_name"]: info for info in cm.get_known_decks().values()
@@ -576,13 +576,111 @@ class TestSettings:
             assert note_type_id in types.registered
             cm.forget_deck("S1#7")
 
+    @pytest.mark.parametrize("is_connected", [True, False])
+    def test_the_link_of_another_computer_names_the_tab(
+        self, col, connect, add_type, is_connected
+    ):
+        # Regression: a note type that was made for a link without a tab counted as one of
+        # this deck, too. But it is from another tab, which is the first one now.
+        deck, other = connect("S1"), connect("S2", "Physics")
+        deck.sync(*self.ROWS)
+        [note_type_id] = map(int, deck.info["note_types"])
+        put_mark(col, note_type_id, "S1#7", "Ana", BASIC)
+        same, wrong, made_here = map(add_type, ("S1#7", "S1#8", "S1#"))
+        cm.register_note_types(deck.url, {wrong: "1", made_here: "2"})
+        add_type("S1#")
+        # Version 3.0.3 registered it for another spreadsheet, too.
+        cm.register_note_types(other.url, {note_type_id: "3"})
+        if not is_connected:
+            cm.disconnect_deck(deck.url)
+
+        decks.apply_marks(col)
+
+        known = {
+            tab: {*map(int, info["note_types"])}
+            for tab, info in cm.decks_by_tab(cm.get_meta()).items()
+        }
+        assert known == {"S1#": {note_type_id, same, made_here}, "S2#": set()}
+
+    def test_only_another_computer_synchronized_a_deck(self, col, connect):
+        """It is disconnected now. So only the notes in it tell which tab it belongs to."""
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        [note_type_id] = map(int, deck.info["note_types"])
+        put_mark(col, note_type_id, "S1#7", "Ana", BASIC)
+        cm.update_deck_info("S1", note_types={})
+        cm.disconnect_deck(deck.url)
+
+        decks.apply_marks(col)
+
+        [info] = cm.get_known_decks().values()
+        assert [*map(int, info["note_types"])] == [note_type_id]
+
+    @pytest.mark.parametrize("is_in_the_deck", [True, False])
+    def test_notes_that_the_user_moved(self, col, connect, add_type, is_in_the_deck):
+        """
+        The link names no tab. These notes tell that it is tab 7, also if they are at another
+        level of the deck, or in another one. In their place, there are two of tab 8 now.
+        """
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        [note_type_id] = map(int, deck.info["note_types"])
+        put_mark(col, note_type_id, "S1#7", "Ana", BASIC)
+        cards, other = [*col.find_cards("")], add_type("S1#8")
+        place = col.get_card(cards[0]).did
+        if is_in_the_deck:
+            col.set_deck(cards[1:], deck.deck_id)
+            cm.register_note_types(
+                deck.url, {other: "Sheets2Anki - Biology - Ana - Basic"}
+            )
+        else:
+            col.set_deck(cards, col.decks.id("Mine"))
+        for question in ("other 1", "other 2"):
+            note = col.new_note(col.models.get(other))
+            note["QUESTION"] = question
+            col.add_note(note, place)
+
+        decks.apply_marks(col)
+
+        assert [*map(int, deck.info["note_types"])] == [note_type_id]
+        assert decks.gid_in_use(col, "S1") == "7"
+        assert (decks.local_deck(col, deck.info) is not None) == is_in_the_deck
+
+    def test_a_correction_is_stored(self, col, connect, add_type):
+        deck = connect("S1", gid="7")
+        ours, other = add_type("S1#7"), add_type("S1#8")
+        cm.register_note_types(deck.url, {other: "1"})
+
+        note_types.DeckNoteTypes(col, deck.url, [])
+
+        assert [*map(int, deck.info["note_types"])] == [ours]
+
+    def test_a_mark_that_names_no_tab(self, col, connect, add_type):
+        """Another tab was the first one when it was made. The settings know which one."""
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        ours, other = {*map(int, deck.info["note_types"])}, add_type("S1#", CLOZE)
+        info = cm.create_deck_info(deck.url, None, "Other", "Biology", sheet_gid="7")
+        info["note_types"] = {str(other): "Sheets2Anki - Biology - Ana - Cloze"}
+        meta = cm.get_meta()
+        meta["disconnected_decks"]["S1#7"] = cm.what_is_remembered(info)
+        cm.save_meta(meta)
+
+        decks.apply_marks(col)
+        types = note_types.DeckNoteTypes(col, deck.url, [deck.deck_id])
+        types.adopt_by_name(lambda _: True)
+
+        assert types.registered == ours
+        assert {*map(int, deck.info["note_types"])} == ours
+        assert info["note_types"] == cm.get_known_decks()["S1#7"]["note_types"]
+
     def test_what_is_known_about_unclear_notes_stays(self, col, connect):
         deck = connect("S1")
         deck.sync(*self.ROWS)
         [note_type_id] = deck.info["note_types"]
         cm.update_deck_info("S1", unclear_notes={note_type_id: [7]})
 
-        note_types.register_marked(col)
+        decks.apply_marks(col)
 
         assert deck.info["unclear_notes"] == {note_type_id: [7]}
 

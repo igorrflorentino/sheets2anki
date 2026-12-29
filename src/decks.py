@@ -41,6 +41,7 @@ from .debug import add_debug_message
 from .note_type_marks import Mark
 from .note_type_marks import Marks
 from .note_type_marks import move_marks
+from .note_types import known_students
 from .note_types import note_type_owners
 from .note_types import note_types_by_title
 from .note_types import note_types_of_deck
@@ -514,7 +515,7 @@ def _learn_from_marks(col: Any, url: str) -> None:
     # The one that no link named may be one of the others, so it comes last.
     for tab in sorted(found, key=lambda tab: tab.endswith("#")):
         _remember_tab(col, url, tab, found[tab])
-    register_marked(col)
+    apply_marks(col)
 
 
 def _name_remembered_tabs(col: Any, url: str) -> None:
@@ -523,37 +524,19 @@ def _name_remembered_tabs(col: Any, url: str) -> None:
     have connected them with a link that named no tab, and on another computer with one that
     does.
     """
-    meta = get_meta()
+    sources, meta = _Sources(col), get_meta()
     disconnected = meta["disconnected_decks"]
-    by_tab = _notes_by_tab(col)
     for old in _remembered_tabs(url):
         # They stay in this order: ``known_title`` needs the one that was connected last.
         info = disconnected.pop(old)
-        ids = {int(note_type_id) for note_type_id in info["note_types"]}
-        # If it was never synchronized here, only another computer put notes into its deck.
-        ids = ids or {*by_tab[old].in_place}
-        info["sheet_gid"] = info["sheet_gid"] or _marked_gid(col, old, ids) or None
-        new = tab_of(old, info)
+        new = sources.of_remembered(old, info)
+        info["sheet_gid"] = new.partition("#")[2] or None
         if new in disconnected:
             other = disconnected.pop(new)
             add_knowledge(info, other)
             info["deletion_declined"] |= other["deletion_declined"]
         disconnected[new] = info
     save_meta(meta)
-
-
-def _marked_gid(col: Any, deck_key: str, note_type_ids: set[int]) -> str | None:
-    """
-    Returns what the marks of these note types tell about the tab that the notes of a
-    spreadsheet come from (see ``Marks.gid_of``).
-
-    The notes in its decks count. If there are none, the user may have moved them.
-    """
-    counts = anki_ops.note_counts(col, own_area(col, deck_key))
-    if note_type_ids.isdisjoint(counts):
-        counts = anki_ops.note_counts(col)
-    notes = {i: counts[i] for i in note_type_ids if counts[i]}
-    return Marks(col).gid_of(deck_key, notes or dict.fromkeys(note_type_ids, 1))
 
 
 def _remember_tab(col: Any, url: str, tab: str, marks: Mapping[int, Mark]) -> None:
@@ -803,12 +786,36 @@ def _move_marks(col: Any, before_key: str, tab: str) -> None:
     move_marks(col, ours, tab)
 
 
+def _marked_gid(
+    marks: Marks,
+    tab: str,
+    note_type_ids: set[int],
+    in_decks: Counter[int],
+    anywhere: Counter[int],
+) -> str | None:
+    """
+    Returns what the marks of these note types tell about the tab that the notes of a
+    spreadsheet come from (see ``Marks.gid_of``).
+
+    The notes in its decks count. If there are none, the user may have moved them.
+
+    Args:
+        tab: Any tab of the spreadsheet.
+        in_decks, anywhere: The number of notes of each note type.
+    """
+    counts = anywhere if note_type_ids.isdisjoint(in_decks) else in_decks
+    notes = {i: counts[i] for i in note_type_ids if counts[i]}
+    return marks.gid_of(tab, notes or dict.fromkeys(note_type_ids, 1))
+
+
 def _gids_to_use(
     col: Any, deck_key: str, deck_info: dict[str, Any]
 ) -> tuple[str | None, str | None]:
     """Returns the gid for ``gid_in_use``, and what ``_marked_gid`` tells."""
     ours = note_types_of_deck(col, deck_info) - note_types_of_other_decks(deck_key)
-    marked = _marked_gid(col, deck_key, ours)
+    in_decks = anki_ops.note_counts(col, own_area(col, deck_key))
+    anywhere = anki_ops.note_counts(col)
+    marked = _marked_gid(Marks(col), deck_key, ours, in_decks, anywhere)
     return deck_info["sheet_gid"] or marked or None, marked
 
 
@@ -1067,19 +1074,79 @@ def apply_marks(col: Any) -> None:
     become empty, and then that one was connected on another computer, whose settings do not
     know whose deck it is.
     """
-    marks = register_marked(col)
+    sources, meta = _Sources(col), get_meta()
+    tabs = _register_marked(col, meta, sources)
     add_on = anki_ops.add_on_note_type_ids(col)
-    by_tab = _notes_by_tab(col)
-    meta = get_meta()
     for tab, info in decks_by_tab(meta).items():
-        others = marks.of_others(tab)
+        others = sources.marks.of_others(tabs[tab])
         ours = (add_on | {int(i) for i in info["note_types"]}) - others
-        in_place = by_tab[tab].in_place.keys()
+        in_place = sources.notes[tab].in_place.keys()
         deck = local_deck(col, info)
         if deck and in_place & others and not in_place & ours:
             add_debug_msg(f"'{deck['name']}' belongs to another spreadsheet than {tab}")
             remove_local_decks(info, {int(deck["id"])})
     save_meta(meta)
+
+
+class _Sources:
+    """
+    Tells for all spreadsheets which tab their notes come from. If the link of one does not
+    name the tab, the one on another computer may (see ``gid_in_use``).
+    """
+
+    def __init__(self, col: Any) -> None:
+        self.marks = Marks(col)
+        self.notes = _notes_by_tab(col)
+        self._anywhere = anki_ops.note_counts(col)
+
+    def of(self, tab: str, note_type_ids: set[int]) -> str:
+        """
+        Args:
+            tab: The one that the link leads to.
+            note_type_ids: The note types that only this spreadsheet has.
+        """
+        if not tab.endswith("#"):
+            return tab
+        in_decks = self.notes[tab].moved + self.notes[tab].in_place
+        gid = _marked_gid(self.marks, tab, note_type_ids, in_decks, self._anywhere)
+        return tab_key(tab, gid)
+
+    def of_remembered(self, tab: str, deck_info: dict[str, Any]) -> str:
+        """Like ``of``, for a disconnected tab."""
+        ids = {int(note_type_id) for note_type_id in deck_info["note_types"]}
+        # If it was never synchronized here, only another computer put notes into its deck.
+        return self.of(tab, ids or {*self.notes[tab].in_place})
+
+
+def _register_marked(
+    col: Any, meta: dict[str, Any], sources: _Sources
+) -> dict[str, str]:
+    """
+    Corrects in the settings which note types belong to each spreadsheet.
+
+    Returns:
+        The tab that the notes of each one come from, by the tab that its link leads to.
+    """
+    decks, students = decks_by_tab(meta), known_students(meta["students"])
+    connected = {tab_of(key, info) for key, info in meta["decks"].items()}
+    tabs: dict[str, str] = {}
+    # What the marks tell about one whose link names no tab depends on the note types of
+    # the others. So it comes last.
+    for tab in sorted(decks, key=lambda tab: tab.endswith("#")):
+        info = decks[tab]
+        of_others = {
+            int(note_type_id)
+            for other in decks.keys() - {tab}
+            if spreadsheet_of(other) == spreadsheet_of(tab)
+            for note_type_id in decks[other]["note_types"]
+        }
+        if tab in connected:
+            ours = note_types_of_deck(col, info, students) - of_others
+            tabs[tab] = sources.of(tab, ours)
+        else:
+            tabs[tab] = sources.of_remembered(tab, info)
+        register_marked(info, tabs[tab], sources.marks, of_others)
+    return tabs
 
 
 def _is_synchronized_here(col: Any, deck_info: dict[str, Any]) -> bool:
