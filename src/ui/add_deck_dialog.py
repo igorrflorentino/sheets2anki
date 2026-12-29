@@ -64,6 +64,10 @@ _NOT_COMPARED = (
     "not be downloaded, so the add-on cannot compare the two ({}). Check below whether it "
     "goes on with the right deck, or paste the link again for another try."
 )
+_ALREADY_REGISTERED = (
+    "Already registered as: {}. Only one tab of a spreadsheet can be connected at a time. To "
+    "use another one, disconnect that deck first, without deleting its local data."
+)
 _SAME_TITLE = "Another deck is already called '{}', so this one becomes '{}'."
 _OTHER_QUESTIONS = (
     "The notes in '{}' have other questions, so this tab gets a deck of its own. If it is "
@@ -482,7 +486,7 @@ class AddDeckDialog(QDialog):
             self._show_status("Please enter a valid Google Sheets URL", "error")
         elif deck_info := get_deck_info(url):
             name = current_name(mw.col, deck_info)
-            self._show_status(f"Already registered as: {name}", "error")
+            self._show_status(_ALREADY_REGISTERED.format(name), "error")
         else:
             self._show_status("Validating URL...", "validating")
             self.validation_timer.start(_TYPING_PAUSE_MS)

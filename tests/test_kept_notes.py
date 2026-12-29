@@ -330,17 +330,44 @@ class TestKeptNotesOfAnotherTab:
         assert counts(deck.sync(*self.ROWS, headers=FULL)) == {"unchanged": 4}
 
     def test_another_question(self, col, deck, kept):
-        """The row has the number of one, but is not that one's."""
+        """The row was corrected since then, or is not that of the kept note."""
         rows = [["3", "not that", "a", "true", "Ana"], *self.ROWS[:2]]
 
         stats = deck.sync(*rows, headers=FULL)
 
         assert counts(stats) == {"created": 1, "updated": 3}
-        assert not stats.warnings
+        # Regression: nobody said that its reviews stay behind.
+        [warning] = stats.warnings
+        assert "1 note(s) in Anki have the 'ID' of a row, but another" in warning
+        assert "question: Ana_3. They may" in warning
         note = col.get_note(kept["Ana_3"].id)
         assert (note["QUESTION"], note.mid) == ("other", kept["Ana_3"].mid)
         assert note.has_tag(cols.KEPT_TAG)
-        assert counts(deck.sync(*rows, headers=FULL)) == {"unchanged": 4}
+        stats = deck.sync(*rows, headers=FULL)
+        assert counts(stats) == {"unchanged": 4} and not stats.warnings
+
+    @pytest.mark.parametrize(
+        ("others", "is_same"), [((3, 4), True), ((2, 3, 4), False)]
+    )
+    def test_other_rows_with_the_same_numbers(
+        self, connect, students, remote_deck, others, is_same
+    ):
+        """Most units begin with number 1. So most questions have to be the same."""
+        students("Ana")
+        rows = [[str(i), f"q {i}", "a", "true", "Ana"] for i in range(1, 5)]
+        deck = connect(gid="0")
+        deck.sync(*rows)
+        deck.sync(*self.NEW_ROWS)
+        config_manager.disconnect_deck(deck.url)
+        for i in others:
+            rows[i - 1][1] = f"another {i}"
+        deck = connect(gid="7", content=remote_deck(*rows))
+        assert deck.info["local_deck_name"] == "Sheets2Anki::Biology_2"
+
+        stats = deck.sync(*rows)
+
+        assert counts(stats) == {"created": len(others), "updated": 4 - len(others)}
+        assert len(stats.warnings) == is_same
 
     def test_a_card_type_of_the_user(self, col, deck, kept):
         """With another note type, the note would lose the card of this card type."""
@@ -630,24 +657,48 @@ class TestKeptNotesInsteadOfNewOnes:
         assert deck.notes()["Ana_B_1"].id != kept.id
         assert counts(deck.sync(row)) == {"unchanged": 1}
 
-    @pytest.mark.parametrize("studied", ["original", "copy", None])
-    def test_a_copy_of_a_new_one(self, col, deck, old, study, studied):
-        """If one of both is in use, the kept note does not take the place of the other."""
+    def test_a_copy_of_a_new_one(self, col, deck, old):
+        """The user has made it. So the kept note does not take the place of both."""
         new = deck.notes()["Ana_1"]
         copy_of_it = col.new_note(new.note_type())
         copy_of_it.fields, copy_of_it.tags = [*new.fields], new.tags
+        copy_of_it["QUESTION"], copy_of_it["ANSWER"] = "Is it not?", "No"
         col.add_note(copy_of_it, new.cards()[0].did)
-        both = {new.id, copy_of_it.id}
-        if studied:
-            study(copy_of_it if studied == "copy" else new, reviews=1)
 
+        # Regression: it was deleted, because the user has not studied it yet.
         stats = deck.sync(*self.ROWS)
 
-        same = {"unchanged": 1} if studied else {}
-        assert counts(stats) == {"updated": 12 - len(same), **same}
+        assert counts(stats) == {"updated": 11, "unchanged": 1}
         in_deck = {*col.find_notes("deck:Sheets2Anki::Biology_2::*")}
-        kept = {*self.ids(old).values()}
-        assert in_deck == (kept - {old["Ana_1"].id} | both if studied else kept)
+        kept = {*self.ids(old).values()} - {old["Ana_1"].id}
+        assert in_deck == kept | {new.id, copy_of_it.id}
+        assert "more than once" in stats.warnings[0]
+        assert "1 note(s) that you kept (Ana_1) are in the" in stats.warnings[1]
+
+    def test_the_answers_were_corrected(self, deck, old, study):
+        """With the same IDs, that does not make another question of it."""
+        for note in deck.notes().values():
+            study(note, reviews=1)
+
+        # Regression: only those with the same answer were mentioned.
+        stats = deck.sync(
+            *([row[0], row[1], "corrected", *row[3:]] for row in self.ROWS)
+        )
+
+        assert counts(stats) == {"updated": 12}
+        [warning] = stats.warnings
+        assert f"The questions of {len(old)} note(s) that you kept (" in warning
+
+    def test_other_rows_with_the_same_questions(self, keep, switch_to):
+        """Neither their IDs nor their answers tell that they are the same."""
+        keep()
+        rows = [[f"new {row[0]}", row[1], "other", *row[3:]] for row in self.ROWS]
+        deck = switch_to("9", *rows)
+
+        stats = deck.sync(*rows)
+
+        assert counts(stats) == {"created": 12}
+        assert not stats.warnings
 
     def test_a_new_one_with_more_reviews(self, deck, study):
         study(deck.notes()["Ana_1"], reviews=9)

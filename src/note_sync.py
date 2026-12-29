@@ -157,10 +157,13 @@ class WantedNote:
         return values
 
     @property
+    def question(self) -> str:
+        return str(self.row.get(cols.question, ""))
+
+    @property
     def content(self) -> tuple[str, str]:
         """Question and answer, for comparison (see ``_content_of``)."""
-        question, answer = (self.row.get(n, "") for n in (cols.question, cols.answer))
-        return comparable(question), comparable(answer)
+        return comparable(self.question), comparable(self.row.get(cols.answer, ""))
 
     def is_like(self, key: str) -> bool:
         """
@@ -257,8 +260,8 @@ class NoteSync:
         self._tagged = {*col.find_notes(f'"tag:{cols.KEPT_TAG}"')}
         self._kept: set[int] = set()  # see ``_kept_beside_rows``
         self._of_other_tabs: set[int] = set()  # see ``_kept_in_other_tabs``
-        # The new notes that one of these takes the place of (see ``_go_on_with_kept``)
-        self._instead_of: dict[int, list[int]] = {}
+        # The new note that one of these takes the place of (see ``_go_on_with_kept``)
+        self._instead_of: dict[int, int] = {}
         # Warnings about notes that do not matter if the user refuses the synchronization
         self._remarks: list[str] = []
         self._subdeck_ids: dict[str, int] = {}
@@ -490,6 +493,17 @@ class NoteSync:
             return set()
         return self._anywhere_of_types(self.note_types.of_other_tabs) & self._tagged
 
+    def _corrected_in_this_tab(self, wanted: Mapping[str, WantedNote]) -> set[int]:
+        """
+        Returns the notes that the user kept when their rows were gone from other tabs, if
+        these rows are here now, but with other questions. If that is so for most of them, the
+        rows are other ones that only have the same numbers.
+        """
+        types = self.note_types.of_other_tabs
+        corrected = self._kept.intersection(anki_ops.note_ids_of_types(self.col, types))
+        same = self._keys_of(self._of_other_tabs if corrected else ()) & wanted.keys()
+        return corrected if len(corrected) <= len(same) else set()
+
     def _is_our_type(self, wanted: Mapping[str, WantedNote], note_type_id: int) -> bool:
         """
         Checks whether a note type that is not registered belongs to this spreadsheet. Its
@@ -613,6 +627,7 @@ class NoteSync:
             for note_id in self._kept
             if note_id in self._in_area or self.col.get_note(note_id).mid in exclusive
         }
+        others |= self._corrected_in_this_tab(wanted)
         left_alone = self._add_missing_notes(found, wanted, others - of_others)
         # The settings did not know their note types. Most notes with these are ours, but
         # version 3.0.3 may have used them for another spreadsheet, too. So one that has the
@@ -669,13 +684,20 @@ class NoteSync:
                 kept.setdefault(key, []).append(note)
         for key, notes in kept.items():
             best = max(notes, key=partial(_fitness, wanted=wanted[key]))
-            if not _is_unused(best) and all(map(self._is_replaceable, existing[key])):
-                self._instead_of[best.id] = [note.id for note in existing[key]]
+            if not _is_unused(best) and self._are_replaceable(existing[key]):
+                self._instead_of[best.id] = existing[key][0].id
                 existing[key] = [best]
 
-    def _is_replaceable(self, note: Any) -> bool:
-        """Checks whether nothing gets lost if another note takes the place of this one."""
-        return _homes_of(note) <= self._area and _is_unused(note)
+    def _are_replaceable(self, notes: list[Any]) -> bool:
+        """
+        Checks whether nothing gets lost if another note takes the place of those of a row. If
+        there are several, the user has made copies, maybe with another question.
+        """
+        return (
+            len(notes) == 1
+            and _homes_of(notes[0]) <= self._area
+            and _is_unused(notes[0])
+        )
 
     def _report_left_behind(
         self, wanted: Mapping[str, WantedNote], existing: Mapping[str, list[Any]]
@@ -686,10 +708,10 @@ class NoteSync:
         new note. To say that once is enough: in the first synchronization of the tab, or when
         the new note is created.
         """
-        rows: dict[tuple[str, str], list[WantedNote]] = {}
+        rows: dict[str, list[WantedNote]] = {}
         for key, row in wanted.items() if self._tagged else ():
             if self._is_first or key not in existing:
-                rows.setdefault(row.content, []).append(row)
+                rows.setdefault(row.content[0], []).append(row)
         if not rows:
             return
         types = self.note_types
@@ -700,20 +722,22 @@ class NoteSync:
         left_behind = set()
         for note_id in self._tagged.intersection(ours) - types.unclear_notes - in_use:
             note = self.col.get_note(note_id)
-            key = self._key_of(note)
-            for row in rows.get(_content_of(note), ()):
+            key, content = self._key_of(note), _content_of(note)
+            for row in rows.get(content[0], ()):
                 present = existing.get(row.key, ())
                 more = _reviews_of(note) - sum(map(_reviews_of, present))
-                if more > 0 and row.is_like(key):
+                # Without the ID, the answer has to tell, too, that it is the same row.
+                is_its_row = row.key == key or row.content == content
+                if more > 0 and is_its_row and row.is_like(key):
                     left_behind.add(key)
         if left_behind:
             self.stats.warnings.append(
                 f"The questions of {len(left_behind)} note(s) that you kept "
                 f"({_listed(left_behind)}) are in the spreadsheet again, but have new notes "
                 f"now. The old ones have more reviews, and stay as they are. To go on with "
-                f"them, give the rows their former '{cols.identifier}'. If they have it "
-                f"already, delete the new notes in the Browser instead. Then synchronize "
-                f"again."
+                f"them, give the rows their former '{cols.identifier}', unless another row "
+                f"has it now. If they have it already, delete the new notes in the Browser "
+                f"instead. Then synchronize again."
             )
 
     def _report_copies(self, created: set[str]) -> None:
@@ -1122,7 +1146,7 @@ class NoteSync:
             # The cards of an unchanged row stay where the user arranged them.
             changes += self._move_cards(note, self._target_deck(wanted))
         if replaced := self._instead_of.get(note.id):
-            self.col.remove_notes(replaced)
+            self.col.remove_notes([replaced])
             changes.append("Takes the place of a new note that you have not studied")
         return changes
 

@@ -84,7 +84,9 @@ class TestLink:
         enter(dialog, deck.url.replace("?usp=sharing", "#gid=5"))
 
         text = dialog.status_label.text()
-        assert text == "Already registered as: Sheets2Anki::Biology"
+        assert text.startswith(
+            "Already registered as: Sheets2Anki::Biology. Only one tab"
+        )
         assert web.requests == []
 
     def test_a_connected_spreadsheet_whose_deck_was_renamed(self, dialog, connect, col):
@@ -93,7 +95,7 @@ class TestLink:
 
         enter(dialog, deck.url)
 
-        assert dialog.status_label.text() == "Already registered as: Renamed"
+        assert "Already registered as: Renamed." in dialog.status_label.text()
 
     def test_the_link_can_be_pasted_at_once(self, dialog, wait_until):
         assert wait_until(dialog.focusWidget) is dialog.url_edit

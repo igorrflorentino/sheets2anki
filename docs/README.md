@@ -357,16 +357,17 @@ history:
   of such a note, but another question, gets a note of its own. If its row is back with the
   same question, the note goes on, and loses the tag. Notes that the user had moved to another
   deck before their row was deleted get the tag, too, although nobody asked about them.
-- **The rows of kept notes may be in another tab now.** If the user adds that one, and it gets
-  a deck of its own, the notes go on there with their review history
-  (`NoteSync._kept_in_other_tabs()`). They get the note types of that tab, which AnkiWeb cannot
-  merge. If the user had synchronized that tab before, its rows have new notes already. A kept
-  one takes the place of such a note, unless the user has studied or changed it since
-  (`NoteSync._go_on_with_kept()`). Then both stay. A row that has the same question and answer,
-  but another ID, gets a new note, too. The summary tells about both cases
-  (`NoteSync._report_left_behind()`). All other notes stay with the tab they came from. If the
-  new tab has rows of these, too, the window says that their questions start from zero
-  (`decks.deck_with_same_questions()`).
+- **The rows of kept notes may be in another tab now.** If the user connects that one instead
+  (only one of a spreadsheet can be connected at a time), and it gets a deck of its own, the
+  notes go on there with their review history (`NoteSync._kept_in_other_tabs()`). They get the
+  note types of that tab, which AnkiWeb cannot merge. If the user had synchronized that tab
+  before, its rows have new notes already. A kept one takes the place of such a note
+  (`NoteSync._go_on_with_kept()`), unless the user has studied or changed it since, or has made
+  a copy of it. Then all stay. A row that has the same question and answer, but another ID,
+  gets a new note, too, and so does one whose question was corrected. The summary tells about
+  all of these (`NoteSync._report_left_behind()` and `_corrected_in_this_tab()`). All other
+  notes stay with the tab they came from. If the new tab has rows of these, too, the window
+  says that their questions start from zero (`decks.deck_with_same_questions()`).
 - It also asks if the notes may be those of another spreadsheet, or a copy that the user made
   of a note: if a sync wants to delete notes whose note type this version has not examined
   before, if a tab only got its deck because of the questions, or if several notes with one ID
