@@ -172,8 +172,8 @@ class _Card(NamedTuple):
         """
 
         def texts(card: _Card) -> set[tuple[str, str]]:
-            values = zip(card.fields, card.values.split("\x1f"), strict=False)
-            return {(name, comparable(text)) for name, text in values if text.strip()}
+            texts = anki_ops.texts_by_field(card.fields, card.values)
+            return {(n, comparable(text)) for n, text in texts.items() if text.strip()}
 
         tags = {tag for tag in self.tags - original.tags if not is_managed_tag(tag)}
         return not tags - {"leech"} and texts(self) == texts(original)
@@ -256,8 +256,7 @@ def _cards_by_id(col: Any, prefixes: tuple[str, ...]) -> dict[int, _Card]:
         tabs = known.of_type(note_type_id)
         rows = col.db.execute(query, note_type_id)
         for card_id, deck_id, number, note_id, guid, values, tags in rows:
-            # Their number may be wrong, until the user lets Anki check the database.
-            texts = dict(zip(fields, values.split("\x1f"), strict=False))
+            texts = anki_ops.texts_by_field(fields, values)
             key = texts.get(identifier, "").strip()
             if not naming.folded(key).startswith(prefixes):
                 continue

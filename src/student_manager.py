@@ -116,7 +116,7 @@ class StudentNoteType(NamedTuple):
 
 
 def _belongs_to(note: Any, student: str) -> bool:
-    return identifier in note and note[identifier].startswith(f"{student}_")
+    return anki_ops.text_of(note, identifier).startswith(f"{student}_")
 
 
 def _data_of(col: Any, students: set[str]) -> Iterator[StudentNoteType]:

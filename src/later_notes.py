@@ -105,7 +105,7 @@ class LaterNotes:
         found: dict[tuple[int, bool], set[int]] = defaultdict(set)
         for note_id, deck_id, values in self._col.db.execute(query, note_type_id):
             # The keys of the add-on start with a student (see ``naming.note_key``).
-            if "_" in values.split("\x1f")[names.index(identifier)]:
+            if "_" in anki_ops.texts_by_field(names, values)[identifier]:
                 # The id of a note is the time when it was created, in milliseconds.
                 found[deck_id, note_id > self._created * 1000].add(note_id)
         for (deck_id, are_later), ids in found.items():

@@ -206,7 +206,7 @@ def _give_present_note_types(col: Any, twins: dict[int, int]) -> None:
         if then == now or not note_types.are_versions(then, now):
             continue
         fields = note_types.fields[now]
-        texts = _texts(note_types.fields[then], content)
+        texts = anki_ops.texts_by_field(note_types.fields[then], content)
         numbers = [
             (note_types.number_of(now, note_types.name_of(then, number)), card_id)
             for card_id, number in col.db.all(
@@ -237,7 +237,7 @@ def _read_twins(col: Any, twins: dict[int, int]) -> dict[int, Twin]:
     found = {}
     for restored, note_id in twins.items():
         note_type_id, content, deck_id = col.db.first(query, restored)
-        texts = _texts(note_types.fields[note_type_id], content)
+        texts = anki_ops.texts_by_field(note_types.fields[note_type_id], content)
         row = texts.get(identifier, ""), comparable(texts.get(question, ""))
         ids = note_types.originals[note_type_id]
         found[-note_id] = Twin(restored, ids, deck_id, row)
@@ -287,7 +287,8 @@ def _unite_contents(
         note_type_id, content, tags = col.db.first(query, restored)
         _, own_content, own_tags = col.db.first(query, note_id)
         fields = note_types.fields[note_type_id]
-        then, now = _texts(fields, content), _texts(fields, own_content)
+        then = anki_ops.texts_by_field(fields, content)
+        now = anki_ops.texts_by_field(fields, own_content)
         if -note_id in replaced:
             own = {name: now[name] for name in fields if name not in NOTE_FIELDS}
             texts = then | {name: then[name] or text for name, text in own.items()}
@@ -299,12 +300,6 @@ def _unite_contents(
             changes.append((content, tags, note_id))
     col.db.executemany("update notes set flds = ?, tags = ? where id = ?", changes)
     return [-note_id for *_, note_id in changes]
-
-
-def _texts(fields: list[str], content: str) -> dict[str, str]:
-    """Returns the texts of a note, by the name of the field."""
-    texts = zip(fields, content.split("\x1f"), strict=False)
-    return dict.fromkeys(fields, "") | dict(texts)
 
 
 def _put_back(col: Any) -> None:

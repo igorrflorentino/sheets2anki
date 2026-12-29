@@ -166,6 +166,40 @@ class TestCreation:
         assert counts(stats) == {"created": 1, "errors": 1}
         assert stats.error_details == ["Error processing Ana_1: boom"]
 
+    @pytest.mark.parametrize("count", [1, 2, 40])
+    def test_a_damaged_note(self, col, deck, study, count):
+        """It has too few or too many texts. Only Anki can repair it."""
+        rows = [[str(n), f"q{n}", "a", "true", "Ana"] for n in range(3)]
+        deck.sync(*rows)
+        note = deck.notes()["Ana_1"]
+        study(note)
+        texts = "\x1f".join([*note.fields, *"x" * 40][:count])
+        col.db.execute("update notes set flds = ? where id = ?", texts, note.id)
+
+        stats = deck.sync(*rows, ["3", "q3", "a", "true", "Ana"])
+
+        assert counts(stats) == {"created": 1, "unchanged": 2, "errors": 1}
+        assert "Ana_1: The note is damaged." in stats.error_details[0]
+        col.fix_integrity()
+        assert deck.sync(*rows).errors == 0
+        note = col.get_note(note.id)
+        assert (note["QUESTION"], note.cards()[0].ivl) == ("q1", 30)
+
+    def test_a_damaged_note_and_its_copy(self, col, deck):
+        rows = [[str(n), f"q{n}", "a", "true", "Ana"] for n in range(3)]
+        deck.sync(*rows)
+        note = deck.notes()["Ana_1"]
+        copy_of_it = col.new_note(note.note_type())
+        copy_of_it.fields, copy_of_it.tags = [*note.fields], note.tags
+        col.add_note(copy_of_it, note.cards()[0].did)
+        col.db.execute("update notes set flds = 'Ana_1' where id = ?", note.id)
+
+        stats = deck.sync(*rows)
+
+        # Regression: nothing in the deck was synchronized.
+        assert counts(stats) == {"unchanged": 3}
+        assert "exist more than once" in stats.warnings[0]
+
     def test_the_local_deck_must_exist(self, col, deck):
         col.decks.remove([deck.deck_id])
 

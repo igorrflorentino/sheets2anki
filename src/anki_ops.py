@@ -289,6 +289,29 @@ def hold_all_notes_of(col: Any, deck_ids: Iterable[int], note_type_id: int) -> b
     return set(notes) <= set(note_ids_in_decks(col, deck_ids))
 
 
+def text_of(note: Any, name: str) -> str:
+    """
+    Returns the text of a note in a field, or "" if there is none: the user may have removed
+    the field, and a damaged note may have too few texts until Anki checks the database.
+    """
+    try:
+        return str(note[name])
+    except (IndexError, KeyError):
+        return ""
+
+
+def texts_by_field(names: list[str], values: str) -> dict[str, str]:
+    """
+    Returns the texts of a note, as ``text_of`` does.
+
+    Args:
+        names: Those of all fields of its note type.
+        values: What Anki stores for them in the database.
+    """
+    texts = zip(names, values.split("\x1f"), strict=False)
+    return dict.fromkeys(names, "") | dict(texts)
+
+
 def field_values(
     col: Any, note_ids: Iterable[int], *names: str
 ) -> Iterator[tuple[str, ...]]:
@@ -296,4 +319,4 @@ def field_values(
     for note_id in note_ids:
         note = col.get_note(note_id)
         if all(name in note for name in names):
-            yield tuple(note[name] for name in names)
+            yield tuple(text_of(note, name) for name in names)

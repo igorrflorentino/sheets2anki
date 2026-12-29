@@ -905,6 +905,11 @@ class NoteSync:
 
     def _update(self, wanted: WantedNote, note: Any) -> list[str]:
         """Brings a note up to date and returns a description of each change."""
+        if len(note.fields) != len(note.keys()):
+            raise ValueError(
+                "The note is damaged. Let Anki repair it with 'Tools → Check Database', "
+                "then sync again."
+            )
         changes = []
         if note.has_tag(cols.KEPT_TAG):
             # Its row is back, so it is like any other note again. That alone is no change.
@@ -1157,8 +1162,7 @@ def create_or_update_notes(
 
 
 def _question_of(note: Any) -> str:
-    """Returns the question of a note. The user may have removed the field."""
-    return note[cols.question] if cols.question in note else ""
+    return anki_ops.text_of(note, cols.question)
 
 
 def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
@@ -1170,7 +1174,7 @@ def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
     """
     values = wanted.field_values()
     fitting = sum(
-        name in note and note[name] == _normalized(value)
+        name in note and anki_ops.text_of(note, name) == _normalized(value)
         for name, value in values.items()
     )
     return (
@@ -1212,7 +1216,7 @@ def _normalized(text: str) -> str:
 
 
 def _id_of(note: Any) -> str:
-    return note[cols.identifier].strip() if cols.identifier in note else ""
+    return anki_ops.text_of(note, cols.identifier).strip()
 
 
 def _update_fields(note: Any, values: dict[str, str]) -> list[str]:

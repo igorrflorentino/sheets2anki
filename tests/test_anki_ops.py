@@ -259,6 +259,28 @@ class TestNotes:
         ]
         assert list(anki_ops.field_values(col, ids, "Front", "ID")) == []
 
+    @pytest.mark.parametrize(
+        ("stored", "texts"),
+        [
+            ("one\x1ftwo", ["one", "two"]),
+            ("one\x1f", ["one", ""]),
+            # Damaged notes: nothing else works with them before Anki checks the database.
+            ("one", ["one", ""]),
+            ("one\x1ftwo\x1fthree", ["one", "two"]),
+        ],
+    )
+    def test_the_texts_of_a_note(self, col, add_basic, stored, texts):
+        note_id = add_basic("A").id
+        col.db.execute("update notes set flds = ? where id = ?", stored, note_id)
+        note = col.get_note(note_id)
+
+        assert [anki_ops.text_of(note, name) for name in ("Front", "Back")] == texts
+        assert anki_ops.text_of(note, "ID") == ""
+        found = anki_ops.field_values(col, [note_id], "Front", "Back")
+        assert [*found] == [tuple(texts)]
+        found = anki_ops.texts_by_field(["Front", "Back"], stored)
+        assert [*found.values()] == texts
+
     def test_whether_all_notes_of_a_type_are_in_some_decks(self, col, add_basic):
         note = add_basic("A")
         a, b = col.decks.id("A"), col.decks.id("B")
