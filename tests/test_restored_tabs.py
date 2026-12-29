@@ -94,6 +94,31 @@ class TestTheSameTabUnderAnotherLink:
         assert (again.info["sheet_gid"], cm.get_disconnected_decks()) == (now, {})
         assert again.sync(ROW, ROW_2).unchanged == 2
 
+    def test_it_was_not_synchronized_yet(
+        self, col, connect, students, folder, tmp_path, before, now
+    ):
+        """
+        This is the automatic backup before that. So all of its cards were created since, and
+        go, whatever its link is now.
+        """
+        students("Ana")
+        connect("S2", "Physics").sync(ROW)
+        deck = connect("S1", gid=before)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        deck.sync(ROW, ROW_2)
+        cm.disconnect_deck(deck.url)
+        again = connect("S1", gid=now)
+        assert again.sync(ROW, ROW_2).unchanged == 2
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        # Regression: they stayed, but the spreadsheet got another deck.
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 2)
+        assert (restored.kept_links, restored.other_links) == (("Biology",), ())
+        assert (deck_name(col, again), again.info["sheet_gid"]) == (FIRST, now)
+        assert cm.get_disconnected_decks() == {}
+        assert again.sync(ROW, ROW_2).created == 2
+
     def test_all_questions_were_changed_since(self, col, path, add_again, now):
         """Its deck and note types are still the same."""
         then = state(col)

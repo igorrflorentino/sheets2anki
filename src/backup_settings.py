@@ -87,8 +87,13 @@ def _tab_of_notes(
 
 
 def _have_same_notes(info: dict[str, Any], other: dict[str, Any]) -> bool:
+    """
+    Checks whether two entries of the same spreadsheet are about the same notes: they have a
+    common deck, and a common note type if both were synchronized.
+    """
     decks = {*local_deck_candidates(info)} & {*local_deck_candidates(other)}
-    return bool(decks and info["note_types"].keys() & other["note_types"].keys())
+    then, now = info["note_types"].keys(), other["note_types"].keys()
+    return bool(decks and (not then or not now or then & now))
 
 
 def with_present_tabs(
