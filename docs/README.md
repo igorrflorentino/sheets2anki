@@ -289,10 +289,13 @@ history:
   (`decks._led_elsewhere()` and `decks._fits()`). Notes that the user refused to delete, or has
   moved out of the deck, may be from rows that were gone long before. So the others tell first
   (`decks._evidence()`). If these come from both tabs, all notes tell which one fits better:
-  the right one also has the rows of those that the user kept. If the tab has the same rows as
-  the one in front, but the notes have other questions, only the user knows whether it is the
-  same tab, and the window tells them what to do (`decks.deck_with_other_questions()`). If
-  there is no reply for one of the two tabs, only the questions tell, and the window says so.
+  the right one also has the rows of those that the user kept. What the settings remember of a
+  tab proves nothing if neither its deck nor a note is left (`decks._is_here()`): the user may
+  have deleted them on another computer, and added the tab again with the other kind of link.
+  If the tab has the same rows as the one in front, but the notes have other questions, only
+  the user knows whether it is the same tab, and the window tells them what to do
+  (`decks.deck_with_other_questions()`). If there is no reply for one of the two tabs, only the
+  questions tell, and the window says so.
 - **All computers use the same tab.** One of them may go on with a copy of the tab, while the
   link on another one names none. If that one still used the first tab, it would delete the
   notes for new rows of the copy. So if the link here names no tab, a sync uses the one that the

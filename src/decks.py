@@ -494,7 +494,11 @@ def tabs_in_doubt(col: Any, url: str, remote_deck: RemoteDeck) -> dict[str, str 
     _learn_from_marks(col, url)
     tabs, gid = _remembered_tabs(url), extract_gid(url)
     link = tab_key(get_deck_id(url), gid)
-    is_known = link in tabs and not _led_elsewhere(col, remote_deck, link, tabs[link])
+    is_known = (
+        link in tabs
+        and _is_here(col, tabs[link])
+        and not _led_elsewhere(col, remote_deck, link, tabs[link])
+    )
     if is_known or not remote_deck.notes:
         return {}
     return {
@@ -577,6 +581,15 @@ def _notes_of(col: Any, deck_info: dict[str, Any]) -> set[int]:
     return {*notes} - unclear_notes(deck_info)
 
 
+def _is_here(col: Any, deck_info: dict[str, Any]) -> bool:
+    """
+    Checks whether there is a note or a deck of a disconnected tab. If not, the user may have
+    deleted them on another computer, or they are in another profile. So another tab may
+    have the notes that this one would get.
+    """
+    return bool(local_deck(col, deck_info) or _notes_of(col, deck_info))
+
+
 def _evidence(
     col: Any, deck_key: str, deck_info: dict[str, Any]
 ) -> list[list[tuple[str, ...]]]:
@@ -622,18 +635,20 @@ def _connected_before(
     remembered = _remembered_tabs(url)
     link = tab_key(get_deck_id(url), extract_gid(url))
     same = remote_deck and _same_tab(col, remote_deck, remembered, other_tabs)
-    if same or link in remembered:
+    here = {key: info for key, info in remembered.items() if _is_here(col, info)}
+    is_known = link in (here if remote_deck else remembered)
+    if same or is_known:
         return same or link, True
 
     fitting: dict[str, int] = {}
-    for key, info in remembered.items():
+    for key, info in here.items():
         evidence = _evidence(col, key, info)
-        # If there is neither a note nor a deck, they may be in another profile.
-        if evidence or local_deck(col, info):
-            if remote_deck is None:
-                fitting[key] = 0
-            elif _fits(remote_deck, evidence, info, other_tabs.get(key)):
-                fitting[key] = remote_deck.known(evidence[-1])
+        if remote_deck is None:
+            fitting[key] = 0
+        elif _fits(remote_deck, evidence, info, other_tabs.get(key)):
+            fitting[key] = remote_deck.known(evidence[-1])
+    if not fitting and link in remembered:
+        return link, True
     return max(fitting, key=lambda key: fitting[key], default=""), False
 
 
@@ -821,11 +836,12 @@ def connect_deck(
     plan = _plan_connection(col, url, title, remote_deck, other_tabs)
     remembered = _remembered_tabs(url)
     # Even if the deck is gone, its note types may have notes in another one.
-    before = remembered.get(plan.before_key, {})
-    if tab_key(key, gid) in remembered:
-        # This link may have led to another tab before, which keeps its deck. So this one
-        # has to go by its own number.
-        gid = before["sheet_gid"]
+    before = remembered.pop(plan.before_key, {})
+    same = remembered.get(tab_key(key, gid))
+    if same and _is_here(col, same):
+        # This link led to another tab before, which keeps its deck. So this one has to go
+        # by its own number.
+        gid, same = before["sheet_gid"], None
     deck_id = int(plan.deck["id"] if plan.deck else col.decks.id(plan.deck_name))
     deck_name = col.decks.name(deck_id)
 
@@ -842,6 +858,8 @@ def connect_deck(
             _move_marks(col, plan.before_key, tab_key(key, gid))
     info = create_deck_info(url, deck_id, deck_name, old_name)
     info |= {"sheet_gid": gid, "followed_gid": followed_gid, **kept, **extra}
+    if same:
+        add_knowledge(info, same)
     add_remote_deck(url, info, plan.before_key)
     link_local_deck(key, deck_id, deck_name)
     if old_name != plan.remote_name:

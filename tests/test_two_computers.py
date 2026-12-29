@@ -184,6 +184,32 @@ class TestTheSameSpreadsheet:
         assert content() == before
         assert not asked
 
+    @pytest.mark.parametrize("gids", [("0", None), (None, "0")])
+    def test_its_deck_was_deleted_on_the_other_computer(
+        self, use, publish, add_deck, delete_deck, content, gids
+    ):
+        """
+        There, it was added again with the other kind of link. Here, the settings remember
+        what the first link led to, but nothing is left of it.
+        """
+        first, second = (publish("S1", rows("q"), gid=gid) for gid in gids)
+        for name in "AB":
+            use(name)
+            add_deck(first)
+            sync()
+        delete_deck(first)
+        add_deck(second)
+        assert sync() == {"created": 12}
+        before = content()
+
+        use("A")
+        for link in (second, first, second):
+            cm.disconnect_deck(first)
+            # Regression: with the first link, all notes were made again in another deck.
+            assert add_deck(link) == FIRST
+            assert sync() == {"unchanged": 12}
+        assert content() == before
+
     def test_the_advice_if_another_tab_is_the_first_one_now(
         self, use, publish, add_deck, content, asked
     ):
