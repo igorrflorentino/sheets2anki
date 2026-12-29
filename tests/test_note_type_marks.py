@@ -8,6 +8,7 @@ from anki.collection import ExportAnkiPackageOptions
 from anki.collection import ImportAnkiPackageOptions
 from anki.collection import ImportAnkiPackageRequest
 
+from src import anki_ops
 from src import config_manager as cm
 from src import note_types
 from src.naming import BASIC
@@ -373,6 +374,30 @@ class TestSettings:
         assert known["Physics"]["note_types"] == others
         # Whoever marked it has looked at all its notes.
         assert known["Physics"]["unclear_notes"] == {i: [] for i in others}
+
+    def test_a_type_that_another_deck_has(self, col, connect, add_type):
+        """
+        The link names no tab. The marks tell that it leads to tab 7, but the settings remember
+        that one with another deck. So what is only marked stays with it.
+        """
+        deck = connect("S1")
+        deck.sync(*self.ROWS)
+        [note_type_id] = map(int, deck.info["note_types"])
+        put_mark(col, note_type_id, "S1#7", "Ana", BASIC)
+        info = cm.create_deck_info(deck.url, None, "Other", "Biology", sheet_gid="7")
+        meta = cm.get_meta()
+        meta["disconnected_decks"]["S1#7"] = cm.what_is_remembered(info)
+        cm.save_meta(meta)
+        area = anki_ops.deck_tree_ids(col, deck.deck_id)
+
+        for is_remembered in (True, False):
+            other = add_type("S1#7", CLOZE)
+            types = note_types.DeckNoteTypes(col, deck.url, area)
+            types.adopt_by_name(lambda _: False)
+
+            assert (other in types.registered) != is_remembered
+            assert note_type_id in types.registered
+            cm.forget_deck("S1#7")
 
     def test_what_is_known_about_unclear_notes_stays(self, col, connect):
         deck = connect("S1")

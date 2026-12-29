@@ -256,6 +256,8 @@ class TestSource:
             # If all have, a few are enough.
             (range(3), ["new", *range(3)], range(3)),
             (range(2), ["new", *range(2)], []),
+            # That there is a row without a question tells nothing.
+            ([*range(9), ""], ["new", *range(9), ""], []),
             # The first of two rows with the same question was corrected.
             ([*range(12)] * 2, [*range(20, 32), *range(12)], []),
             (["same"] * 12, [*range(12), *["same"] * 12], []),

@@ -90,6 +90,10 @@ class TestNotesOfTheUser:
 
         assert counts(deck.sync(*self.ROWS)) == {"unchanged": 5}
         assert col.get_note(mine.id)["QUESTION"] == "mine"
+        # Not even if there is a row for it now.
+        row = ["77", "mine", "a", "true", "Ana"]
+        assert counts(deck.sync(*self.ROWS, row)) == {"unchanged": 5, "created": 1}
+        assert col.get_note(mine.id).mid == note_type["id"]
 
     @pytest.mark.parametrize("registered_for", ["Ana - Silva", "Silva"])
     def test_a_name_an_older_version_misunderstood(

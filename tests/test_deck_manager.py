@@ -328,7 +328,9 @@ class TestDisconnecting:
     def test_an_error_while_the_data_is_deleted(
         self, col, connect, disconnect, dialogs, monkeypatch, step, left
     ):
-        connect("S1", "Biology").sync(("1", "q", "a"))
+        deck = connect("S1", "Biology")
+        deck.sync(("1", "q", "a"))
+        deck.as_in_303(note_types={})
         monkeypatch.setattr(deck_manager.anki_ops, step, lambda *_: 1 / 0)
 
         disconnect("S1", delete=True)
@@ -340,7 +342,7 @@ class TestDisconnecting:
         assert "Local Data Not Deleted" in dialogs.texts[-1]
         assert "Sheets2Anki::Biology: division by zero" in dialogs.texts[-1]
         # Whatever is left goes on if the spreadsheet is connected again.
-        assert "S1#" in cm.get_disconnected_decks()
+        assert len(cm.get_disconnected_decks()["S1#"]["note_types"]) == 1
 
     def test_the_names_the_decks_have_now(self, col, connect, disconnect, dialogs):
         # Regression: a deck renamed in Anki had its old name until the next sync.

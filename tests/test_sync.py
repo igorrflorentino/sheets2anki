@@ -73,7 +73,9 @@ def asked(monkeypatch):
 
     questions = Questions()
 
-    def question(_parent, title, text, detailed_text="", yes_text="", **_):
+    def question(_parent, title, text, *, detailed_text, yes_text, destructive, **_):
+        # Enter must never say yes to any of them.
+        assert destructive
         questions.append(f"{title}\n{text}\n{detailed_text}\n[{yes_text}]")
         answer = questions.replies.pop(0)
         return answer() if callable(answer) else answer
@@ -248,10 +250,12 @@ class TestDecks:
         assert col.decks.name(deck.deck_id) == "Sheets2Anki::Biology"
         assert deck.info["remote_deck_name"] == "Biology"
 
-    def test_a_deck_deleted_in_anki(self, col, connect, publish, add_basic, log):
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Biology", "Renamed"])
+    def test_a_deck_deleted_in_anki(self, col, connect, publish, add_basic, log, name):
         deck = connect()
         publish("SHEET1", ("1", "q", "a"))
         add_basic("Default")
+        cm.link_local_deck(deck.key, deck.deck_id, name)
         col.decks.remove([deck.deck_id])
 
         report = syncDecks()

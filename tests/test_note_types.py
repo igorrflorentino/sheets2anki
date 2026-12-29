@@ -192,6 +192,7 @@ class TestDeckNoteTypes:
 
         types = self.types(col, deck)
         types.adopt_by_name(lambda note_type_id: note_type_id == used)
+        types.save()
 
         assert types.get("Ana", "Basic")["id"] == used
         assert deck.info["note_types"] == {str(empty): name, str(used): name}
@@ -217,6 +218,9 @@ class TestDeckNoteTypes:
 
         found = self.types(col, deck)
         found.adopt_by_name(lambda note_type_id: asked.append(note_type_id) or True)
+        # The user may not want what is in the spreadsheet now.
+        assert deck.info["note_types"] == {}
+        found.save()
 
         # Nobody has heard of Bia.
         assert asked == [lost["Ana", "Basic"], lost["Ana", "Cloze"]]
@@ -268,6 +272,7 @@ class TestDeckNoteTypes:
         for deck in (first, second):
             found = self.types(col, deck)
             found.adopt_by_name(lambda _: True)
+            found.save()
             registered = {
                 int(note_type_id): name
                 for note_type_id, name in deck.info["note_types"].items()

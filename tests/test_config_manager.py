@@ -477,7 +477,7 @@ class TestConnectedDecks:
         other = URL.replace("SHEET1", "SHEET2")
         cm.add_remote_deck(other, cm.create_deck_info(other, 11, "x", "Chem"))
         for url in (URL, other):
-            cm.register_note_types(url, {5: "a", 6: "b"}, are_examined=True)
+            cm.register_note_types(url, {5: "a", 6: "b"}, {"5": [], "6": []})
         cm.disconnect_deck(other)
 
         cm.unregister_note_types([5, 7])
@@ -497,6 +497,8 @@ class TestConnectedDecks:
         assert info["unclear_notes"] == {"5": [3, 1], "6": [], cm.ANY_NOTE_TYPE: [4]}
         assert cm.unclear_notes(info) == {1, 3, 4}
         assert cm.foreign_notes(info) == {4}
+        cm.register_note_types(URL, {7: "c"})
+        assert cm.get_deck_info(URL)["unclear_notes"] == info["unclear_notes"]
 
 
 class TestStudents:

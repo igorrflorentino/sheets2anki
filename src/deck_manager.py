@@ -163,6 +163,7 @@ def _disconnect(url: str, delete_local_data: bool) -> None:
     area = own_area(mw.col, get_deck_id(url))
     note_types = DeckNoteTypes(mw.col, url, area)
     note_types.adopt_by_name(partial(anki_ops.hold_all_notes_of, mw.col, area))
+    note_types.save()
     # Comes first: if the settings cannot be written, nothing must be deleted either.
     deck_key = disconnect_deck(url)
     try:

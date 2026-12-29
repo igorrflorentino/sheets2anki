@@ -202,7 +202,7 @@ class DeckNoteTypes:
             for note_type_id, note_ids in deck_info["unclear_notes"].items()
             if int(note_type_id) not in self._foreign
         }
-        self._has_changed = len(self._unclear) != len(deck_info["unclear_notes"])
+        self._names: dict[int, str] = {}  # of those found or created since then
 
     @property
     def exclusive(self) -> set[int]:
@@ -239,21 +239,22 @@ class DeckNoteTypes:
         others are ours from now on, wherever the user moves them.
         """
         self._unclear.update(unclear)
-        self._has_changed = True
 
     def settle(self, *note_ids: int) -> None:
         """Remembers that notes come from this spreadsheet after all."""
         for unclear in self._unclear.values():
-            if not unclear.isdisjoint(note_ids):
-                unclear.difference_update(note_ids)
-                self._has_changed = True
+            unclear.difference_update(note_ids)
 
-    def save_unclear_notes(self) -> None:
-        """Stores what ``examined`` and ``settle`` found out."""
-        if self._has_changed:
-            stored = {str(i): sorted(ids) for i, ids in self._unclear.items()}
-            update_deck_info(self._deck_key, unclear_notes=stored)
-            self._has_changed = False
+    def save(self) -> None:
+        """
+        Stores which note types were found or created, and what ``examined`` and ``settle``
+        found out about their notes.
+
+        The spreadsheet decided that. So this has to wait until it is clear that the user
+        wants what is in it now.
+        """
+        unclear = {str(i): sorted(ids) for i, ids in self._unclear.items()}
+        register_note_types(self._url, self._names, unclear)
 
     def mark(self) -> None:
         """
@@ -311,7 +312,7 @@ class DeckNoteTypes:
 
     def adopt_by_name(self, is_ours: Callable[[int], bool]) -> None:
         """
-        Registers note types that exist in Anki but are missing from ``meta.json``.
+        Finds note types that exist in Anki but are missing from ``meta.json``.
 
         This is what saves the review history after the file was lost or restored from
         an old backup. Version 3.0.3 also lost track of them when a deck was connected
@@ -342,8 +343,7 @@ class DeckNoteTypes:
             self._unclear[note_type_id] = set()
         # Registered under the canonical name: that is what tells whose it is, even if
         # Anki had to alter the visible name to keep it unique.
-        name = naming.note_type_name(self._deck, student, kind)
-        register_note_types(self._url, {note_type_id: name}, is_examined)
+        self._names[note_type_id] = naming.note_type_name(self._deck, student, kind)
 
     def _unused(self, name: str) -> int | None:
         """Returns a note type with this name that has no notes and belongs to no deck."""
@@ -371,6 +371,7 @@ class DeckNoteTypes:
             unused = self._unused(name)
             note_type_id = unused or int(create_model(self._col, name, kind)["id"])
             self._remember(student, kind, note_type_id, is_examined=True)
+            self.save()
             put_mark(self._col, note_type_id, self._tab, student, kind)
         return self._ids[student, kind]
 

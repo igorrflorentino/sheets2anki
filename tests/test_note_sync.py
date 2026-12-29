@@ -245,7 +245,7 @@ class TestClozes:
 
 
 class TestUpdate:
-    def test_a_second_sync_changes_nothing(self, deck):
+    def test_a_second_sync_changes_nothing(self, col, deck):
         rows = [
             ["1", "{{c1::a}}", "b", "true", "Ana, Bia", "rev", "Topic: x (y)"],
             ["2", "decomposed cafe\u0301", "\u00e9", "true", "Ana", "r", "Cafe\u0301"],
@@ -253,10 +253,33 @@ class TestUpdate:
             ["4", "<b>&amp;</b> & <", "a::b", "true", "Bia", "", "::"],
         ]
         assert "errors" not in counts(deck.sync(*rows, headers=FULL))
+        modified = col.db.scalar("select mod from col")
 
         again = deck.sync(*rows, headers=FULL)
 
         assert set(counts(again)) == {"unchanged"}, again.update_details
+        # There is nothing for AnkiWeb, and nothing to undo.
+        assert col.db.scalar("select mod from col") == modified
+        # Anki shows tags in the Browser even if no note has them.
+        assert cols.KEPT_TAG not in col.tags.all()
+
+    def test_a_note_type_without_a_field(self, col, deck):
+        """The user removed it. A sync adds it again before, but that may fail."""
+        rows = [
+            ["1", "q1", "a", "true", "Ana"],
+            ["2", "q2", "a", "true", "Ana"],
+            ["3", "{{c1::q3}}", "a", "true", "Ana"],
+        ]
+        deck.sync(*rows)
+        note_type = deck.notes()["Ana_1"].note_type()
+        [field] = [f for f in note_type["flds"] if f["name"] == cols.question]
+        col.models.remove_field(note_type, field)
+        col.models.update_dict(note_type)
+
+        stats = deck.sync(*rows[1:])
+
+        assert counts(stats) == {"unchanged": 1, "deleted": 1, "errors": 1}
+        assert "Error processing Ana_2" in stats.error_details[0]
 
     def test_random_content_settles_after_one_sync(self, deck):
         randomizer = random.Random(20)
@@ -1029,6 +1052,20 @@ class TestOtherQuestions:
         )
         assert text in stats.warnings[0]
 
+    def test_all_rows_are_others(self, deck, confirm):
+        """None of them has the ID of a note, so no review ends up with another question."""
+        deck.sync(*self.rows("old"))
+        asked = []
+
+        deck.sync(
+            *self.rows("new", range(20, 32)),
+            confirm_deletion=lambda *args: asked.append(args),
+            confirm_replacement=confirm,
+        )
+
+        assert not confirm
+        assert asked == [(self.DECK, 12, 12, [])]
+
     def test_notes_the_user_kept_before_do_not_count(self, deck, confirm):
         """The add-on asks about these again anyway."""
         rows = self.rows("q", range(40))
@@ -1074,6 +1111,25 @@ class TestOtherQuestions:
         rows[0][1] = "corrected"
         stats = deck.sync(*rows, confirm_replacement=confirm)
         assert counts(stats) == {"unchanged": 29, "updated": 1}
+
+    def test_what_a_refused_sync_found_out(self, deck, confirm):
+        """The settings were lost, and half of the rows are numbered again."""
+        rows = self.rows("q", range(1, 27))
+        deck.sync(*rows, *self.rows("q", (30, 31), "Bia"))
+        deck.as_in_303(note_types={})
+        before = deck.info
+        corrected = self.rows("corrected", (30, 31), "Bia")
+        moved = [["1", "new", "a", "true", "Ana"], *rows[13:]]
+        moved += [[str(i), *row[1:]] for i, row in enumerate(rows[:12], 2)]
+
+        stats = deck.sync(*moved, *corrected, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, True)] and counts(stats) == {}
+        assert deck.info == before
+        # Regression: the settings knew the note type of Ana from then on. So the other one
+        # counted as that of another spreadsheet, and Bia got new notes.
+        stats = deck.sync(*rows, *corrected, confirm_replacement=confirm)
+        assert counts(stats) == {"unchanged": 26, "updated": 2}
 
 
 class TestSheetProblems:

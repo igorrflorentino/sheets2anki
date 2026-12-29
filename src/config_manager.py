@@ -727,22 +727,24 @@ def get_deck_note_type_ids(url: str) -> dict[str, str]:
 
 
 def register_note_types(
-    url: str, note_types: dict[Any, str], are_examined: bool = False
+    url: str,
+    note_types: dict[Any, str],
+    unclear_notes: dict[str, list[int]] | None = None,
 ) -> None:
     """
     Adds or renames note types registered for a deck.
 
     Args:
-        are_examined: No other spreadsheet has notes with them, wherever they are: the
-            add-on has just created them for this deck, or their marks tell.
+        unclear_notes: The new value of this setting, which belongs to all its note types. By
+            default, it stays as it is.
     """
     meta = get_meta()
     deck_info = meta["decks"].get(get_deck_id(url))
     if deck_info is None:
         return
     deck_info["note_types"].update({str(i): name for i, name in note_types.items()})
-    if are_examined:
-        deck_info["unclear_notes"].update({str(i): [] for i in note_types})
+    if unclear_notes is not None:
+        deck_info["unclear_notes"] = unclear_notes
     save_meta(meta)
 
 

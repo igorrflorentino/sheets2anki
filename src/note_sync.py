@@ -256,7 +256,7 @@ class NoteSync:
         doomed = self._doomed(outdated)
         if not self._may_replace(existing, doomed):
             return self.stats
-        self.note_types.save_unclear_notes()
+        self.note_types.save()
         for done, note in enumerate(wanted.values(), 1):
             self._apply(note, next(iter(existing.get(note.key, ())), None))
             self.progress(done, len(wanted))
