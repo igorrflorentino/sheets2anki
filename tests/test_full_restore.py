@@ -1459,6 +1459,31 @@ class TestConnectedSince:
         assert later.sync(("1", question, "A!", "true", "Ana")).unchanged == 1
         assert col.card_count() == 4
 
+    def test_its_deck_was_renamed_since(
+        self, col, deck, connect, remote_deck, tmp_path
+    ):
+        """
+        The settings had been lost when the backup was made. So only the marks of the note
+        types tell whose notes are in it.
+        """
+        path, content = tmp_path / "forgotten.zip", remote_deck(ROW, ROW_2)
+        cm.forget_deck(cm.disconnect_deck(deck.url))
+        bs.create_backup(path, with_deck=True)
+        before = state(col)
+        again = connect(deck.key, content=content)
+        col.decks.rename(again.deck_id, "Sheets2Anki::Mine")
+
+        restored = bs.restore_backup(path)
+
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        # Regression: this one stayed, but empty, and its notes were in another deck.
+        assert not col.decks.by_name("Sheets2Anki::Mine")
+        decks.ensure_local_deck(col, again.key, content)
+        assert deck_name(col, again) == "Sheets2Anki::Biology"
+        assert len(rows_in(col, again)) == 2
+        assert again.sync(ROW, ROW_2).unchanged == 2
+        assert state(col) == before
+
     @pytest.mark.parametrize("name", ["Sheets2Anki::Mine", "Mine"])
     def test_a_deck_without_cards(self, col, connect, path, name):
         empty = connect("SHEET2", "Physics")

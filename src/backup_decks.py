@@ -46,6 +46,7 @@ from .config_manager import tab_of
 from .config_manager import unclear_notes
 from .decks import deck_owners
 from .decks import existing_local_decks
+from .decks import local_deck
 from .decks import local_deck_ids
 from .decks import relink_local_decks
 from .later_notes import LaterNotes
@@ -855,10 +856,7 @@ def _replace_everything(
     _settle_notes(stored, returned)
     later_notes = LaterNotes(col, get_meta(), stored, plan.created)
     relink_local_decks(col, found, is_replaced=later_notes.have_replaced)
-    # Those that were renamed since the backup are empty now. So are those of the package
-    # whose cards are somewhere else and stayed there.
-    left = [i for i in plan.decks | new_decks if anki_ops.own_deck(col, i)]
-    anki_ops.remove_empty_decks(col, left, keep=local_deck_ids(col).values())
+    _remove_empty_decks(col, plan, new_decks)
     _register_restored_notes(col, plan, others)
     _find_foreign_notes(col, plan, stored, others)
     deleted = _check_what_is_missing(col, plan, others, imported, marks, kept)
@@ -897,6 +895,26 @@ def _compare_with_backup(col: Any, plan: _Plan, found: dict[str, int]) -> None:
         fewer = min(len(now), len(before))
         if fewer >= FEW_NOTES and 10 * len(now & before) < fewer:
             raise _OtherNotes(tab)
+
+
+def _remove_empty_decks(col: Any, plan: _Plan, new_decks: set[int]) -> None:
+    """
+    Removes the decks that are empty after a restore: those that were renamed since the
+    backup, and those of the package whose cards are somewhere else and stayed there.
+
+    Local decks stay. But if the settings in the backup do not know the spreadsheet, its
+    notes may have come back into another deck than the one that they were in now. The next
+    synchronization finds them there (see ``decks.ensure_local_deck``).
+    """
+    keep = {*local_deck_ids(col).values()}
+    not_known = plan.in_use - plan.tabs
+    left = {
+        int(deck["id"])
+        for tab, info in decks_by_tab(get_meta()).items()
+        if tab in not_known and (deck := local_deck(col, info))
+    }
+    own = {i for i in plan.decks | new_decks | left if anki_ops.own_deck(col, i)}
+    anki_ops.remove_empty_decks(col, own, keep=keep - left)
 
 
 def _with_added_note_types(col: Any, stored: dict[str, Any]) -> dict[str, Any]:

@@ -518,7 +518,9 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   there has to be a proof that these notes are the present ones: a mark in the backup, or the
   questions, if at least half of them are the same. Otherwise, all notes whose questions are
   others now exist twice, and the next sync goes on with the present ones
-  (`backup_decks._same_in_backup()`).
+  (`backup_decks._same_in_backup()`). If the user has renamed its deck since, the notes come
+  back into one with the old name, and the next sync goes on with that one
+  (`backup_decks._remove_empty_decks()`).
 - A spreadsheet is connected with the link it had then. If that names another tab than the
   one before, the user is told. But if its deck went on with another tab since the backup, such
   as a copy, the spreadsheet keeps the present link (`backup_settings.with_present_tabs()`): the
