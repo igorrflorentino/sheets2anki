@@ -8,6 +8,7 @@ import pytest
 from src import config_manager as cm
 from src import student_manager as sm
 from src.background import OperationCancelled
+from src.note_type_marks import move_marks
 from src.sheet_url import RemoteDeckError
 
 pytestmark = pytest.mark.integration
@@ -21,18 +22,41 @@ def note_type_names(col):
 
 
 class TestDiscovery:
-    def test_students_of_a_spreadsheet(self, web):
+    HEADERS = ("ID", "QUESTION", "ANSWER", "STUDENTS")
+
+    def test_students_of_a_spreadsheet(self, col, web, connect):
         rows = [
-            ["ID", "QUESTION", "ANSWER", "STUDENTS"],
             ["1", "q", "a", "Ana, Bia"],
             ["2", "q", "a", "Bia,  Caio,"],
             ["3", "q", "a", ""],
         ]
-        info = {"remote_deck_url": web.sheet("SHEET1", rows)}
+        web.sheet("SHEET1", [self.HEADERS, *rows])
 
-        assert sm.discover_students(info) == {"Ana", "Bia", "Caio"}
+        found = sm.discover_students(col, connect().key)
 
-    def test_a_line_break_or_quote_hides_nobody(self, web):
+        assert found == {"Ana", "Bia", "Caio"}
+
+    @pytest.mark.parametrize("gid", [None, "7"])
+    @pytest.mark.parametrize("is_marked", [False, True])
+    def test_the_tab_that_is_synchronized(
+        self, col, web, connect, students, gid, is_marked
+    ):
+        """If the link here does not name it, the one on another computer may."""
+        students("Ana")
+        deck = connect(gid=gid)
+        deck.sync(ROW)
+        if is_marked:
+            move_marks(col, map(int, deck.info["note_types"]), "SHEET1#7")
+        web.sheet("SHEET1", [self.HEADERS, ["1", "q", "a", "First"]])
+        web.sheet("SHEET1", [self.HEADERS, ["1", "q", "a", "Seventh"]], gid="7")
+        before = cm.get_meta()
+
+        [student] = sm.discover_students(col, deck.key)
+
+        assert student == ("Seventh" if gid or is_marked else "First")
+        assert cm.get_meta() == before
+
+    def test_a_line_break_or_quote_hides_nobody(self, col, web, connect):
         # An opening quote used to swallow all rows up to the next one.
         tsv = (
             "ID\tQUESTION\tANSWER\tSTUDENTS\r\n"
@@ -40,35 +64,36 @@ class TestDiscovery:
             "2\tq\ta\tBia\r\n"
             '3\tq"\ta\tCaio'
         )
-        info = {"remote_deck_url": web.sheet("SHEET1", tsv)}
+        web.sheet("SHEET1", tsv)
 
-        assert sm.discover_students(info) == {"Ana", "Bia", "Caio"}
+        found = sm.discover_students(col, connect().key)
 
-    def test_a_spreadsheet_that_cannot_be_read(self, web):
+        assert found == {"Ana", "Bia", "Caio"}
+
+    def test_a_spreadsheet_that_cannot_be_read(self, col, connect):
         with pytest.raises(RemoteDeckError, match="does not exist"):
-            sm.discover_students({"remote_deck_url": web.url("GONE")})
+            sm.discover_students(col, connect("GONE").key)
 
-    def test_students_of_all_spreadsheets(self, web, connect):
-        header = ["ID", "QUESTION", "ANSWER", "STUDENTS"]
+    def test_students_of_all_spreadsheets(self, col, web, connect):
         connect("S1", "One")
         connect("S2", "Two")
         connect("GONE", "Three")
-        web.sheet("S1", [header, ["1", "q", "a", "Ana, Bia"]])
-        web.sheet("S2", [header, ["1", "q", "a", "Bia, Caio"]])
+        web.sheet("S1", [self.HEADERS, ["1", "q", "a", "Ana, Bia"]])
+        web.sheet("S2", [self.HEADERS, ["1", "q", "a", "Bia, Caio"]])
 
-        found, errors = sm.discover_all_students()
+        found, errors = sm.discover_all_students(col)
 
         assert found == {"Ana", "Bia", "Caio"}
         [error] = errors
         assert error.startswith("Three: ")
 
-    def test_giving_up(self, web, connect, monkeypatch):
+    def test_giving_up(self, col, connect, monkeypatch):
         released = threading.Event()
         connect()
         monkeypatch.setattr(sm, "getRemoteDeck", lambda **_: released.wait(10))
 
         with pytest.raises(OperationCancelled):
-            sm.discover_all_students(lambda: True)
+            sm.discover_all_students(col, lambda: True)
         released.set()
 
 

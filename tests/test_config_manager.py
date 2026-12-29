@@ -73,6 +73,7 @@ class TestOldFiles:
                 "local_deck_name": "Sheets2Anki::Bio",
                 "other_deck_ids": [],
                 "sheet_gid": None,
+                "followed_gid": None,
                 "note_types": {},
                 "unclear_notes": {},
                 "note_types_checked": False,
@@ -193,6 +194,8 @@ class TestOldFiles:
                 "local_deck_id": None,
                 "other_deck_ids": [],
                 "sheet_gid": None,
+                "followed_gid": None,
+                "remote_deck_url": "",
                 "remote_deck_name": "",
                 "local_deck_name": "",
             }
@@ -348,6 +351,8 @@ class TestConnectedDecks:
                 "local_deck_name": "Sheets2Anki::Bio",
                 "other_deck_ids": [],
                 "sheet_gid": None,
+                "followed_gid": None,
+                "remote_deck_url": URL,
                 "remote_deck_name": "Bio",
                 "note_types": {"5": "Sheets2Anki - Bio - Ana - Basic"},
                 "unclear_notes": {},
@@ -460,18 +465,31 @@ class TestConnectedDecks:
             "SHEET1#7": meta["decks"][deck],
         }
 
-    def test_changing_the_tabs(self, deck):
-        other = URL.replace("SHEET1", "SHEET2")
-        cm.add_remote_deck(other, cm.create_deck_info(other, 11, "x", "Chem"))
-        before = cm.get_remote_decks()
+    @pytest.mark.parametrize(
+        ("gid", "followed", "tab"),
+        [
+            (None, None, "SHEET1#"),
+            ("7", None, "SHEET1#7"),
+            (None, "8", "SHEET1#8"),
+            ("7", "8", "SHEET1#7"),
+        ],
+    )
+    def test_the_tab_in_use(self, deck, gid, followed, tab):
+        """What the link here names comes first. It is the only thing the user has chosen."""
+        cm.update_deck_info(deck, sheet_gid=gid, followed_gid=followed)
 
-        cm.set_tabs({deck: "7"})
-        assert [i["sheet_gid"] for i in cm.get_remote_decks().values()] == ["7", None]
-        cm.set_tabs({deck: None, "SHEET2": "8"})
-        assert [i["sheet_gid"] for i in cm.get_remote_decks().values()] == [None, "8"]
+        assert cm.tab_in_use(deck, cm.get_deck_info(URL)) == tab
+        assert cm.tab_of(deck, cm.get_deck_info(URL)) == f"SHEET1#{gid or ''}"
 
-        cm.set_tabs({"SHEET2": None})
-        assert cm.get_remote_decks() == before
+    @pytest.mark.parametrize(
+        ("stored", "gid"),
+        [(7, "7"), *((x, None) for x in ("", "x", "-1", 1.5, [], {}, True))],
+    )
+    def test_a_tab_that_is_no_number(self, deck, stored, gid):
+        cm.update_deck_info(deck, sheet_gid=stored, followed_gid=stored)
+
+        info = cm.get_deck_info(URL)
+        assert (info["sheet_gid"], info["followed_gid"]) == (gid, gid)
 
     def test_note_types_are_forgotten_everywhere(self, deck):
         other = URL.replace("SHEET1", "SHEET2")

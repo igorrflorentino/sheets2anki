@@ -28,6 +28,7 @@ from .config_manager import get_remote_decks
 from .config_manager import known_decks
 from .config_manager import register_note_types
 from .config_manager import save_meta
+from .config_manager import tab_in_use
 from .config_manager import tab_of
 from .config_manager import unique_names
 from .config_manager import update_deck_info
@@ -181,10 +182,7 @@ class DeckNoteTypes:
         self.registered = note_types_of_deck(col, deck_info)
         self._in_deck = note_counts(col, deck_ids)
         self._anywhere = note_counts(col)
-        # If the link here does not name the tab, that of another computer may have done it.
-        # The settings do not change, or the add-on would download another tab.
-        in_use = {i for i in self.registered if self._in_deck[i]}
-        self._tab = marks.named(tab_of(self._deck_key, deck_info), in_use)
+        self._tab = tab_in_use(self._deck_key, deck_info)
         self._marked = marks.of(self._tab)
         self._in_doubt = marks.in_doubt(self._tab)
         # Certainly those of another spreadsheet, or of another tab

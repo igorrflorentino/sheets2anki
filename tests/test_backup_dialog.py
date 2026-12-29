@@ -236,18 +236,27 @@ class TestRestoring:
         assert "the AI buttons also worked on your other devices" in dialogs.text
 
     @pytest.mark.parametrize("card", ["Restore Settings", "Full Restore"])
+    @pytest.mark.parametrize(
+        ("row", "told"),
+        [
+            (("1", "Something else", "x"), "may lead to another tab:\n• Biology"),
+            (ROW, "add it again with the link of that tab:\n• Biology"),
+        ],
+    )
     def test_another_tab_was_connected(
-        self, deck, connect, dialogs, choose, tmp_path, card
+        self, deck, connect, remote_deck, dialogs, choose, tmp_path, card, row, told
     ):
+        """It has a deck of its own, or has gone on with this one."""
         backup_system.create_backup(tmp_path / "b.zip", with_deck=True)
         cm.disconnect_deck(deck.url)
-        connect(gid="8")
+        connect(gid="8", content=remote_deck(row))
         choose(tmp_path / "b.zip")
         dialogs.answer(True)
 
         execute(BackupDialog(), card)
 
-        assert "may lead to another tab:\n• Biology" in dialogs.text
+        assert told in dialogs.text
+        assert dialogs.text.count("• Biology") == 1
 
     @pytest.mark.parametrize("card", ["Restore Settings", "Full Restore"])
     def test_cards_that_do_not_have_the_settings_yet(

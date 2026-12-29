@@ -39,6 +39,7 @@ from .deck_options import apply_automatic_deck_options_system
 from .decks import apply_marks
 from .decks import apply_remote_title
 from .decks import check_note_types
+from .decks import choose_tab
 from .decks import current_name
 from .decks import ensure_local_deck
 from .decks import local_deck_ids
@@ -361,8 +362,9 @@ class _SyncRun:
             self.dialog.set_value(bar_start + _BAR_PER_DECK)
 
     def _sync_notes(self, deck: _Deck, bar_start: int) -> None:
-        self._process_images(deck)
-        remote_deck = self._download_deck(deck)
+        gid = choose_tab(self.col, deck.key)
+        self._process_images(deck, gid)
+        remote_deck = self._download_deck(deck, gid)
         former = deck.name
         _, deck.name, was_created = ensure_local_deck(self.col, deck.key, remote_deck)
         if was_created:
@@ -398,25 +400,25 @@ class _SyncRun:
             update_student_sync_history(note_sync.synced_students)
         deck.was_new = update_deck_sync_status(deck.url)
 
-    def _process_images(self, deck: _Deck) -> None:
+    def _process_images(self, deck: _Deck, gid: str | None) -> None:
         if not get_image_processor_config()["enabled"]:
             return
         self._log(f"📸 {deck.name}: Processing images...")
         try:
-            message = process_images(
-                deck.url, deck.info.get("sheet_gid"), self._is_cancelled
-            )
+            message = process_images(deck.url, gid, self._is_cancelled)
             self._log(f"📸 {deck.name}: {message}")
         except ImageProcessorError as e:
             deck.stats.warnings.append(f"Not all images were processed. {e}")
             self._log(f"⚠️ {deck.name}: Not all images were processed. {e}")
 
-    def _download_deck(self, deck: _Deck) -> RemoteDeck:
-        """Downloads the spreadsheet. If it was renamed, the deck is renamed too."""
+    def _download_deck(self, deck: _Deck, gid: str | None) -> RemoteDeck:
+        """Downloads a tab. If the spreadsheet was renamed, the deck is renamed too."""
         self._log(f"📥 {deck.name}: Downloading data...")
         remote_deck: RemoteDeck
         remote_deck, title = run_off_thread(
-            _download, download_settings_for(deck.info), is_cancelled=self._is_cancelled
+            _download,
+            download_settings_for(deck.url, gid),
+            is_cancelled=self._is_cancelled,
         )
         self._check_cancelled()
         if renamed := apply_remote_title(self.col, deck.url, title):

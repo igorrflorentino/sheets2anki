@@ -5,6 +5,8 @@ Each has settings of its own, so it does not know what the other one connected. 
 goes through the window that connects a spreadsheet, and the whole synchronization.
 """
 
+import functools
+
 import pytest
 
 from src import anki_ops
@@ -12,12 +14,14 @@ from src import backup_system
 from src import config_manager as cm
 from src import deck_manager
 from src.decks import own_area
+from src.note_type_marks import Marks
 from src.sync import syncDecks
-from src.ui.add_deck_dialog import AddDeckDialog
+from tests import tabs
+from tests.tabs import rows
+from tests.tabs import sync
 
 pytestmark = pytest.mark.integration
 
-HEADERS = ("ID", "QUESTION", "ANSWER", "SYNC", "STUDENTS")
 FIRST, SECOND = "Sheets2Anki::Biology", "Sheets2Anki::Biology_2"
 
 
@@ -61,36 +65,7 @@ def use(col, students):
 @pytest.fixture
 def publish(web):
     """Publishes the questions of some rows as a spreadsheet, and returns its link."""
-
-    def sheet(sheet_id, questions, students="Ana", title="Biology", gid=None):
-        rows = [[str(i), q, "a", "true", students] for i, q in questions.items()]
-        web.sheet(sheet_id, [HEADERS, *rows], title, gid)
-        return web.url(sheet_id) if gid is None else _link(sheet_id, gid)
-
-    return sheet
-
-
-def _link(sheet_id, gid):
-    return f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit?gid={gid}#gid={gid}"
-
-
-@pytest.fixture
-def add_deck(col):
-    """Connects a spreadsheet in the window, and returns the deck that it announces."""
-
-    def connect(link):
-        dialog = AddDeckDialog()
-        dialog.show()
-        dialog.url_edit.setText(link)
-        dialog.validation_timer.stop()
-        dialog.validation_timer.timeout.emit()
-        name = dialog.name_preview.text()
-        assert dialog.add_button.isEnabled(), dialog.status_label.text()
-        dialog.add_button.click()
-        dialog.close()
-        return name
-
-    return connect
+    return functools.partial(tabs.publish, web)
 
 
 @pytest.fixture
@@ -121,15 +96,6 @@ def content(col, study):
     return notes
 
 
-def sync():
-    """Synchronizes all connected spreadsheets, and returns what happened to the notes."""
-    report = syncDecks()
-    assert not report.errors
-    names = ("created", "updated", "deleted", "unchanged")
-    counts = {name: getattr(report.total_stats, name) for name in names}
-    return {name: count for name, count in counts.items() if count}
-
-
 def in_deck(col, sheet_id):
     """Returns what the questions in the deck of a spreadsheet begin with."""
     area = own_area(col, sheet_id)
@@ -137,10 +103,6 @@ def in_deck(col, sheet_id):
         col.get_note(note_id)["QUESTION"].split()[0]
         for note_id in anki_ops.note_ids_in_decks(col, area)
     }
-
-
-def rows(text, count=12):
-    return {number: f"{text} {number}" for number in range(1, count + 1)}
 
 
 class TestTheSameSpreadsheet:
@@ -192,12 +154,36 @@ class TestTheSameSpreadsheet:
         use("A")
         assert sync() == {"unchanged": 12}
 
+    @pytest.mark.parametrize("gid", ["0", None])
+    def test_it_was_not_synchronized_here(
+        self, use, publish, add_deck, content, asked, gid
+    ):
+        # Regression: this computer had a deck for the spreadsheet, but no notes. On another
+        # one, the notes in it went on with a copy of the tab. If the user then connected the
+        # original again here, all of them were made again.
+        link = publish("S1", rows("q"))
+        assert add_deck(link) == FIRST
+        use("B")
+        for tab in ("0", "7"):
+            add_deck(publish("S1", rows("q"), gid=tab))
+            sync()
+            cm.disconnect_deck(link)
+        before = content()
+
+        use("A")
+        cm.disconnect_deck(link)
+        assert add_deck(publish("S1", rows("q"), gid=gid)) == FIRST
+
+        assert sync() == {"unchanged": 12}
+        assert content() == before
+        assert not asked
+
     def test_the_advice_if_another_tab_is_the_first_one_now(
         self, use, publish, add_deck, content, asked
     ):
         """
-        The add-on asks before it replaces the questions. If the user follows the advice,
-        the spreadsheet goes on with its deck, on both computers.
+        The add-on asks before it replaces the questions. If the user follows the advice on
+        one of the computers, the spreadsheet goes on with its deck on both.
         """
         link = publish("S1", rows("old"))
         for computer in "AB":
@@ -209,12 +195,12 @@ class TestTheSameSpreadsheet:
         with_gid = publish("S1", rows("old"), gid="0")
         asked.reply = False
 
-        for computer in "AB":
+        assert sync() == {}
+        assert "the button 'Share' always leads to the first tab" in asked.pop()
+        cm.disconnect_deck(link)
+        assert add_deck(with_gid) == FIRST
+        for computer in "BA":
             use(computer)
-            assert sync() == {}
-            assert "the button 'Share' always leads to the first tab" in asked.pop()
-            cm.disconnect_deck(link)
-            assert add_deck(with_gid) == FIRST
             assert sync() == {"unchanged": 12}
 
         assert content() == before
@@ -682,3 +668,166 @@ class TestAnotherTab:
         assert content().items() >= before.items()
         use("B")
         assert sync() == {"unchanged": 12}
+
+
+class TestTheTabInUse:
+    """
+    The link on one computer names no tab, but the one on another computer does. Both have
+    the same notes, so they must use the same tab.
+    """
+
+    @pytest.fixture(autouse=True)
+    def first_tab(self, use, publish, add_deck):
+        """Computer A gets the link of the button "Share"."""
+        add_deck(publish("S1", rows("q")))
+        assert sync() == {"created": 12}
+
+    @pytest.fixture
+    def connect(self, use, publish, add_deck):
+        """Gives a computer the link of a tab that has the same rows as the present one."""
+
+        def connect_again(computer, gid, questions):
+            use(computer)
+            for info in cm.get_remote_decks().values():
+                cm.disconnect_deck(info["remote_deck_url"])
+            assert add_deck(publish("S1", questions, gid=gid)) == FIRST
+
+        return connect_again
+
+    @pytest.mark.parametrize("order", ["AB", "BA"])
+    def test_a_copy_that_replaced_it(
+        self, use, publish, connect, content, asked, order
+    ):
+        # Regression: the computer whose link names no tab still used the original. So it
+        # deleted the notes for the rows that only the copy has, and put the old questions
+        # back.
+        before = content()
+        connect("B", "7", rows("q"))
+        latest = {**rows("q"), 1: "corrected 1", 13: "new 13"}
+        publish("S1", latest, gid="7")
+
+        use(order[0])
+        assert sync() == {"created": 1, "updated": 1, "unchanged": 11}
+        use(order[1])
+        assert sync() == {"unchanged": 13}
+
+        after = content()
+        assert after.keys() > before.keys()
+        assert {q for _, q, _ in after.values()} == {*latest.values()}
+        # Nobody is asked when a row is deleted later.
+        del latest[13]
+        publish("S1", latest, gid="7")
+        use("A")
+        assert sync() == {"unchanged": 12, "deleted": 1}
+        assert not asked
+
+    @pytest.mark.parametrize("reply", [True, False])
+    def test_rows_that_only_the_former_one_has(
+        self, use, publish, connect, content, asked, reply
+    ):
+        """The user decides, because nothing else tells them here that it is another tab."""
+        connect("B", "7", rows("q"))
+        publish("S1", rows("q", 11), gid="7")
+        asked.reply = reply
+
+        use("A")
+        assert sync() == {"unchanged": 11} | ({"deleted": 1} if reply else {})
+
+        assert len(asked) == 1 and "contains 1 of the 12 notes" in asked[0]
+        assert len(content()) == (11 if reply else 12)
+        use("B")
+        assert sync() == {"unchanged": 11}
+        assert len(asked) == (1 if reply else 2)
+
+    def test_the_other_computer_gets_other_links(
+        self, use, publish, connect, content, asked
+    ):
+        """First that of a copy of the copy, and then that of the button "Share"."""
+        questions = rows("q")
+        for number, gid in enumerate(("7", "8", None), 13):
+            connect("B", gid, questions)
+            questions |= {number: f"only in {gid}"}
+            publish("S1", questions, gid=gid)
+
+            use("A")
+            assert sync() == {"created": 1, "unchanged": number - 1}
+            use("B")
+            assert sync() == {"unchanged": number}
+
+        assert len(content()) == 15
+        assert not asked
+
+    def test_two_links_of_the_user(self, use, publish, connect, content, asked):
+        """The one that names its tab asks before it deletes what only the other one has."""
+        for computer in "AB":
+            connect(computer, "7", rows("q"))
+            assert sync() == {"unchanged": 12}
+        connect("B", None, rows("q"))
+        publish("S1", rows("q", 13))
+        assert sync() == {"created": 1, "unchanged": 12}
+        asked.reply = False
+
+        use("A")
+        assert sync() == {"unchanged": 12}
+
+        assert len(asked) == 1 and "contains 1 of the 13 notes" in asked[0]
+        assert len(content()) == 13
+        # From then on, both use that tab.
+        publish("S1", rows("q") | {14: "new 14"}, gid="7")
+        use("B")
+        assert sync() == {"created": 1, "unchanged": 12}
+        assert len(content()) == 14
+        assert len(asked) == 2
+
+    def test_the_link_is_replaced_here(self, publish, connect, asked):
+        """The user wants the first tab now, although another one had the same rows."""
+        connect("A", "7", rows("q"))
+        assert sync() == {"unchanged": 12}
+        connect("A", None, rows("q"))
+        publish("S1", rows("q", 11) | {13: "new 13"})
+
+        assert sync() == {"created": 1, "unchanged": 11, "deleted": 1}
+
+        assert not asked
+
+    def test_the_tab_was_deleted(self, use, web, connect, content, asked):
+        connect("B", "7", rows("q"))
+        before = content()
+        use("A")
+        assert sync() == {"unchanged": 12}
+        web.delete_tab("S1", "7")
+
+        for computer in "AB":
+            use(computer)
+            for _ in range(2):
+                [result] = syncDecks().deck_results
+                [error] = result.stats.error_details
+                assert "add it again with the link of the tab" in error
+            connect(computer, None, rows("q"))
+            for _ in range(2):
+                assert sync() == {"unchanged": 12}
+
+        assert content() == before
+        assert not asked
+
+    def test_a_third_computer(self, publish, connect, asked):
+        """It uses the tab from the beginning, so nothing changes there."""
+        connect("B", "7", rows("q"))
+        connect("C", None, rows("q"))
+        publish("S1", rows("q", 11), gid="7")
+
+        assert sync() == {"unchanged": 11, "deleted": 1}
+
+        assert not asked
+
+    def test_a_new_student(self, col, use, publish, connect):
+        """The new note type is one of the same tab."""
+        connect("B", "7", rows("q"))
+        publish("S1", rows("q"), "Ana, Bia", gid="7")
+
+        use("A")
+        assert sync() == {"created": 12, "unchanged": 12}
+
+        assert Marks(col).tabs_of("S1").keys() == {"S1#7"}
+        use("B")
+        assert sync() == {"unchanged": 24}

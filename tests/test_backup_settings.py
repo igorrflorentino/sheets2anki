@@ -1,6 +1,7 @@
 """What a restore makes of the settings in a backup and the present ones."""
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,8 +10,12 @@ from src.backup_settings import learn_decks
 from src.backup_settings import settings_to_restore
 from src.backup_settings import unite_tabs
 from src.backup_settings import with_present_tabs
+from src.note_type_marks import Marks
 
 pytestmark = pytest.mark.unit
+
+# Those of a collection without any note type
+NO_MARKS = Marks(SimpleNamespace(models=SimpleNamespace(all=list)))
 
 
 def entry(deck=None, *note_types, gid=None, others=(), unclear=None, **fields):
@@ -23,6 +28,7 @@ def entry(deck=None, *note_types, gid=None, others=(), unclear=None, **fields):
         "note_types": {str(i): f"name of {i}" for i in note_types},
         "unclear_notes": {str(i): [] for i in note_types} | (unclear or {}),
         "sheet_gid": gid,
+        "followed_gid": None,
         "deletion_declined": False,
         **fields,
     }
@@ -50,10 +56,37 @@ class TestTheSameTabUnderAnotherLink:
         before = copy.deepcopy(stored)
         current = settings({"S1": entry(10, 1, 2, gid="0")})
 
-        result = with_present_tabs(stored, current)
+        result = with_present_tabs(stored, current, NO_MARKS)
 
-        assert result["decks"]["S1"]["sheet_gid"] == "0"
+        link = "https://docs.google.com/spreadsheets/d/S1/edit?gid=0#gid=0"
+        info = result["decks"]["S1"]
+        assert (info["remote_deck_url"], info["sheet_gid"]) == (link, "0")
         assert stored == before
+
+    def test_the_link_names_no_tab_now(self):
+        """And that of the backup named none either, but went on with one."""
+        stored = settings({}, {"S1#0": entry(10, 1, gid="0", followed_gid="5")})
+        current = settings({"S1": entry(10, 1)})
+
+        result = with_present_tabs(stored, current, NO_MARKS)
+
+        [info] = result["disconnected_decks"].values()
+        link = "https://docs.google.com/spreadsheets/d/S1/edit"
+        assert (info["remote_deck_url"], info["sheet_gid"]) == (link, None)
+        assert info["followed_gid"] is None
+
+    @pytest.mark.parametrize("gid", [None, "0"])
+    def test_another_computer_names_it(self, gid):
+        """So the links lead to the same tab, whatever deck it has now."""
+        followed = {"followed_gid": "0"} if gid is None else {}
+        stored = settings({"S1": entry(10, 1, gid=gid, **followed)})
+        now = "0" if gid is None else None
+        followed = {"followed_gid": "0"} if now is None else {}
+        current = settings({"S1": entry(11, 2, gid=now, **followed)})
+
+        result = with_present_tabs(stored, current, NO_MARKS)
+
+        assert result["decks"]["S1"]["sheet_gid"] == now
 
     @pytest.mark.parametrize("gid", [None, "0"])
     def test_it_was_disconnected_then(self, gid):
@@ -61,7 +94,7 @@ class TestTheSameTabUnderAnotherLink:
         stored = settings({}, {"S1": entry(10, 1, gid=gid), "S2": entry(20, 2)})
         current = settings({}, {"S1": entry(None, 1, gid=now, others=[10])})
 
-        result = with_present_tabs(stored, current)
+        result = with_present_tabs(stored, current, NO_MARKS)
 
         decks = result["disconnected_decks"]
         assert {tab: info["sheet_gid"] for tab, info in decks.items()} == {
@@ -80,15 +113,15 @@ class TestTheSameTabUnderAnotherLink:
     def test_it_is_not_the_same(self, other):
         stored = settings({"S1": entry(10, 1)})
 
-        assert with_present_tabs(stored, settings(other)) == stored
+        assert with_present_tabs(stored, settings(other), NO_MARKS) == stored
 
     def test_both_links_are_known(self):
         """Then they lead to two tabs, even if they have something in common."""
         one = settings({"S1": entry(10, 1)})
         both = settings({"S1": entry(10, 1, gid="0")}, {"S1": entry(10, 1)})
 
-        assert with_present_tabs(one, both) == one
-        assert with_present_tabs(both, one) == both
+        assert with_present_tabs(one, both, NO_MARKS) == one
+        assert with_present_tabs(both, one, NO_MARKS) == both
 
     def test_the_connected_one_comes_first(self):
         """And each tab of today only stands for one of then."""
@@ -96,7 +129,7 @@ class TestTheSameTabUnderAnotherLink:
         now = {f"S1#{gid}": entry(10, 1, gid=gid) for gid in "78"}
         current = settings({"S1": entry(10, 1, gid="0")}, now)
 
-        result = with_present_tabs(stored, current)
+        result = with_present_tabs(stored, current, NO_MARKS)
 
         assert list(cm.decks_by_tab(result)) == ["S1#8", "S1#0"]
 
@@ -115,6 +148,18 @@ class TestTheSameTabUnderAnotherLink:
         assert known(meta) == {key: (10, [9], ["2", "1"])}
         info = cm.known_decks(meta)[key]
         assert (info["sheet_gid"], info["unclear_notes"]) == ("0", {"2": [5], "1": []})
+
+    def test_the_link_is_that_of_the_tab(self):
+        old = entry(
+            10, 1, remote_deck_url="the link of the first tab", followed_gid="0"
+        )
+        meta = settings({"S1": old}, {"S1#0": entry(11, 2, gid="0")})
+
+        unite_tabs(meta, "S1#", "S1#0")
+
+        [info] = cm.known_decks(meta).values()
+        link = "https://docs.google.com/spreadsheets/d/S1/edit?gid=0#gid=0"
+        assert (info["remote_deck_url"], info["followed_gid"]) == (link, None)
 
 
 class TestLearning:

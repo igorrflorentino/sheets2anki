@@ -16,9 +16,11 @@ name of the note type, or the questions of its notes tell:
 
 import copy
 import hashlib
+from collections import Counter
 from collections import defaultdict
 from collections.abc import Container
 from collections.abc import Iterable
+from collections.abc import Mapping
 from functools import cache
 from typing import Any
 from typing import NamedTuple
@@ -136,14 +138,34 @@ class Marks:
             if note_type_id not in known
         }
 
-    def named(self, tab: str, note_type_ids: Container[int]) -> str:
+    def gid_of(self, tab: str, counts: Mapping[int, int]) -> str | None:
         """
-        Returns the key of a tab with its gid, if only the marks of its note types tell that:
-        the link on another computer named it. If they do not, the key stays as it is.
+        Returns the gid of the tab that most of these notes were made for, "" if the link did
+        not name it, or None if the marks do not tell.
+
+        Args:
+            tab: Any tab of the spreadsheet.
+            counts: The number of notes of each note type. The user may have moved some from
+                the deck of another tab, whose note types then belong to this one, too.
         """
-        same, gid = self._of_spreadsheet(tab)
-        gids = {mark.gid for i, mark in same.items() if i in note_type_ids} - {""}
-        return f"{tab}{gids.pop()}" if not gid and len(gids) == 1 else tab
+        same, _ = self._of_spreadsheet(tab)
+        notes: Counter[str] = Counter()
+        for note_type_id in same.keys() & counts.keys():
+            notes[same[note_type_id].gid] += counts[note_type_id]
+        for gid, count in notes.most_common(1):
+            if 2 * count > notes.total():
+                return gid
+        return None
+
+    def went_on_as(self, tab: str, note_type_ids: Iterable[int]) -> str:
+        """
+        Returns the key of the tab that has the notes of another one now, which had these note
+        types before. If none has, or if that is not certain, returns the key of this one.
+        """
+        if self.of(tab):
+            return tab
+        gid = self.gid_of(tab, dict.fromkeys(note_type_ids, 1))
+        return tab if gid is None else f"{tab.partition('#')[0]}#{gid}"
 
     def _of_spreadsheet(self, tab: str) -> tuple[dict[int, Mark], str]:
         spreadsheet, _, gid = tab.partition("#")
@@ -170,17 +192,18 @@ def put_mark(col: Any, note_type_id: int, tab: str, student: str, kind: str) -> 
     _store(col, note_type, {"id": note_type_id, **mark._asdict()})
 
 
-def move_marks(col: Any, before: str, tab: str) -> None:
+def move_marks(col: Any, note_type_ids: Iterable[int], tab: str) -> None:
     """
-    Marks the note types of a tab as those of another one, which goes on with its notes.
-
-    Nothing changes if the link of the other one does not name it: the marks tell more.
+    Marks note types as those of another tab of the same spreadsheet, which goes on with
+    their notes. Those without a mark do not get one.
     """
-    _, _, gid = tab.partition("#")
-    for note_type_id, mark in Marks(col).of(before).items() if gid else ():
-        moved = mark._replace(gid=gid)
+    spreadsheet, _, gid = tab.partition("#")
+    for note_type_id in note_type_ids:
         note_type = col.models.get(note_type_id)
-        _store(col, note_type, {"id": note_type_id, **moved._asdict()})
+        mark = note_type and _mark_of(note_type)
+        if mark and mark.spreadsheet == _hidden(spreadsheet):
+            moved = mark._replace(gid=gid)
+            _store(col, note_type, {"id": note_type_id, **moved._asdict()})
 
 
 def remove_later_marks(
@@ -203,6 +226,37 @@ def remove_later_marks(
             for i in _ids_of(note_type)
             if (then := before.get(str(i)))
         ):
+            _store(col, note_type, None)
+
+
+def remove_wrong_marks(
+    col: Any, tabs: Mapping[str, Iterable[str]], known_tabs: Container[str]
+) -> None:
+    """
+    Removes the marks of restored note types that name another tab than the settings which
+    come back with them.
+
+    Either the notes of that tab went on as those of another one since then, and the note
+    type was deleted, so its former mark is back. Or its notes stayed next to those in the
+    backup, because their tab has the same note type now. In both cases, only the settings
+    tell whose the notes are. The next synchronization marks what is certain again.
+
+    Args:
+        tabs: The tabs that have each note type in these settings, by its id.
+        known_tabs: Those that have or had a deck of their own. If the link in the settings
+            names no tab, the mark of any other one is right (see ``Marks.gid_of``).
+    """
+
+    def is_wrong(mark: Mark, tab: str) -> bool:
+        spreadsheet, _, gid = tab.partition("#")
+        if mark.spreadsheet != _hidden(spreadsheet) or mark.gid in ("", gid):
+            return False
+        return bool(gid) or f"{spreadsheet}#{mark.gid}" in known_tabs
+
+    for note_type_id, keys in tabs.items():
+        note_type = col.models.get(int(note_type_id))
+        mark = _mark_of(note_type)
+        if mark and any(is_wrong(mark, tab) for tab in keys):
             _store(col, note_type, None)
 
 

@@ -218,7 +218,7 @@ class FakeWeb:
 
     def __init__(self) -> None:
         self.requests: list[urllib.request.Request] = []
-        self._sheets: dict[tuple[str, str | None], str] = {}
+        self._sheets: dict[tuple[str, str | None], str | None] = {}
         self._titles: dict[str, str] = {}
         self._custom: list = []
 
@@ -238,6 +238,10 @@ class FakeWeb:
         if title is not None:
             self._titles[sheet_id] = title
         return self.url(sheet_id)
+
+    def delete_tab(self, sheet_id: str, gid: str) -> None:
+        """From then on, a link that names it leads nowhere."""
+        self._sheets[sheet_id, gid] = None
 
     @staticmethod
     def url(sheet_id: str) -> str:
@@ -276,10 +280,12 @@ class FakeWeb:
             return self.response(title, "text/html", url)
         if page == "export":
             [gid] = urllib.parse.parse_qs(parts.query).get("gid", [None])
-            for tab in ((sheet_id, gid), (sheet_id, None)):
-                if tab in self._sheets:
-                    tsv = self._sheets[tab]
-                    return self.response(tsv, "text/tab-separated-values", url)
+            first_tab = self._sheets.get((sheet_id, None))
+            tsv = self._sheets.get((sheet_id, gid), first_tab)
+            if tsv is not None:
+                return self.response(tsv, "text/tab-separated-values", url)
+            if (sheet_id, gid) in self._sheets:
+                raise urllib.error.HTTPError(url, 400, "Bad Request", Message(), None)
         raise urllib.error.HTTPError(url, 404, "Not Found", Message(), None)
 
 
@@ -462,8 +468,10 @@ class ConnectedDeck:
         Rows shorter than the header are filled up (see ``_read``).
         """
         from src.data_processor import create_or_update_notes
+        from src.decks import choose_tab
 
         remote = _read(rows, headers, self.url)
+        choose_tab(self._col, self.key)
         return create_or_update_notes(self._col, remote, self.url, **options)
 
     def forget(self) -> None:
@@ -488,6 +496,7 @@ class ConnectedDeck:
         deck_info = meta["decks"][self.key]
         for name in (
             "sheet_gid",
+            "followed_gid",
             "other_deck_ids",
             "unclear_notes",
             "note_types_checked",
@@ -531,6 +540,29 @@ def connect(col, web):
             ConnectedDeck(col, web, sheet_id, name, gid, content, **options)
         )
     )
+
+
+@pytest.fixture
+def add_deck(col):
+    """
+    Connects a spreadsheet in the window, and returns the deck that it announces:
+    ``name = add_deck(link)``.
+    """
+    from src.ui.add_deck_dialog import AddDeckDialog
+
+    def add(link):
+        dialog = AddDeckDialog()
+        dialog.show()
+        dialog.url_edit.setText(link)
+        dialog.validation_timer.stop()
+        dialog.validation_timer.timeout.emit()
+        name = dialog.name_preview.text()
+        assert dialog.add_button.isEnabled(), dialog.status_label.text()
+        dialog.add_button.click()
+        dialog.close()
+        return name
+
+    return add
 
 
 @pytest.fixture

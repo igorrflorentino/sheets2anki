@@ -921,6 +921,21 @@ class TestImages:
         assert calls == [(deck.url, "7", False, 0)]
         assert "📸 Sheets2Anki::Biology: 3 images processed" in log
 
+    def test_a_link_that_names_no_tab(self, deck, monkeypatch):
+        """The images are those of the tab that the marks of the note types name."""
+        gids = []
+
+        def process(_url, gid, _is_cancelled):
+            gids.append(gid)
+            return "done"
+
+        monkeypatch.setattr(sync, "process_images", process)
+        assert syncDecks().is_complete
+        cm.update_deck_info(deck.key, sheet_gid=None)
+
+        assert syncDecks().is_complete
+        assert gids == ["7", "7"]
+
     def test_a_failure_is_a_warning(self, deck, monkeypatch):
         def fail(*_):
             raise ImageProcessorError("No key.")

@@ -583,7 +583,13 @@ class TestFullRestore:
         assert not folder.exists()
 
     @pytest.mark.parametrize(
-        "step", ["import_next_to", "restore_meta", "relink_local_decks", "set_tabs"]
+        "step",
+        [
+            "import_next_to",
+            "restore_meta",
+            "relink_local_decks",
+            "generate_missing_cards",
+        ],
     )
     def test_a_failure_half_way_changes_nothing(
         self, col, deck, study, tmp_path, monkeypatch, step
@@ -2351,123 +2357,3 @@ class TestOnlyTheMarksTell:
         assert copy.sync(ROW, ROW_2).unchanged == 2
         assert state(col)[:2] == before
         assert [row[:-1] for row in state(col)[2:]] == [row[:-1] for row in since]
-
-
-@pytest.mark.parametrize("before, now", [(None, "0"), ("0", None)])
-class TestTheSameTabUnderAnotherLink:
-    """
-    One of the links of a spreadsheet does not name the tab. The user disconnected it since
-    the backup, and added it again with the other link.
-    """
-
-    @pytest.fixture
-    def path(self, col, connect, students, study, folder, tmp_path, before):
-        students("Ana")
-        deck = connect("S1", gid=before)
-        deck.sync(ROW, ROW_2)
-        study(deck.notes()["Ana_1"], interval=30)
-        bs.create_backup(tmp_path / "b.zip", with_deck=True)
-        return tmp_path / "b.zip"
-
-    @pytest.fixture
-    def add_again(self, col, connect, study, now):
-        """Connects it with other notes than before, whose decks may be left."""
-
-        def connect_again(is_deleted, *rows):
-            for info in cm.get_remote_decks().values():
-                cm.disconnect_deck(info["remote_deck_url"])
-            if is_deleted:
-                [tab] = cm.get_disconnected_decks()
-                area = decks.own_area(col, tab)
-                cm.forget_deck(tab)
-                anki_ops.remove_decks(col, area)
-            again = connect("S1", gid=now)
-            again.sync(*rows)
-            study(again.notes()["Ana_1"], interval=99)
-            return again
-
-        return connect_again
-
-    @pytest.mark.parametrize("is_deleted", [False, True])
-    def test_a_full_restore(self, col, path, add_again, before, is_deleted):
-        # Regression: the spreadsheet had two decks, and two notes for each row.
-        again = add_again(is_deleted, ROW, ROW_2, ROW_3)
-
-        restored = bs.restore_backup(path)
-
-        assert restored.kept_cards == 0
-        assert [row[3].split("\x1f")[0] for row in state(col)] == ["Ana_1", "Ana_2"]
-        assert again.notes()["Ana_1"].cards()[0].ivl == 30
-        assert again.info["sheet_gid"] == before
-        assert again.sync(ROW, ROW_2).unchanged == 2
-        others = (deck_names(col) - {"Default"}) - {deck_name(col, again)}
-        assert all(name.startswith("Sheets2Anki::Biology::Ana") for name in others)
-        assert cm.get_disconnected_decks() == {}
-
-    @pytest.mark.parametrize("is_deleted", [False, True])
-    def test_it_was_not_connected_then(
-        self, col, path, add_again, tmp_path, now, is_deleted
-    ):
-        """It stays connected, with the link it has now."""
-        [info] = cm.get_remote_decks().values()
-        cm.disconnect_deck(info["remote_deck_url"])
-        bs.create_backup(path, with_deck=True)
-        before = state(col)
-        again = add_again(is_deleted, ROW, ROW_2)
-
-        assert bs.restore_backup(path).kept_cards == 0
-
-        assert state(col) == before
-        assert (again.info["sheet_gid"], cm.get_disconnected_decks()) == (now, {})
-        assert again.sync(ROW, ROW_2).unchanged == 2
-
-    def test_all_questions_were_changed_since(self, col, path, add_again, before):
-        """Its deck and note types are still the same."""
-        then = state(col)
-        again = add_again(False, ROW, ROW_2)
-        rows = [(*row[0:1], f"new {row[1]}", *row[2:]) for row in (ROW, ROW_2)]
-        assert again.sync(*rows).updated == 2
-
-        assert bs.restore_backup(path).kept_cards == 0
-
-        assert state(col) == then
-        assert (again.info["sheet_gid"], cm.get_disconnected_decks()) == (before, {})
-        assert again.sync(ROW, ROW_2).unchanged == 2
-
-    @pytest.mark.parametrize("is_deleted", [False, True])
-    def test_restoring_the_settings(
-        self, col, path, add_again, remote_deck, before, is_deleted
-    ):
-        """The next synchronization finds out that it is the same tab."""
-        again = add_again(is_deleted, ROW, ROW_2)
-        latest, deck_id = state(col), again.deck_id
-
-        bs.restore_settings(path)
-
-        decks.ensure_local_deck(col, again.key, remote_deck(ROW, ROW_2))
-        assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, before)
-        assert again.sync(ROW, ROW_2).unchanged == 2
-        assert state(col) == latest
-
-    def test_it_is_another_tab(self, col, path, connect, study, before, now):
-        """It has other questions, so it keeps its deck and its notes."""
-        row = ("1", "something else", "x", "true", "Ana")
-        [info] = cm.get_remote_decks().values()
-        area = decks.own_area(col, "S1")
-        cm.forget_deck(cm.disconnect_deck(info["remote_deck_url"]))
-        anki_ops.remove_decks(col, area)
-        other = connect("S1", "Other tab", gid=now)
-        other.sync(row)
-        study(other.notes()["Ana_1"], interval=99)
-        [latest] = state(col)
-
-        restored = bs.restore_backup(path)
-
-        assert restored.kept_cards == 1
-        assert len(state(col)) == 3
-        assert latest in state(col)
-        [deck_key] = cm.get_disconnected_decks()
-        assert (deck_key, cm.get_remote_decks()["S1"]["sheet_gid"]) == (
-            f"S1#{now or ''}",
-            before,
-        )

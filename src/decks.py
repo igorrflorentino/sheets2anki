@@ -30,6 +30,7 @@ from .config_manager import local_deck_candidates
 from .config_manager import remove_local_decks
 from .config_manager import save_meta
 from .config_manager import spreadsheet_of
+from .config_manager import tab_in_use
 from .config_manager import tab_key
 from .config_manager import tab_of
 from .config_manager import unclear_notes
@@ -450,11 +451,15 @@ def _best_fitting(
 
 
 def _remembered_tabs(url: str) -> dict[str, dict[str, Any]]:
-    """Returns the disconnected tabs of a spreadsheet."""
+    """
+    Returns the disconnected tabs of a spreadsheet, without those that have neither a deck
+    nor a note type. A restored backup may contain them, if another tab has these now.
+    """
     return {
         key: info
         for key, info in get_disconnected_decks().items()
         if spreadsheet_of(key) == get_deck_id(url)
+        and (local_deck_candidates(info) or info["note_types"])
     }
 
 
@@ -499,20 +504,42 @@ def _learn_from_marks(col: Any, url: str) -> None:
 
 
 def _name_remembered_tabs(col: Any, url: str) -> None:
-    """Gives the disconnected tabs of a spreadsheet the keys that ``Marks.named`` knows."""
-    meta, marks = get_meta(), Marks(col)
+    """
+    Gives the disconnected tabs of a spreadsheet the keys that the marks tell: the user may
+    have connected them with a link that named no tab, and on another computer with one that
+    does.
+    """
+    meta = get_meta()
     disconnected = meta["disconnected_decks"]
+    by_tab = _notes_by_tab(col)
     for old in _remembered_tabs(url):
         # They stay in this order: ``known_title`` needs the one that was connected last.
         info = disconnected.pop(old)
-        new = marks.named(old, {int(i) for i in info["note_types"]})
-        info["sheet_gid"] = new.partition("#")[2] or None
+        ids = {int(note_type_id) for note_type_id in info["note_types"]}
+        # If it was never synchronized here, only another computer put notes into its deck.
+        ids = ids or {*by_tab[old].in_place}
+        info["sheet_gid"] = info["sheet_gid"] or _marked_gid(col, old, ids) or None
+        new = tab_of(old, info)
         if new in disconnected:
             other = disconnected.pop(new)
             add_knowledge(info, other)
             info["deletion_declined"] |= other["deletion_declined"]
         disconnected[new] = info
     save_meta(meta)
+
+
+def _marked_gid(col: Any, deck_key: str, note_type_ids: set[int]) -> str | None:
+    """
+    Returns what the marks of these note types tell about the tab that the notes of a
+    spreadsheet come from (see ``Marks.gid_of``).
+
+    The notes in its decks count. If there are none, the user may have moved them.
+    """
+    counts = anki_ops.note_counts(col, own_area(col, deck_key))
+    if note_type_ids.isdisjoint(counts):
+        counts = anki_ops.note_counts(col)
+    notes = {i: counts[i] for i in note_type_ids if counts[i]}
+    return Marks(col).gid_of(deck_key, notes or dict.fromkeys(note_type_ids, 1))
 
 
 def _remember_tab(col: Any, url: str, tab: str, marks: Mapping[int, Mark]) -> None:
@@ -537,7 +564,8 @@ def _remember_tab(col: Any, url: str, tab: str, marks: Mapping[int, Mark]) -> No
         # it would get another deck.
         return
     name = naming.local_deck_name(title)
-    info = create_deck_info(url, None, name, title, sheet_gid=gid)
+    # The user had no link here that leads to it (see ``_was_named_here``).
+    info = create_deck_info("", None, name, title, sheet_gid=gid)
     meta = get_meta()
     meta["disconnected_decks"][tab] = what_is_remembered(info)
     save_meta(meta)
@@ -715,10 +743,10 @@ def connect_deck(
     """
     key, gid = get_deck_id(url), extract_gid(url)
     plan = _plan_connection(col, url, title, remote_deck, other_tabs)
-    disconnected = get_disconnected_decks()
+    remembered = _remembered_tabs(url)
     # Even if the deck is gone, its note types may have notes in another one.
-    before = disconnected.get(plan.before_key, {})
-    if tab_key(key, gid) in disconnected:
+    before = remembered.get(plan.before_key, {})
+    if tab_key(key, gid) in remembered:
         # This link may have led to another tab before, which keeps its deck. So this one
         # has to go by its own number.
         gid = before["sheet_gid"]
@@ -727,17 +755,76 @@ def connect_deck(
 
     old_name = before.get("remote_deck_name") or plan.remote_name
     kept = {name: before[name] for name in _KEPT if name in before}
+    followed_gid = None
     if plan.before_key:
         # It may be another tab after all, so the user decides about its notes.
         kept["deletion_declined"] |= not plan.is_certain
-        move_marks(col, plan.before_key, tab_key(key, gid))
+        if plan.is_certain and not gid and not _was_named_here(before):
+            # The link on another computer may name the tab, which tells more than this one.
+            followed_gid = before["sheet_gid"]
+        else:
+            _move_marks(col, plan.before_key, tab_key(key, gid))
     info = create_deck_info(url, deck_id, deck_name, old_name)
-    info = {**info, "sheet_gid": gid, **kept, **extra}
+    info |= {"sheet_gid": gid, "followed_gid": followed_gid, **kept, **extra}
     add_remote_deck(url, info, plan.before_key)
     link_local_deck(key, deck_id, deck_name)
     if old_name != plan.remote_name:
         _rename_remote_deck(col, url, plan.remote_name)
     return get_remote_decks()[key]
+
+
+def _was_named_here(deck_info: dict[str, Any]) -> bool:
+    """
+    Checks whether the link of a disconnected tab named it. If not, only the marks tell its
+    gid. If the user has a link that names no tab now, they have decided for the first one.
+    """
+    gid = extract_gid(deck_info["remote_deck_url"])
+    return gid is not None and gid == deck_info["sheet_gid"]
+
+
+def _move_marks(col: Any, before_key: str, tab: str) -> None:
+    """Marks the note types of a disconnected tab as those of the one that goes on with it."""
+    before = get_disconnected_decks()[before_key]
+    ours = note_types_of_deck(col, before) - note_types_of_other_decks(before_key)
+    move_marks(col, ours, tab)
+
+
+def _gids_to_use(
+    col: Any, deck_key: str, deck_info: dict[str, Any]
+) -> tuple[str | None, str | None]:
+    """Returns the gid for ``gid_in_use``, and what ``_marked_gid`` tells."""
+    ours = note_types_of_deck(col, deck_info) - note_types_of_other_decks(deck_key)
+    marked = _marked_gid(col, deck_key, ours)
+    return deck_info["sheet_gid"] or marked or None, marked
+
+
+def gid_in_use(col: Any, deck_key: str) -> str | None:
+    """
+    Returns the gid of the tab that a connected spreadsheet is synchronized with, or None if
+    that is the first one.
+
+    If the link here does not name the tab, the one on another computer may, which the marks
+    of the note types tell. Both have the same notes, so they must use the same tab: each
+    would delete the notes of rows that only the other tab has.
+    """
+    return _gids_to_use(col, deck_key, get_remote_decks()[deck_key])[0]
+
+
+def choose_tab(col: Any, deck_key: str) -> str | None:
+    """
+    Returns ``gid_in_use``, and stores it for the synchronization that begins.
+
+    If the last one used another tab, here or on another computer, the user decides before
+    notes are deleted: they may be those of rows that only the former tab has.
+    """
+    info = get_remote_decks()[deck_key]
+    gid, marked = _gids_to_use(col, deck_key, info)
+    followed = None if info["sheet_gid"] else gid
+    # Each synchronization with a link that names the tab marks the note types with it.
+    if followed != info["followed_gid"] or (info["sheet_gid"] and marked == ""):
+        add_debug_msg(f"{deck_key} goes on with another tab: {gid or 'the first one'}")
+        update_deck_info(deck_key, followed_gid=followed, deletion_declined=True)
+    return gid
 
 
 def ensure_local_deck(
@@ -793,6 +880,7 @@ def _go_on_with_same_tab(col: Any, deck_key: str, remote_deck: RemoteDeck) -> No
         kept = {name: before[name] for name in _KEPT}
         # It may be another tab after all, so the user decides about its notes.
         kept |= {"remote_deck_name": old_title, "deletion_declined": True}
+        _move_marks(col, key, tab_in_use(deck_key, info))
         add_remote_deck(url, {**info, **kept}, key)
         if old_title != title:
             _rename_remote_deck(col, url, title)

@@ -98,6 +98,13 @@ class TestLinks:
         assert convert_edit_url_to_tsv(f"{BASE}/d/1aB-c_9/edit#gid=77") == plain
         assert convert_edit_url_to_tsv(URL, gid="77") == f"{plain}&gid=77"
 
+    @pytest.mark.parametrize("gid", [None, "0", "77"])
+    def test_the_link_of_a_tab(self, gid):
+        link = sheet_url.link_to("1aB-c_9", gid)
+
+        assert extract_spreadsheet_id_from_url(link) == "1aB-c_9"
+        assert extract_gid(link) == gid
+
 
 class TestDownload:
     def test_returns_the_text(self, web):
@@ -113,8 +120,10 @@ class TestDownload:
 
         download_tsv_data(f"{BASE}/d/1aB-c_9/export?format=tsv&gid=3")
         download_tsv_data(URL, gid="4")
+        download_tsv_data(f"{BASE}/d/1aB-c_9/export?format=tsv&gid=3", gid="5")
 
-        assert [r.full_url[-6:] for r in web.requests] == ["&gid=3", "&gid=4"]
+        found = [r.full_url[-6:] for r in web.requests]
+        assert found == ["&gid=3", "&gid=4", "&gid=5"]
 
     def test_the_byte_order_mark_is_dropped(self, web):
         web.respond(web.response(b"\xef\xbb\xbf" + TSV.encode()))
@@ -232,9 +241,12 @@ class TestDownload:
     def test_settings_of_a_deck(self):
         config_manager.update_settings(sync_timeout_seconds=9, max_sync_retries=2)
 
-        assert sheet_url.download_settings_for(
-            {"remote_deck_url": URL, "sheet_gid": "5"}
-        ) == {"url": URL, "timeout": 9, "attempts": 2, "gid": "5"}
+        assert sheet_url.download_settings_for(URL, "5") == {
+            "url": URL,
+            "timeout": 9,
+            "attempts": 2,
+            "gid": "5",
+        }
 
 
 class TestTitle:

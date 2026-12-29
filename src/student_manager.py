@@ -21,6 +21,7 @@ from .config_manager import remove_students_from_sync_history
 from .config_manager import unclear_notes
 from .config_manager import unregister_note_types
 from .debug import add_debug_message
+from .decks import gid_in_use
 from .decks import own_area
 from .note_types import note_type_owners
 from .remote_deck import getRemoteDeck
@@ -35,7 +36,7 @@ MISSING_STUDENTS = frozenset({DEFAULT_STUDENT, "[MISSING STUDENTS]", "[MISSING S
 
 
 def discover_students(
-    deck_info: dict[str, Any], is_cancelled: Callable[[], bool] = lambda: False
+    col: Any, deck_key: str, is_cancelled: Callable[[], bool] = lambda: False
 ) -> set[str]:
     """
     Downloads a connected spreadsheet and returns the students it names.
@@ -47,15 +48,15 @@ def discover_students(
         RemoteDeckError: The spreadsheet could not be read.
         OperationCancelled: ``is_cancelled`` returned True.
     """
-    remote_deck = run_off_thread(
-        getRemoteDeck, is_cancelled=is_cancelled, **download_settings_for(deck_info)
-    )
+    url = get_remote_decks()[deck_key]["remote_deck_url"]
+    settings = download_settings_for(url, gid_in_use(col, deck_key))
+    remote_deck = run_off_thread(getRemoteDeck, is_cancelled=is_cancelled, **settings)
     found = {student for row in remote_deck.notes for student in row_students(row)}
     return found - {DEFAULT_STUDENT}
 
 
 def discover_all_students(
-    is_cancelled: Callable[[], bool] = lambda: False,
+    col: Any, is_cancelled: Callable[[], bool] = lambda: False
 ) -> tuple[set[str], list[str]]:
     """
     Downloads all connected spreadsheets and returns the students they name.
@@ -72,7 +73,7 @@ def discover_all_students(
     for deck_key, deck_info in get_remote_decks().items():
         name = deck_info.get("remote_deck_name") or deck_key
         try:
-            found |= discover_students(deck_info, is_cancelled)
+            found |= discover_students(col, deck_key, is_cancelled)
         except RemoteDeckError as e:
             add_debug_message(f"No students from '{name}': {e}", "STUDENT_MANAGER")
             errors.append(f"{name}: {e}")

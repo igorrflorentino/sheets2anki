@@ -10,7 +10,9 @@ from anki.collection import ImportAnkiPackageRequest
 
 from src import anki_ops
 from src import config_manager as cm
+from src import decks
 from src import note_types
+from src.backup_settings import with_present_tabs
 from src.naming import BASIC
 from src.naming import CLOZE
 from src.note_type_marks import Mark
@@ -19,6 +21,7 @@ from src.note_type_marks import move_marks
 from src.note_type_marks import put_mark
 from src.note_type_marks import read_marks
 from src.note_type_marks import remove_later_marks
+from src.note_type_marks import remove_wrong_marks
 from tests.conftest import without_marks
 
 pytestmark = pytest.mark.integration
@@ -92,21 +95,50 @@ class TestReading:
         assert add_type("S2#7") and len({*Marks(col).of_unknown([]).values()}) == 4
 
     @pytest.mark.parametrize(
-        ("tab", "made_for", "expected"),
+        ("notes", "expected"),
         [
-            ("S1#", ["S1#", "S1#7", "S1#7"], "S1#7"),
-            ("S1#", ["S1#"], "S1#"),
-            ("S1#", ["S1#7", "S1#8"], "S1#"),
-            ("S1#", ["S2#7"], "S1#"),
-            ("S1#8", ["S1#7"], "S1#8"),
+            ({"S1#": 5}, ""),
+            ({"S1#7": 1}, "7"),
+            # Only the link on another computer named it.
+            ({"S1#": 2, "S1#7": 3}, "7"),
+            # The user has moved some notes from the deck of another tab.
+            ({"S1#7": 3, "S1#8": 4}, "8"),
+            ({"S1#7": 2, "S1#": 3}, ""),
+            ({"S1#7": 4, "S1#8": 4}, None),
+            ({"S1#7": 4, "S1#8": 3, "S1#": 1}, None),
+            ({"S2#7": 5}, None),
+            ({}, None),
         ],
     )
-    def test_which_tab_it_is(self, col, add_type, tab, made_for, expected):
-        """The link did not name it, but another computer had one that did."""
-        note_type_ids = {add_type(made) for made in made_for}
+    def test_the_tab_of_most_notes(self, col, add_type, notes, expected):
+        counts = {add_type(tab): count for tab, count in notes.items()}
+        # It does not tell anything.
+        counts[note_types.create_model(col, "Without a mark", BASIC)["id"]] = 99
         add_type("S1#9")
 
-        assert Marks(col).named(tab, note_type_ids) == expected
+        marks = Marks(col)
+
+        assert {marks.gid_of(tab, counts) for tab in ("S1#", "S1#7")} == {expected}
+
+    @pytest.mark.parametrize(
+        ("tab", "made_for", "expected"),
+        [
+            ("S1#0", ["S1#7", "S1#7"], "S1#7"),
+            ("S1#0", ["S1#"], "S1#"),
+            ("S1#0", ["S1#7", "S1#8"], "S1#0"),
+            ("S1#0", ["S1#0", "S1#7", "S1#7"], "S1#0"),
+            ("S1#0", ["S2#7"], "S1#0"),
+            ("S1#0", [], "S1#0"),
+            ("S1#", ["S1#7"], "S1#7"),
+            ("S1#", ["S1#", "S1#7", "S1#7"], "S1#"),
+        ],
+    )
+    def test_a_tab_that_was_replaced(self, col, add_type, tab, made_for, expected):
+        """Its note types are those of another one now."""
+        note_type_ids = [add_type(made) for made in made_for]
+        add_type("S1#9")
+
+        assert Marks(col).went_on_as(tab, [*note_type_ids, 5]) == expected
 
     @pytest.mark.parametrize(
         "change",
@@ -222,21 +254,23 @@ class TestWriting:
         assert Marks(col).tabs_of("S1").keys() == {expected}
 
     @pytest.mark.parametrize(
-        ("before", "tab", "expected"),
+        ("before", "tab"),
         [
-            ("S1#", "S1#7", "S1#7"),
-            ("S1#7", "S1#9", "S1#9"),
-            # Nothing is known about the tab that this link leads to.
-            ("S1#7", "S1#", "S1#7"),
+            ("S1#", "S1#7"),
+            ("S1#7", "S1#9"),
+            ("S1#7", "S1#"),
         ],
     )
-    def test_another_tab_goes_on_with_them(self, col, add_type, before, tab, expected):
-        moved, other = add_type(before), add_type("S1#8")
+    def test_another_tab_goes_on_with_them(self, col, add_type, before, tab):
+        moved, stays, other = add_type(before), add_type("S1#8"), add_type("S2#8")
+        without = note_types.create_model(col, "Without a mark", BASIC)["id"]
 
-        move_marks(col, before, tab)
+        move_marks(col, [moved, other, without, 5], tab)
 
-        assert Marks(col).of(expected).keys() == {moved}
-        assert Marks(col).of("S1#8").keys() == {other}
+        assert Marks(col).of(tab).keys() == {moved}
+        assert Marks(col).of("S1#8").keys() == {stays}
+        assert Marks(col).of("S2#8").keys() == {other}
+        assert len(Marks(col).to_save()) == 3
 
     def test_nothing_is_written_without_a_change(self, col, add_type, monkeypatch):
         """AnkiWeb would have to send the note type again."""
@@ -245,7 +279,7 @@ class TestWriting:
         monkeypatch.setattr(col.models, "update_dict", None)
 
         put_mark(col, note_type_id, "S1#7", "Ana", BASIC)
-        move_marks(col, "S1#7", "S1#7")
+        move_marks(col, [note_type_id], "S1#7")
         remove_later_marks(col, [without], {})
 
     def test_a_failure_leaves_no_mark(self, col, monkeypatch):
@@ -276,7 +310,7 @@ class TestWriting:
 
 
 class TestBackups:
-    """A backup tells what the note types were made for (see ``remove_later_marks``)."""
+    """A backup tells what the note types were made for."""
 
     def test_what_it_has(self, col, add_type):
         first, second = add_type("S1#"), add_type("S2#7", CLOZE)
@@ -296,6 +330,20 @@ class TestBackups:
     def test_what_is_no_mark_does_not_count(self, saved):
         """Older backups have none."""
         assert read_marks(saved) == {}
+
+    def test_two_tabs_that_went_on_as_one(self, col, add_type):
+        """Only one of them gets its link: the one that was connected last."""
+
+        def entry(gid):
+            info = cm.create_deck_info("", 5, "Biology", "Biology", sheet_gid=gid)
+            return {**info, "note_types": {str(add_type("S1#7")): "Biology"}}
+
+        entries = {f"S1#{gid}": entry(gid) for gid in "034"}
+        stored = cm.complete_meta({"disconnected_decks": entries})
+
+        now = with_present_tabs(stored, cm.complete_meta({}), Marks(col))
+
+        assert [*now["disconnected_decks"]] == ["S1#0", "S1#3", "S1#7"]
 
     @pytest.mark.parametrize(
         ("then", "stays"),
@@ -334,6 +382,36 @@ class TestBackups:
         )
 
         assert not Marks(col).of("S1#7")
+
+    @pytest.mark.parametrize(
+        ("tabs", "known_tabs", "stays"),
+        [
+            (["S1#7"], ["S1#7", "S1#8"], True),
+            ([], ["S1#7"], True),
+            # The tab was replaced by another one since then.
+            (["S1#8"], [], False),
+            # The link named no tab, but the one on another computer did.
+            (["S1#"], ["S1#", "S1#8"], True),
+            # Both have a deck.
+            (["S1#"], ["S1#", "S1#7"], False),
+            (["S1#7", "S1#"], ["S1#", "S1#7"], False),
+            (["S2#8"], ["S2#7"], True),
+        ],
+    )
+    @pytest.mark.usefixtures("no_one_way_sync")
+    def test_one_for_another_tab_is_removed(
+        self, col, add_type, tabs, known_tabs, stays
+    ):
+        note_type_id, first, other = add_type("S1#7"), add_type("S1#"), add_type("S1#7")
+        without = note_types.create_model(col, "Without a mark", BASIC)["id"]
+        having = dict.fromkeys(map(str, (note_type_id, first, without)), tabs)
+
+        remove_wrong_marks(col, having, known_tabs)
+
+        marks = Marks(col)
+        assert (note_type_id in marks.of("S1#7")) == stays and other in marks.of("S1#7")
+        # Nobody has named the tab of this one.
+        assert marks.of("S1#").keys() == {first}
 
 
 class TestSettings:
@@ -432,9 +510,12 @@ class TestSettings:
 
         for is_remembered in (True, False):
             other = add_type("S1#7", CLOZE)
+            decks.apply_marks(col)
+            gid = decks.choose_tab(col, "S1")
             types = note_types.DeckNoteTypes(col, deck.url, area)
             types.adopt_by_name(lambda _: False)
 
+            assert gid == (None if is_remembered else "7")
             assert (other in types.registered) != is_remembered
             assert note_type_id in types.registered
             cm.forget_deck("S1#7")

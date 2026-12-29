@@ -385,7 +385,7 @@ class TestReconnecting:
         deck = connect("S1", content=remote_deck(*self.TAB_7))
         deck.sync(*self.TAB_7)
         cm.disconnect_deck(deck.url)
-        move_marks(col, "S1#", "S1#7")
+        move_marks(col, Marks(col).of("S1#"), "S1#7")
         return deck
 
     @pytest.mark.parametrize(
@@ -405,6 +405,28 @@ class TestReconnecting:
         [(key, info)] = cm.get_disconnected_decks().items()
         assert (key, info["sheet_gid"]) == ("S1#7", "7")
 
+    @pytest.mark.parametrize("gid", [None, "7"])
+    def test_an_entry_without_a_deck(self, col, web, connect, remote_deck, gid):
+        """It tells nothing. The spreadsheet goes on with the one that has the notes."""
+        content = remote_deck(*self.TAB_7)
+        deck = connect("S1", gid="0", content=content)
+        deck.sync(*self.TAB_7)
+        deck_id = deck.deck_id
+        empty = cm.create_deck_info(deck.url, None, "", "Biology", sheet_gid=None)
+        meta = cm.get_meta()
+        meta["disconnected_decks"]["S1#"] = empty
+        cm.save_meta(meta)
+        cm.disconnect_deck(deck.url)
+        assert [*cm.get_disconnected_decks()] == ["S1#", "S1#0"]
+
+        link = web.url("S1") + (f"#gid={gid}" if gid else "")
+        in_doubt = decks.tabs_in_doubt(col, link, content)
+        other_tabs = dict.fromkeys(in_doubt, content)
+        again = connect("S1", gid=gid, content=content, other_tabs=other_tabs)
+
+        assert in_doubt == {"S1#0": "0"}
+        assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, gid)
+
     def test_two_entries_of_one_tab(self, col, connect, remote_deck):
         """It has two decks, and the marks tell which one it goes on with."""
         entries = []
@@ -414,7 +436,7 @@ class TestReconnecting:
             entries.append(deck.info)
             cm.update_deck_info("S1", deletion_declined=gid is not None)
             cm.disconnect_deck(deck.url)
-        move_marks(col, "S1#", "S1#7")
+        move_marks(col, Marks(col).of("S1#"), "S1#7")
 
         again = connect("S1", gid="7", content=remote_deck(*self.TAB_7))
 
@@ -428,9 +450,10 @@ class TestReconnecting:
     @pytest.fixture
     def marked(self, col, connect, remote_deck, students):
         """Returns a deck whose note types were made for the given tabs."""
-        content = [["1", "q1", "a", "true", "Ana, Bia"]]
+        row = ["1", "q1", "a", "true", "Ana, Bia"]
 
-        def make(**tabs):
+        def make(*others, **tabs):
+            content = [row, *others]
             students(*tabs)
             deck = connect("S1", content=remote_deck(*content))
             deck.sync(*content)
@@ -443,7 +466,7 @@ class TestReconnecting:
 
         return make
 
-    def test_one_deck_of_two_tabs(self, connect, marked):
+    def test_one_deck_of_two_tabs(self, col, connect, marked):
         """
         The user has put another tab in front. So the deck of a link that names none has
         the note types of both, and stays with this link.
@@ -455,6 +478,51 @@ class TestReconnecting:
 
         assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, None)
         assert cm.get_disconnected_decks() == {}
+        assert Marks(col).tabs_of("S1").keys() == {"S1#7", "S1#8"}
+
+    def test_a_copy_of_two_tabs(self, col, connect, marked, remote_deck):
+        """It goes on with all notes, whichever link their note types were made for."""
+        deck_id = (deck := marked(Ana="S1#7", Bia="S1#")).deck_id
+        cm.disconnect_deck(deck.url)
+        content = remote_deck(["1", "q1", "a", "true", "Ana, Bia"])
+
+        copy = connect("S1", gid="8", content=content, other_tabs={"S1#": content})
+
+        assert copy.deck_id == deck_id
+        assert Marks(col).tabs_of("S1").keys() == {"S1#8"}
+
+    def test_a_note_type_of_two_tabs(self, col, connect, marked, remote_deck):
+        """It does not go with one of them, because it is not certain whose it is."""
+        deck = marked(Ana="S1#7", Bia="S1#")
+        cm.disconnect_deck(deck.url)
+        [shared] = map(str, Marks(col).of("S1#"))
+        meta = cm.get_meta()
+        info = cm.create_deck_info("", 77, "Other", "Other", sheet_gid="9")
+        info["note_types"] = {shared: "Sheets2Anki - Other - Bia - Basic"}
+        info["unclear_notes"] = {shared: []}
+        meta["disconnected_decks"]["S1#9"] = info
+        cm.save_meta(meta)
+        content = remote_deck(["1", "q1", "a", "true", "Ana, Bia"])
+
+        connect("S1", gid="8", content=content, other_tabs={"S1#": content})
+
+        assert Marks(col).tabs_of("S1").keys() == {"S1#8", "S1#"}
+
+    def test_a_link_of_version_303(self, col, connect, marked, remote_deck):
+        """
+        That version always used the first tab, whatever its link names. So only the marks
+        tell the gid, and the user did not replace a link that names it.
+        """
+        deck = marked(Ana="S1#7", Bia="S1#7")
+        link = deck.url
+        cm.update_deck_info("S1", remote_deck_url=f"{link}#gid=5")
+        cm.disconnect_deck(link)
+        content = remote_deck(["1", "q1", "a", "true", "Ana, Bia"])
+
+        again = connect("S1", content=content, other_tabs={"S1#7": content})
+
+        assert (again.info["sheet_gid"], again.info["followed_gid"]) == (None, "7")
+        assert Marks(col).tabs_of("S1").keys() == {"S1#7"}
 
     def test_a_subdeck_of_another_link(self, col, connect, marked, remote_deck):
         """The user has moved the notes for which the other link had made a note type."""
@@ -479,6 +547,28 @@ class TestReconnecting:
         in_doubt = decks.tabs_in_doubt(col, deck.url, remote_deck(*self.TAB_8))
 
         assert in_doubt == {"S1#7": "7"}
+
+    @pytest.mark.parametrize(
+        "moved, gid", [([], "7"), (["Ana"], None), (["Ana", "Bia"], "7")]
+    )
+    def test_the_notes_that_tell_the_tab(self, col, marked, moved, gid):
+        """Those in the deck do. If the user has moved them all, those elsewhere do."""
+        row = ["2", "q2", "a", "true", "Ana"]
+        deck = marked(row, Ana="S1#7", Bia="S1#")
+
+        for student in moved:
+            subdeck = col.decks.by_name(f"Sheets2Anki::Biology::{student}")
+            col.decks.rename(subdeck, f"Mine::{student}")
+
+        assert decks.gid_in_use(col, deck.key) == gid
+
+    def test_a_deck_without_notes(self, col, marked):
+        """The marks of its note types still tell which tab it is for."""
+        deck = marked(Ana="S1#7", Bia="S1#7")
+
+        col.remove_notes(col.find_notes(""))
+
+        assert decks.gid_in_use(col, deck.key) == "7"
 
     @pytest.mark.parametrize(
         "gid, is_compared, is_certain",

@@ -57,7 +57,6 @@ try:
     from .config_manager import known_decks
     from .config_manager import restore_meta
     from .config_manager import set_local_deck
-    from .config_manager import set_tabs
     from .config_manager import undone_on_failure
     from .debug import add_debug_message
 except ImportError:  # pragma: no cover - direct import
@@ -72,7 +71,6 @@ except ImportError:  # pragma: no cover - direct import
     from config_manager import known_decks
     from config_manager import restore_meta
     from config_manager import set_local_deck
-    from config_manager import set_tabs
     from config_manager import undone_on_failure
     from debug import add_debug_message
 
@@ -415,8 +413,11 @@ class Restored:
     problems: tuple[str, ...] = ()
     # The backup had mobile support turned on, and it was not restored.
     lacks_mobile_support: bool = False
-    # Titles of the connected spreadsheets whose link may lead to another tab than before.
+    # Titles of the connected spreadsheets whose link may lead to another tab than before
     other_links: tuple[str, ...] = ()
+    # Titles of those whose link may lead to another tab than the one in the backup, because
+    # their notes come from there now (see ``with_present_tabs``)
+    kept_links: tuple[str, ...] = ()
 
 
 def _prepare(
@@ -437,7 +438,7 @@ def _prepare(
     meta = get_meta_or_defaults()
     # Then, or if the add-on was installed again, only the backup knows which decks in
     # Anki are those of a spreadsheet.
-    stored = with_present_tabs(contents.settings, meta)
+    stored = with_present_tabs(contents.settings, meta, Marks(col))
     restore_meta(meta)
     later_notes = LaterNotes(col, meta, stored, contents.created)
     learn_decks(meta, later_notes.without_replaced())
@@ -473,15 +474,20 @@ def _finish(
     """
     try:
         meta = get_meta()
+
+        def titles_of_others(before: dict[str, str | None]) -> tuple[str, ...]:
+            return tuple(
+                info["remote_deck_name"]
+                for key, info in meta["decks"].items()
+                if info["sheet_gid"] != before.get(key, info["sheet_gid"])
+            )
+
         restored = replace(
             restored,
             lacks_mobile_support=is_key_in_cards(stored["config"])
             and not is_key_in_cards(meta["config"]),
-            other_links=tuple(
-                info["remote_deck_name"]
-                for key, info in meta["decks"].items()
-                if info["sheet_gid"] != tabs.get(key, info["sheet_gid"])
-            ),
+            other_links=titles_of_others(tabs),
+            kept_links=titles_of_others(_tabs(stored)),
         )
         _, problems = update_existing_note_type_templates(col, may_add_fields=False)
     except Exception as e:
@@ -507,7 +513,6 @@ def restore_settings(path: str | Path) -> Restored:
         restore_meta(meta)
         later_notes = LaterNotes(col, meta, stored, contents.created)
         relink_local_decks(col, is_replaced=later_notes.have_replaced)
-        set_tabs(_tabs(settings))
     _log(f"Settings restored from {path}")
     return _finish(col, settings, tabs_before, Restored(safety_backup))
 
@@ -528,15 +533,16 @@ def restore_backup(path: str | Path) -> Restored:
             "This backup contains only settings, no decks. Nothing was changed. Use "
             "'Restore Settings' to restore it."
         )
-    tabs_before = _tabs(get_meta_or_defaults())
+    before = get_meta_or_defaults()
+    known_tabs = decks_by_tab(before).keys() | decks_by_tab(settings).keys()
     with tempfile.TemporaryDirectory() as folder, undone_on_failure():
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
         stored, safety_backup = _prepare(col, contents, with_deck=True)
         replaced = replace_decks(
-            col, stored, _tabs(settings), contents.marks, contents.created, package
+            col, stored, known_tabs, contents.marks, contents.created, package
         )
     _log(f"Backup restored from {path}: {replaced}")
-    restored = _finish(col, settings, tabs_before, Restored(safety_backup, *replaced))
+    restored = _finish(col, settings, _tabs(before), Restored(safety_backup, *replaced))
     anki_ops.forget_undo_history(col)
     return restored

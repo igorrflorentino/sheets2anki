@@ -20,6 +20,7 @@ from ..compat import QListWidget
 from ..compat import QMenu
 from ..compat import QPushButton
 from ..compat import QVBoxLayout
+from ..compat import mw
 from ..compat import not_none
 from ..compat import safe_exec_dialog
 from ..compat import safe_exec_menu
@@ -328,7 +329,7 @@ class GlobalStudentConfigDialog(QDialog):
         self.discover_button.setEnabled(False)
         self.discover_button.setText("Searching...")
         try:
-            found, errors = discover_all_students(lambda: not self.isVisible())
+            found, errors = discover_all_students(mw.col, lambda: not self.isVisible())
         except OperationCancelled:
             return  # The user closed the dialog.
         except MetaStoreError as e:

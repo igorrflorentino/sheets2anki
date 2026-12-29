@@ -473,17 +473,27 @@ class TestAppliedToTheCards:
         assert "meta.json is damaged" in problem
 
     @pytest.mark.parametrize("gid", [None, "8"])
-    def test_another_tab_was_connected(self, deck, connect, tmp_path, restore, gid):
+    @pytest.mark.parametrize("has_other_rows", [False, True])
+    def test_another_tab_was_connected(
+        self, deck, connect, remote_deck, tmp_path, restore, has_other_rows, gid
+    ):
         # Regression: nobody told that the next sync uses the tab of the backup again.
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         cm.disconnect_deck(deck.url)
-        connect(gid=gid)
+        rows = (
+            [("1", "Something else", "x", "true", "Ana")] if has_other_rows else [ROW]
+        )
+        connect(gid=gid, content=remote_deck(*rows))
         connect("SHEET2", "Physics", gid="1")
 
         restored = restore(tmp_path / "b.zip")
 
-        assert deck.info["sheet_gid"] is None
-        assert restored.other_links == (("Biology",) if gid else ())
+        # A tab with a deck of its own does not go on with the one in the backup.
+        is_back = gid is not None and has_other_rows
+        assert restored.other_links == (("Biology",) if is_back else ())
+        is_kept = gid is not None and not has_other_rows
+        assert restored.kept_links == (("Biology",) if is_kept else ())
+        assert deck.info["sheet_gid"] == (gid if is_kept else None)
 
 
 class TestRestoringSettings:

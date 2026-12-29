@@ -876,6 +876,14 @@ class BackupDialog(QDialog):
                 "📑 As in the backup, these spreadsheets are connected with another link "
                 f"than before, which may lead to another tab:\n{titles}"
             )
+        if restored.kept_links:
+            titles = "\n".join(f"• {title}" for title in restored.kept_links)
+            details.append(
+                "📑 These spreadsheets keep another link than the one in the backup, "
+                "because their notes have gone on with it since then. It may lead to "
+                "another tab. If you want the former one back, disconnect the spreadsheet, "
+                f"and add it again with the link of that tab:\n{titles}"
+            )
         if restored.lacks_mobile_support:
             details.append(
                 "⚠️ In the backup, the AI buttons also worked on your other devices. This "

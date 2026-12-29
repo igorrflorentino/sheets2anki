@@ -36,7 +36,6 @@ from .config_manager import local_deck_candidates
 from .config_manager import remove_local_decks
 from .config_manager import restore_meta
 from .config_manager import save_meta
-from .config_manager import set_tabs
 from .config_manager import spreadsheet_of
 from .config_manager import tab_of
 from .config_manager import unclear_notes
@@ -50,6 +49,7 @@ from .note_sync import is_managed_tag
 from .note_type_marks import Mark
 from .note_type_marks import Marks
 from .note_type_marks import remove_later_marks
+from .note_type_marks import remove_wrong_marks
 from .note_types import added_card_types
 from .note_types import known_students
 from .note_types import note_type_kinds
@@ -717,7 +717,7 @@ def _plan(
 def _replace_everything(
     col: Any,
     plan: _Plan,
-    tabs: dict[str, str | None],
+    known_tabs: Container[str],
     marks: dict[str, Mark],
     package: str,
     kept: _Kept,
@@ -727,7 +727,7 @@ def _replace_everything(
     Replaces decks and settings. Only complete if nothing is raised.
 
     Args:
-        tabs, marks: See ``replace_decks``.
+        known_tabs, marks: See ``replace_decks``.
         package: Path of the Anki package in the backup.
         merge_note_types: See ``import_next_to``.
 
@@ -761,6 +761,9 @@ def _replace_everything(
     stored = _with_added_note_types(col, plan.stored)
     returned = _by_note_type(col, imported.restored)
     remove_later_marks(col, map(int, returned), marks)
+    then = decks_by_tab(stored)
+    having = {i: [t for t in then if i in then[t]["note_types"]] for i in returned}
+    remove_wrong_marks(col, having, known_tabs)
     restore_meta(settings_to_restore(plan.present, stored, with_decks=True))
     _settle_notes(stored, returned)
     later_notes = LaterNotes(col, get_meta(), stored, plan.created)
@@ -773,7 +776,6 @@ def _replace_everything(
     deleted = _check_what_is_missing(col, plan, others, imported.notes, kept)
     generate_missing_cards(col, imported)
     anki_ops.force_one_way_sync_if_restored(col)
-    set_tabs(tabs)
     return deleted
 
 
@@ -1120,7 +1122,7 @@ def _in_transaction(col: Any, change: Callable[[], int]) -> int:
 def replace_decks(
     col: Any,
     stored: dict[str, Any],
-    tabs: dict[str, str | None],
+    known_tabs: Container[str],
     marks: dict[str, Mark],
     created: float | None,
     package: str,
@@ -1133,10 +1135,10 @@ def replace_decks(
     And the user may have added cards of their own since. All of these stay.
 
     Args:
-        stored: The settings in the backup. The present ones must know all of its decks
-            (see ``backup_settings.learn_decks``).
-        tabs: Which tab of each spreadsheet was connected, by deck key. ``stored`` may
-            have another one that turned out to be the same (see ``with_present_tabs``).
+        stored: The settings in the backup, with the tabs of today (see
+            ``backup_settings.with_present_tabs``). The present ones must know all of its
+            decks (see ``backup_settings.learn_decks``).
+        known_tabs: Those in the backup, with the links of then, and in the settings before.
         marks: What the note types were made for, by id (see ``note_type_marks``).
         created: When the backup was made.
         package: Path of the Anki package in the backup.
@@ -1153,7 +1155,7 @@ def replace_decks(
                     _replace_everything,
                     col,
                     plan,
-                    tabs,
+                    known_tabs,
                     marks,
                     package,
                     kept,
@@ -1173,7 +1175,7 @@ def replace_decks(
         unite_tabs(present, e.old, e.new)
         restore_meta(present)
         stored = with_other_tab(stored, e.old, e.new)
-        return replace_decks(col, stored, tabs, marks, created, package)
+        return replace_decks(col, stored, known_tabs, marks, created, package)
     finally:
         # "Undo" would only bring back the decks, without the settings they belong to.
         anki_ops.forget_undo_history(col)

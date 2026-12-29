@@ -20,48 +20,70 @@ from .config_manager import foreign_notes
 from .config_manager import local_deck_candidates
 from .config_manager import remove_local_decks
 from .config_manager import spreadsheet_of
+from .config_manager import tab_in_use
 from .config_manager import tab_of
 from .config_manager import what_is_remembered
+from .note_type_marks import Marks
+from .sheet_url import link_to
 
 
 def with_present_tabs(
-    stored: dict[str, Any], current: dict[str, Any]
+    stored: dict[str, Any], current: dict[str, Any], marks: Marks
 ) -> dict[str, Any]:
     """
-    Returns the settings of a backup, in which each tab that goes on under another link now
-    has the same key as in the present settings.
+    Returns the settings of a backup with the present links of the spreadsheets whose notes
+    come from another tab now, or from the same one under another link.
 
-    That happens if one of the links did not name the tab. It is the same one if it still
-    has the deck and a note type it had then.
+    The user may have replaced the tab with a copy, or the whole spreadsheet with a file. So
+    the link in the backup may lead to a tab that is outdated, or does not exist any more.
+    The deck went on with the other one if that has the deck and a note type of the first one
+    now. If the settings were lost since then, only the marks of the note types tell. But a
+    link that names no tab only gets one that is in use here: apart from that, each
+    synchronization finds out what the marks tell (see ``decks.choose_tab``).
     """
     now, then = decks_by_tab(current), decks_by_tab(stored)
     new = [tab for tab in reversed(now) if tab not in then]  # the connected one first
-    for old in reversed(then):
-        if old in now:
-            continue
+    for old in [tab for tab in reversed(then) if tab not in now]:
         same = [tab for tab in new if _is_continued(old, then[old], tab, now[tab])]
-        if same:
-            stored = with_other_tab(stored, old, same[0])
-            new.remove(same[0])
+        marked = marks.went_on_as(old, map(int, then[old]["note_types"]))
+        if marked in new or not old.endswith("#"):
+            same.append(marked)
+        tab = next(iter(same), old)
+        if tab not in then:
+            stored = with_other_tab(stored, old, tab)
+            then[tab] = then.pop(old)
+            new = [other for other in new if other != tab]
     return stored
 
 
 def _is_continued(
     old: str, old_info: dict[str, Any], tab: str, info: dict[str, Any]
 ) -> bool:
+    if tab_in_use(old, old_info) == tab_in_use(tab, info):
+        return True  # Only one of both links names the tab.
     decks = {*local_deck_candidates(old_info)} & {*local_deck_candidates(info)}
     note_types = old_info["note_types"].keys() & info["note_types"].keys()
     return spreadsheet_of(old) == spreadsheet_of(tab) and bool(decks and note_types)
 
 
 def with_other_tab(stored: dict[str, Any], old: str, new: str) -> dict[str, Any]:
-    """Returns the settings of a backup with another key for one of the tabs."""
+    """Returns the settings of a backup with the link of another tab for one of the tabs."""
     stored = copy.deepcopy(stored)
-    decks_by_tab(stored)[old]["sheet_gid"] = new.partition("#")[2] or None
+    decks_by_tab(stored)[old].update(_link_of(new))
     disconnected = stored["disconnected_decks"]
     if old in disconnected:
         disconnected[new] = disconnected.pop(old)
     return stored
+
+
+def _link_of(tab: str) -> dict[str, str | None]:
+    """Returns the fields of a deck that tell which tab it is synchronized with."""
+    spreadsheet, _, gid = tab.partition("#")
+    return {
+        "remote_deck_url": link_to(spreadsheet, gid),
+        "sheet_gid": gid or None,
+        "followed_gid": None,
+    }
 
 
 def unite_tabs(current: dict[str, Any], old: str, new: str) -> None:
@@ -74,7 +96,7 @@ def unite_tabs(current: dict[str, Any], old: str, new: str) -> None:
     add_knowledge(united, now[old])
     if current["disconnected_decks"].pop(old, None) is None:
         # The first one is connected, so the other one is not.
-        current["decks"][spreadsheet_of(old)].update(united)
+        current["decks"][spreadsheet_of(old)].update({**united, **_link_of(new)})
         del current["disconnected_decks"][new]
 
 

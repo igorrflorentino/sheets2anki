@@ -279,10 +279,16 @@ history:
   (`decks.tabs_in_doubt()`). If they have the same rows, they are the same tab, and it goes on
   with its deck. If not, it gets a deck of its own. But the user may have put another tab in
   front since then, or moved the rows to another one. So the questions of the notes count,
-  too (`decks._led_elsewhere()` and `decks._fits()`). A sync learns the tab from the marks of
-  the note types that the deck uses, if the link here does not name it, but the one of another
-  computer does (`Marks.named()`). If there is no reply for one of the two tabs, only the
-  questions tell, and the window says so.
+  too (`decks._led_elsewhere()` and `decks._fits()`). If there is no reply for one of the two
+  tabs, only the questions tell, and the window says so.
+- **All computers use the same tab.** One of them may go on with a copy of the tab, while the
+  link on another one names none. If that one still used the first tab, it would delete the
+  notes for new rows of the copy. So if the link here names no tab, a sync uses the one that the
+  marks of most notes in the deck name (`decks.choose_tab()`). In the settings, `sheet_gid` is
+  the tab in the link, and `followed_gid` the one that the marks name instead. If that changes,
+  the user is asked before the next deletion in the deck: the notes for some rows may only be
+  gone because it is another tab. They are asked, too, if the link here names a tab, but the
+  one on the computer that marked the notes does not.
 - **A name is no proof.** A deck or note type with the right name that is neither registered
   nor marked is only taken over if its notes come from the spreadsheet: at least half of them
   must have an ID and a question that are in it (`RemoteDeck.is_source_of()`). This is judged
@@ -472,7 +478,10 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   they have were created since the backup, the restore leaves it to the next sync to find out
   whose they are, by their questions (`later_notes.py`).
 - A spreadsheet is connected with the link it had then. If that names another tab than the
-  one before, the user is told.
+  one before, the user is told. But if its deck went on with another tab since the backup, such
+  as a copy, the spreadsheet keeps the present link (`backup_settings.with_present_tabs()`): the
+  notes are those of that tab now, and the one in the backup may be outdated or deleted. The
+  user is told so.
 - Options groups that still exist keep their values, as whenever Anki imports a package: other
   decks of the user may have the same ones.
 - The settings take effect in the cards at once. There is one exception: mobile support stays

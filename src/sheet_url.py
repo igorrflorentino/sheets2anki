@@ -43,7 +43,11 @@ _NOT_PUBLIC = (
     "3. Change access to 'Anyone with the link'\n"
     "4. Set permission to 'Viewer'"
 )
-_NO_TAB = "\n\nIf it is public already, the tab of this deck may have been deleted."
+_NO_TAB = (
+    "\n\nIf it is public already, the tab of this deck may have been deleted. Then "
+    "disconnect the spreadsheet, and add it again with the link of the tab that has your "
+    "questions now."
+)
 
 
 class RemoteDeckError(Exception):
@@ -81,9 +85,10 @@ def get_spreadsheet_id_from_url(url: str | None) -> str:
     return spreadsheet_id
 
 
-def link_to(spreadsheet_id: str) -> str:
-    """Returns the link of a spreadsheet."""
-    return f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
+def link_to(spreadsheet_id: str, gid: str | None = None) -> str:
+    """Returns the link of a spreadsheet, or of one of its tabs."""
+    tab = f"?gid={gid}#gid={gid}" if gid else ""
+    return f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit{tab}"
 
 
 def extract_gid(url: str) -> str | None:
@@ -207,7 +212,7 @@ def download_tsv_data(
     Raises:
         RemoteDeckError: With a message meant for the user.
     """
-    if "/export?format=tsv" in url:
+    if "/export?format=tsv" in url and not gid:
         tsv_url = url
     else:
         try:
@@ -293,14 +298,14 @@ def fallback_deck_name(url: str) -> str:
     return f"Spreadsheet {get_spreadsheet_id_from_url(url)[:8]}"
 
 
-def download_settings_for(deck_info: dict[str, Any]) -> dict[str, Any]:
-    """Returns the ``download_tsv_data`` arguments for a connected deck."""
+def download_settings_for(url: str, gid: str | None) -> dict[str, Any]:
+    """
+    Returns the ``download_tsv_data`` arguments for a connected deck.
+
+    Args:
+        gid: See ``decks.gid_in_use``.
+    """
     from .config_manager import get_download_settings
 
     timeout, attempts = get_download_settings()
-    return {
-        "url": deck_info["remote_deck_url"],
-        "timeout": timeout,
-        "attempts": attempts,
-        "gid": deck_info.get("sheet_gid"),
-    }
+    return {"url": url, "timeout": timeout, "attempts": attempts, "gid": gid}

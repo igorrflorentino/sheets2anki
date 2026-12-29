@@ -102,6 +102,7 @@ _REMEMBERED = (
     "local_deck_name",
     "other_deck_ids",
     "sheet_gid",
+    "remote_deck_url",
     "remote_deck_name",
     "note_types",
     "unclear_notes",
@@ -161,6 +162,14 @@ def tab_key(deck_key: str, gid: str | None) -> str:
 def tab_of(deck_key: str, deck_info: dict[str, Any]) -> str:
     """Returns the ``tab_key`` of a deck, connected or not."""
     return tab_key(deck_key, deck_info.get("sheet_gid"))
+
+
+def tab_in_use(deck_key: str, deck_info: dict[str, Any]) -> str:
+    """
+    Returns the ``tab_key`` of the tab that a connected deck is synchronized with. If the
+    link here does not name it, the one on another computer may (see ``decks.choose_tab``).
+    """
+    return tab_key(deck_key, deck_info["sheet_gid"] or deck_info.get("followed_gid"))
 
 
 def spreadsheet_of(deck_key: str) -> str:
@@ -224,11 +233,12 @@ def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
         for name in ("note_types_checked", "deletion_declined"):
             deck_info[name] = deck_info.get(name) is True
         deck_info["other_deck_ids"] = _ids(deck_info.get("other_deck_ids"))
-        if not str(deck_info.get("sheet_gid")).isdecimal():
-            deck_info["sheet_gid"] = None
+        for name in ("sheet_gid", "followed_gid"):
+            gid = str(deck_info.get(name))
+            deck_info[name] = gid if gid.isdecimal() else None
         if type(deck_info.get("sync_count", 0)) is not int:
             deck_info["sync_count"] = 0
-        for name in ("remote_deck_name", "local_deck_name"):
+        for name in ("remote_deck_name", "local_deck_name", "remote_deck_url"):
             deck_info[name] = str(deck_info.get(name) or "")
     return entries
 
@@ -237,7 +247,7 @@ def _complete_decks(stored: Any) -> dict[str, dict[str, Any]]:
     """Returns the connected decks, each under the id of its spreadsheet."""
     decks: dict[str, dict[str, Any]] = {}
     for stored_key, deck_info in _deck_entries(stored).items():
-        url = str(deck_info.get("remote_deck_url") or "")
+        url = deck_info["remote_deck_url"]
         # Old versions had keys that say nothing about the spreadsheet.
         key = extract_spreadsheet_id_from_url(url)
         if key is None:
@@ -449,14 +459,6 @@ def update_deck_info(deck_key: str, **fields: Any) -> bool:
     return True
 
 
-def set_tabs(gids: dict[str, str | None]) -> None:
-    """Changes which tab of some connected spreadsheets is synchronized, by deck key."""
-    meta = get_meta()
-    for deck_key, gid in gids.items():
-        meta["decks"][deck_key]["sheet_gid"] = gid
-    save_meta(meta)
-
-
 def set_local_deck(
     deck_info: dict[str, Any], deck_id: int | None, deck_name: str
 ) -> None:
@@ -573,6 +575,9 @@ def create_deck_info(
     """Builds the entry stored in ``meta["decks"]`` for a new deck."""
     deck_info: dict[str, Any] = {
         "remote_deck_url": url,
+        # The tab that is synchronized although the link does not name it: the one on
+        # another computer does (see ``decks.choose_tab``)
+        "followed_gid": None,
         "local_deck_id": local_deck_id,
         "local_deck_name": local_deck_name,
         "other_deck_ids": [],  # see ``set_local_deck``
