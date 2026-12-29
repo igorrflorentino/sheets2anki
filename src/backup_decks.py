@@ -1367,7 +1367,7 @@ def _tabs_with_same_questions(
     return {
         tab
         for tab, questions in before.items()
-        if tab and 2 * len(questions & after[tab]) >= len(questions)
+        if 2 * len(questions & after[tab]) >= len(questions)
     }
 
 

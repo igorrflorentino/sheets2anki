@@ -97,11 +97,13 @@ def made_card(
     is_foreign=False,
     texts=(("ANSWER", "A!"),),
     tags=(),
+    row=1,
+    number=0,
 ):
-    """A card the add-on made from row 1, as a restore sees it."""
-    note = {"ID": "Ana_1", "QUESTION": question, **dict(texts)}
+    """A card the add-on made from a row, as a restore sees it."""
+    note = {"ID": f"Ana_{row}", "QUESTION": question, **dict(texts)}
     return backup_decks._Card(
-        origin=backup_decks._Origin(tab, "Ana_1", 0),
+        origin=backup_decks._Origin(tab, f"Ana_{row}", number),
         question=question,
         fields=list(note),
         values="\x1f".join(note.values()),
@@ -1762,13 +1764,19 @@ class TestLostCards:
 
     @pytest.fixture
     def lost(self, col, note):
-        def find(*replaced, later=(), new=(), restored=(note,)):
+        """
+        Args of the function:
+            back: The cards that have the same id after the import, by id.
+            staying: The numbers of those that are not replaced.
+        """
+
+        def find(*replaced, later=(), new=(), restored=(note,), back=(), staying=()):
             from_backup = {card_id for each in restored for card_id in each.card_ids()}
             others = {*col.db.list("select id from cards")} - from_backup
-            known = dict(enumerate(replaced, start=1))
+            known = {**dict(enumerate(replaced, start=1)), **dict(back)}
             plan = dataclasses.replace(
                 backup_decks._plan(col, cm.get_meta(), None, backup_decks._Kept()),
-                cards=known.keys(),
+                cards=known.keys() - {*staying},
                 known=known,
                 later_cards={*later, *new},
                 new_cards={*new},
@@ -1827,6 +1835,23 @@ class TestLostCards:
         assert lost(others[0], same, later=[1, 2]) == {1}
         assert lost(others[0], new=[1], restored=()) == {1}
 
+    def test_some_questions_were_corrected_since(self, deck, lost):
+        """
+        The notes are not those in the backup, for example because their deck was deleted in
+        between. But if at least half of the questions are the same, so are the rows.
+        """
+        same, corrected = self.card(), self.card(question="better", row=2)
+        another = self.card(question="another", row=3)
+        both = deck.notes().values()
+
+        assert lost(same, corrected, later=[1, 2], restored=both) == set()
+        cards = (same, corrected, another)
+        assert lost(*cards, later=[1, 2, 3], restored=both) == {2, 3}
+        # Only those that are replaced tell, and only those that come from the backup.
+        assert lost(*cards, later=[1, 2, 3], restored=both, staying=[3]) == set()
+        others = (self.card(question="better"), self.card(question="Q2?", row=2))
+        assert lost(*others, later=[1, 2]) == {1, 2}
+
     def test_the_one_with_the_same_question_is_the_same(self, col, note, lost):
         """The backup has two cards that were made from this row."""
         copy = col.new_note(note.note_type())
@@ -1840,6 +1865,25 @@ class TestLostCards:
             uncertain = self.card(question=rest, is_certain=False)
             assert lost(certain, uncertain, restored=both) == set()
             assert lost(certain, certain, uncertain, restored=both) == {3}
+            # That one comes first, although it is the later one.
+            corrected = self.card(question="corrected")
+            assert lost(corrected, uncertain, restored=both) == set()
+
+    def test_one_card_of_a_copy_stays(self, deck, note, lost):
+        """Then the others do, too, although the backup has the same ones."""
+        (first,), (second,) = (each.card_ids() for each in deck.notes().values())
+        copied, added = (self.card(note_id=7, number=n) for n in (0, "Mine"))
+        back = {first: self.card(note_id=note.id)}
+
+        assert lost(copied, later=[1], back=back) == set()
+        assert lost(copied, added, later=[1, 2], back=back) == {1, 2}
+        assert lost(copied, added, later=[1, 2], back=back, staying=[2]) == {1}
+        # The next synchronization creates them again.
+        assert lost(copied, added, new=[1, 2], back=back) == {2}
+        # The backup has the copy, too, but this card was created since.
+        back[second] = self.card(note_id=7, question="Q2?", row=2)
+        both = deck.notes().values()
+        assert lost(copied, later=[1], restored=both, back=back) == {1}
 
     def test_unknown_ones_are_compared_by_question(self, lost, nobody_knows):
         same, other = self.card(None), self.card(None, "other", note_id=1)

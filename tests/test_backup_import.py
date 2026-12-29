@@ -362,6 +362,31 @@ class TestTexts:
 
 
 class TestNoteTypes:
+    @pytest.mark.parametrize(
+        ("then", "now", "is_same"),
+        [
+            ("1 Front, 2 Back", "1 Question, 2 Back", True),  # renamed
+            ("1 Front, 2 Back", "1 Front, 3 Back", False),  # removed, and added again
+            ("1 Front, 2 Back", "2 Back, 1 Front", False),
+            ("1 Front, 2 Back", "1 Front", False),
+            # Older versions of Anki did not give them an id.
+            ("0 Front, 0 Back", "1 Front, 2 Back", True),
+            ("1 Front, 2 Back", "0 Front, 0 Back", True),
+            ("0 Front, 0 Back", "1 Front, 2 Question", False),
+            ("1 Front, 2 Back", "0 Front, 0 Question", False),
+            ("0 Front, 0 Back", "0 Front, 0 Question", False),
+        ],
+    )
+    @pytest.mark.parametrize("kind", ["flds", "tmpls"])
+    def test_which_parts_are_the_same(self, kind, then, now, is_same):
+        def note_type(parts):
+            pairs = (part.split() for part in parts.split(", "))
+            changed = [{"id": int(i) or None, "name": name} for i, name in pairs]
+            return {"flds": [], "tmpls": [], kind: changed}
+
+        found = backup_import._has_same_parts(note_type(then), note_type(now))
+        assert found == is_same
+
     @pytest.fixture
     def own_type(self, col):
         """One of the user's own, for a note next to the decks of the spreadsheets."""

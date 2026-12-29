@@ -117,6 +117,16 @@ class TestTheSameTabUnderAnotherLink:
 
         assert with_present_tabs(stored, settings(other), NO_MARKS) == stored
 
+    @pytest.mark.parametrize(("then", "now"), [([1], []), ([], [1]), ([], [])])
+    def test_one_was_not_synchronized_yet(self, then, now):
+        """So it has no note types. The deck is enough."""
+        stored = settings({"S1": entry(10, *then)})
+        current = settings({"S1": entry(10, *now, gid="0")})
+
+        result = with_present_tabs(stored, current, NO_MARKS)
+
+        assert result["decks"]["S1"]["sheet_gid"] == "0"
+
     def test_both_links_are_known(self):
         """Then they lead to two tabs, even if they have something in common."""
         one = settings({"S1": entry(10, 1)})
