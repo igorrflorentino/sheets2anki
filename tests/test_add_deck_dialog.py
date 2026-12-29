@@ -15,6 +15,7 @@ from src import config_manager as cm
 from src.compat import DialogAccepted
 from src.sheet_url import RemoteDeckError
 from src.sync import syncDecks
+from src.templates_and_definitions import KEPT_TAG
 from src.ui import add_deck_dialog
 from src.ui.add_deck_dialog import AddDeckDialog
 from src.ui.add_deck_dialog import show_add_deck_dialog
@@ -310,9 +311,11 @@ class TestPreview:
         assert dialog.name_preview.text() == "Sheets2Anki::Biology"
         assert not dialog.conflict_warning.isVisible()
 
-    @pytest.mark.parametrize("in_both", [0, 1, 12])
+    @pytest.mark.parametrize(
+        ("in_both", "are_kept"), [(0, False), (1, False), (1, True), (12, False)]
+    )
     def test_a_tab_with_questions_of_another_one(
-        self, dialog, web, connect, remote_deck, in_both
+        self, col, dialog, web, connect, remote_deck, in_both, are_kept
     ):
         """
         The other one was connected with its own link, too, so it keeps its deck. The user
@@ -325,6 +328,9 @@ class TestPreview:
             deck.sync(*questions)
             cm.disconnect_deck(deck.url)
             web.sheet("S1", [HEADERS, *questions], gid=gid)
+        if are_kept:
+            # Their rows are gone from the other tab.
+            col.tags.bulk_add(col.find_notes('"QUESTION:q 0"'), KEPT_TAG)
         rows = [HEADERS, *second, ["13", "one more", "a", "true", ""]]
         url = web.sheet("S1", rows, title="Biology", gid="7")
 

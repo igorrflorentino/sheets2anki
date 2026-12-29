@@ -265,6 +265,18 @@ class TestSource:
         assert not sheet.is_unrelated_to(notes, is_right_tab)
 
     @pytest.mark.parametrize(
+        ("left", "new", "expected"),
+        [(0, 0, False), (0, 1, True), (2, 0, False), (2, 1, True), (3, 1, False)],
+    )
+    def test_whether_the_rows_were_replaced(self, remote_deck, left, new, expected):
+        """A few of 30 questions may be left. But if no row is new, the user deleted them."""
+        rows = [[str(i), f"q{i}"] for i in range(left)]
+        sheet = remote_deck(*rows, *([str(100 + i), "new"] for i in range(new)))
+        notes = [(f"{who}_{i}", f"q{i}") for who in ("Ana", "Bia") for i in range(30)]
+
+        assert sheet.has_other_rows_than([*notes, ("by hand", "x")]) == expected
+
+    @pytest.mark.parametrize(
         ("still_there", "with_other_ids", "expected"),
         [(0, 0, True), (1, 8, True), (2, 0, False), (0, 9, True), (0, 10, False)],
     )

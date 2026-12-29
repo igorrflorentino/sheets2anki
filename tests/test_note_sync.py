@@ -1235,11 +1235,33 @@ class TestKeptNotesOfAnotherTab:
     def test_notes_that_still_have_a_row(self, connect, web, remote_deck, students):
         """They are the ones of the other tab, which has a copy of the row."""
         students("Ana")
-        connect(gid="0").sync(*self.ROWS, *self.NEW_ROWS, headers=FULL)
+        rows = (*self.ROWS, *self.NEW_ROWS)
+        deck = connect(gid="0")
+        deck.sync(*rows, headers=FULL)
+        assert cols.KEPT_TAG in deck.sync(*self.ROWS, headers=FULL).warnings[0]
         config_manager.disconnect_deck(web.url("SHEET1"))
-        deck = connect(gid="7", content=remote_deck(*self.ROWS))
+        before = {"SHEET1#0": remote_deck(*self.ROWS)}
+        deck = connect(gid="7", content=remote_deck(*rows), other_tabs=before)
 
-        assert counts(deck.sync(*self.ROWS, headers=FULL)) == {"created": 4}
+        stats = deck.sync(*rows, headers=FULL)
+
+        assert counts(stats) == {"created": 4, "updated": 10}
+
+    @pytest.mark.parametrize("is_kept", [False, True])
+    def test_a_note_that_the_user_moved_there(self, col, deck, is_kept):
+        """It stays in the deck of the other tab, as in any deck."""
+        deck.sync(*self.ROWS, headers=FULL)
+        note = deck.notes()["Ana_3"]
+        place = col.decks.id("Sheets2Anki::Biology::Mine")
+        col.set_deck(note.card_ids(), place)
+        if is_kept:
+            col.tags.bulk_add([note.id], cols.KEPT_TAG)
+        rows = (*self.ROWS[:2], ["3", "other", "corrected", "true", "Ana"])
+
+        stats = deck.sync(*rows, headers=FULL)
+
+        assert counts(stats) == {"updated": 1, "unchanged": 3}
+        assert [card.did for card in note.cards()] == [place]
 
     def test_a_copy_of_the_spreadsheet(self, col, kept, connect, remote_deck):
         """It is not known which one the user means. So this is as with any other copy."""
@@ -1413,6 +1435,16 @@ class TestOtherQuestions:
         )
         assert text in stats.warnings[0]
 
+    def test_some_rows_are_not_synchronized_any_more(self, deck, confirm):
+        """They have the same questions, but those of all the others were replaced."""
+        rows = self.rows("q", range(1, 31))
+        deck.sync(*rows)
+        switched_off = [[*row[:3], "false", *row[4:]] for row in rows[12:]]
+
+        deck.sync(*self.rows("new"), *switched_off, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, OTHER_QUESTIONS)]
+
     @pytest.mark.parametrize(
         ("gid", "left", "new", "is_asked"),
         [
@@ -1554,9 +1586,16 @@ class TestOtherQuestions:
         return make
 
     @pytest.mark.parametrize("is_moved", [False, True])
-    @pytest.mark.parametrize(("start", "reason"), [(1, OTHER_QUESTIONS), (31, None)])
+    @pytest.mark.parametrize(
+        ("start", "synchronized", "reason"),
+        [
+            (1, "true", OTHER_QUESTIONS),
+            (31, "true", OTHER_ROWS),
+            (31, "false", OTHER_ROWS),
+        ],
+    )
     def test_notes_that_another_computer_made(
-        self, col, deck, confirm, made_elsewhere, is_moved, start, reason
+        self, col, deck, confirm, made_elsewhere, is_moved, start, synchronized, reason
     ):
         """
         The user has added another tab there, with the link of the button "Share", too. It
@@ -1564,7 +1603,10 @@ class TestOtherQuestions:
         """
         deck.sync(*self.rows("old"))
         new = self.rows("new", range(start, start + 32))
-        cards = made_elsewhere(*(new[12:] if reason else new[:16]))
+        there = new[12:] if start == 1 else new[:16]
+        cards = made_elsewhere(*there)
+        for row in there:
+            row[3] = synchronized
         if is_moved:
             col.set_deck(cards, col.decks.id("Mine"))
         before = self.everything(col)
@@ -1573,10 +1615,25 @@ class TestOtherQuestions:
         # notes in this deck got other questions, or were deleted.
         stats = deck.sync(*new, confirm_replacement=confirm)
 
-        assert confirm == [(self.DECK, 12, reason or OTHER_ROWS)] * (not is_moved)
+        assert confirm == [(self.DECK, 12, reason)] * (not is_moved)
         assert (self.everything(col) == before) == (not is_moved)
         # But those that the user moved there tell that it is the right tab.
         assert bool(counts(stats)) == is_moved
+
+    def test_rows_of_notes_that_another_computer_made_have_other_ids(
+        self, col, deck, confirm, made_elsewhere
+    ):
+        """Their reviews must not end up with other questions, either. No row has 31 now."""
+        rows, new = self.rows("old"), self.rows("new", range(31, 47))
+        deck.sync(*rows)
+        made_elsewhere(*new)
+        before = self.everything(col)
+        moved = [[str(n), *row[1:]] for n, row in enumerate(new, 32)]
+
+        deck.sync(*rows, *moved, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 15, OTHER_IDS)]
+        assert self.everything(col) == before
 
     def test_the_warnings_after_a_refusal(self, deck, confirm):
         """What would happen to the notes does not matter then."""
