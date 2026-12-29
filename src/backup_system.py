@@ -34,6 +34,7 @@ from . import anki_ops
 from .backup_decks import export_decks
 from .backup_decks import replace_decks
 from .backup_import import BackupError
+from .backup_settings import changed_tabs
 from .backup_settings import is_key_in_cards
 from .backup_settings import learn_decks
 from .backup_settings import settings_to_restore
@@ -47,6 +48,7 @@ from .later_notes import LaterNotes
 from .note_type_marks import Mark
 from .note_type_marks import Marks
 from .note_type_marks import read_marks
+from .note_type_marks import with_other_tabs
 from .note_types import update_existing_note_type_templates
 
 try:
@@ -588,8 +590,9 @@ def restore_backup(path: str | Path) -> Restored:
             package = archive.extract(DECK_FILE, folder)
         stored, before, safety_backup = _prepare(col, contents, with_deck=True)
         known_tabs = decks_by_tab(before).keys() | left_tabs
+        marks_then = with_other_tabs(contents.marks, changed_tabs(settings, stored))
         replaced = replace_decks(
-            col, stored, known_tabs, contents.marks, contents.created, package
+            col, stored, known_tabs, marks_then, contents.created, package
         )
     _log(f"Backup restored from {path}: {replaced}")
     restored = Restored(safety_backup, replaced.kept, replaced.deleted)

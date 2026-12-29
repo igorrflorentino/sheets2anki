@@ -193,6 +193,23 @@ def read_marks(saved: Any) -> dict[str, Mark]:
     return {i: mark for i, stored in items if (mark := _read(stored))}
 
 
+def with_other_tabs(marks: dict[str, Mark], tabs: Mapping[str, str]) -> dict[str, Mark]:
+    """
+    Returns the marks in a backup with other tabs.
+
+    Args:
+        tabs: ``{old: new}``. Both are tabs of the same spreadsheet.
+    """
+
+    def changed(mark: Mark) -> Mark:
+        for old, new in tabs.items():
+            if mark.is_of(old):
+                return mark._replace(gid=new.partition("#")[2])
+        return mark
+
+    return {note_type_id: changed(mark) for note_type_id, mark in marks.items()}
+
+
 def put_mark(col: Any, note_type_id: int, tab: str, student: str, kind: str) -> None:
     """
     Marks a note type as one of a tab.

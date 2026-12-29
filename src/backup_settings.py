@@ -134,6 +134,21 @@ def _is_continued(
     return is_same_spreadsheet and _have_same_notes(old_info, info)
 
 
+def changed_tabs(before: dict[str, Any], after: dict[str, Any]) -> dict[str, str]:
+    """
+    Returns which tabs of a backup have another link in the second settings, as ``{old:
+    new}`` (see ``with_present_tabs``).
+    """
+    # A deck belongs to one tab only. Without one, there are no notes to tell apart.
+    tabs = {info["local_deck_id"]: tab for tab, info in decks_by_tab(after).items()}
+    found = {
+        tab: tabs[info["local_deck_id"]]
+        for tab, info in decks_by_tab(before).items()
+        if info["local_deck_id"]
+    }
+    return {old: new for old, new in found.items() if old != new}
+
+
 def with_other_tab(stored: dict[str, Any], old: str, new: str) -> dict[str, Any]:
     """Returns settings with the link of another tab for one of the tabs."""
     stored = copy.deepcopy(stored)

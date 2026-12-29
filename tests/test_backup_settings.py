@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from src import config_manager as cm
+from src.backup_settings import changed_tabs
 from src.backup_settings import learn_decks
 from src.backup_settings import settings_to_restore
 from src.backup_settings import tell_tabs_apart
@@ -234,6 +235,21 @@ class TestAnotherTabUnderTheSameLink:
         current = settings({"S1": entry(20, 2, gid="5")}, now)
 
         assert tell_tabs_apart(stored, current, NO_MARKS) == (stored, current)
+
+
+def test_which_tabs_have_another_link_now():
+    """Each deck belongs to one tab only."""
+    then = settings(
+        {"S1": entry(1, "11"), "S2": entry(2, gid="5"), "S3": entry()},
+        {"S1#7": entry(3, gid="7"), "S4#": entry()},
+    )
+    now = settings(
+        {"S1": entry(1, "11", gid="0"), "S2": entry(2, gid="5"), "S3": entry(gid="4")},
+        {"S1#8": entry(3, gid="8"), "S4#": entry()},
+    )
+
+    assert changed_tabs(then, now) == {"S1#": "S1#0", "S1#7": "S1#8"}
+    assert changed_tabs(then, then) == {}
 
 
 class TestLearning:

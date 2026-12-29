@@ -44,6 +44,7 @@ from .config_manager import remove_local_decks
 from .config_manager import restore_meta
 from .config_manager import save_meta
 from .config_manager import spreadsheet_of
+from .config_manager import tab_in_use
 from .config_manager import tab_of
 from .config_manager import unclear_notes
 from .decks import deck_owners
@@ -59,6 +60,7 @@ from .note_type_marks import Marks
 from .note_type_marks import flag_restored
 from .note_type_marks import remove_later_marks
 from .note_type_marks import remove_wrong_marks
+from .note_type_marks import with_other_tabs
 from .note_types import added_card_types
 from .note_types import known_students
 from .note_types import note_type_kinds
@@ -491,6 +493,7 @@ class _Plan:
     created: float | None  # when the backup was made, in seconds
     tabs: set[str]  # whose notes and decks are replaced
     apart: set[int]  # the local decks of those tabs that are kept (see ``_Kept.tabs``)
+    separate: set[str]  # see ``_Kept``
     names: dict[str, str]  # of the local decks in the backup, by tab
     local_decks: dict[str, list[int]]  # those of these tabs now
     decks: set[int]  # the same, with their subdecks
@@ -523,6 +526,8 @@ class _Kept:
     notes: set[int] = field(default_factory=set)
     # The tabs of which it has no notes, but those of another one in their local decks
     tabs: set[str] = field(default_factory=set)
+    # Those of them that it knows, but with other notes
+    separate: set[str] = field(default_factory=set)
 
     def learn(self, more: "_Kept") -> bool:
         """Adds what else there is, and returns whether anything of it is new."""
@@ -534,6 +539,7 @@ class _Kept:
         self.cards.update(more.cards)
         self.notes.update(more.notes)
         self.tabs.update(more.tabs)
+        self.separate.update(more.separate)
         return any(news)
 
 
@@ -778,6 +784,7 @@ def _plan(
         created=created,
         tabs=tabs,
         apart={deck_id for tab in kept.tabs for deck_id in decks_of(tab)},
+        separate=kept.separate,
         names=names,
         local_decks=local_decks,
         decks=decks,
@@ -1100,6 +1107,8 @@ def _find_foreign_notes(
 
 def _are_from(plan: _Plan, tab: str, rows: set[tuple[str, str]]) -> bool:
     """Checks whether these rows are from a tab, by those that certainly were before."""
+    if tab in plan.separate:
+        return False  # Both units of a course may have some questions in common.
     needed = len(rows) / (2 if len(rows) >= FEW_NOTES else 1)
     return len(rows & plan.rows.get(tab, set())) >= needed
 
@@ -1466,20 +1475,27 @@ def _forget_backup(
     present: dict[str, Any], stored: dict[str, Any], plan: _Plan, tab: str
 ) -> None:
     """
-    Removes from the present entry of a tab what only the backup tells of its decks and note
-    types, after its notes there turned out to be others.
+    Removes from the present entry of a tab what only the backup tells of its decks, after
+    its notes there turned out to be others (see ``_OtherNotes``).
     """
     now, then = (decks_by_tab(settings)[tab] for settings in (present, stored))
     in_use = {*plan.local_decks[tab]}
     remove_local_decks(now, {*local_deck_candidates(then)} - in_use)
-    having = {
-        str(card.note_type_id)
-        for card in plan.known.values()
-        if card.certain_tab == tab
+
+
+def _without_marks_of(marks: dict[str, Mark], plan: _Plan, tab: str) -> dict[str, Mark]:
+    """
+    Returns the marks in a backup without those that would tell that notes there are the
+    present ones of a tab, after they turned out to be others.
+    """
+    names = {tab, tab_in_use(tab, decks_by_tab(plan.present)[tab])}
+    cards = plan.known.values()
+    in_use = {str(card.note_type_id) for card in cards if card.certain_tab == tab}
+    return {
+        note_type_id: mark
+        for note_type_id, mark in marks.items()
+        if note_type_id not in in_use and not any(map(mark.is_of, names))
     }
-    for note_type_id in then["note_types"].keys() - having:
-        now["note_types"].pop(note_type_id, None)
-        now["unclear_notes"].pop(note_type_id, None)
 
 
 class Replaced(NamedTuple):
@@ -1499,6 +1515,7 @@ def replace_decks(
     marks: dict[str, Mark],
     created: float | None,
     package: str,
+    start: _Kept | None = None,
 ) -> Replaced:
     """
     Replaces decks and settings. If something is raised, the decks are as before.
@@ -1512,12 +1529,15 @@ def replace_decks(
             ``backup_settings.with_present_tabs``). The present ones must know all of its
             decks (see ``backup_settings.learn_decks``).
         known_tabs: See ``remove_wrong_marks``.
-        marks: What the note types were made for, by id (see ``note_type_marks``).
+        marks: What the note types were made for, by id (see ``note_type_marks``). They name
+            the tabs of today, too.
         created: When the backup was made.
         package: Path of the Anki package in the backup.
+        start: What stays in any case, if another attempt has told it already.
     """
     present = get_meta()
-    kept = _Kept()
+    start = start or _Kept()
+    kept = copy.deepcopy(start)
     merge = True
     try:
         while True:
@@ -1547,14 +1567,16 @@ def replace_decks(
         for old, new in e.pairs:
             unite_tabs(present, old, new)
             stored = with_other_tab(stored, old, new)
+        marks = with_other_tabs(marks, dict(e.pairs))
         restore_meta(present)
-        return replace_decks(col, stored, known_tabs, marks, created, package)
+        return replace_decks(col, stored, known_tabs, marks, created, package, start)
     except _OtherNotes as e:
         for tab in e.tabs:
             _forget_backup(present, stored, plan, tab)
             stored = without_notes(stored, tab)
-            # In the backup, they are about the tab that its link led to then.
-            marks = {i: mark for i, mark in marks.items() if not mark.is_of(tab)}
+            marks = _without_marks_of(marks, plan, tab)
         restore_meta(present)
-        replaced = replace_decks(col, stored, known_tabs, marks, created, package)
-        return replaced._replace(separate=replaced.separate | {*e.tabs})
+        covered = plan.cards & plan.known.keys()
+        cards = {i for i in covered if plan.known[i].certain_tab in e.tabs}
+        start.learn(_Kept(cards, tabs={*e.tabs}, separate={*e.tabs}))
+        return replace_decks(col, stored, known_tabs, marks, created, package, start)

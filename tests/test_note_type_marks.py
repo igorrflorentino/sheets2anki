@@ -24,6 +24,7 @@ from src.note_type_marks import put_mark
 from src.note_type_marks import read_marks
 from src.note_type_marks import remove_later_marks
 from src.note_type_marks import remove_wrong_marks
+from src.note_type_marks import with_other_tabs
 from tests.conftest import counts
 from tests.conftest import without_marks
 
@@ -342,6 +343,18 @@ class TestBackups:
     def test_what_is_no_mark_does_not_count(self, saved):
         """Older backups have none."""
         assert read_marks(saved) == {}
+
+    def test_a_tab_with_another_link_now(self, col, add_type):
+        """The settings in the backup get the links of today, so these get them, too."""
+        ids = [str(add_type(tab)) for tab in ("S1#", "S1#7", "S2#", "S3#4")]
+        marks = read_marks(Marks(col).to_save())
+
+        renamed = with_other_tabs(marks, {"S1#": "S1#0", "S1#7": "S1#", "S3#4": "S3#5"})
+
+        for note_type_id, tab in zip(ids, ("S1#0", "S1#", "S2#", "S3#5"), strict=True):
+            assert renamed[note_type_id].is_of(tab)
+            assert renamed[note_type_id].owner == marks[note_type_id].owner
+        assert with_other_tabs(marks, {}) == marks
 
     def test_two_tabs_that_went_on_as_one(self, col, add_type):
         """Only one of them gets its link: the one that was connected last."""

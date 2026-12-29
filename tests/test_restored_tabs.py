@@ -647,6 +647,82 @@ class TestAnotherUnit:
         assert len(intervals()) == 24
 
 
+@pytest.mark.parametrize("then, now", [(None, None), (None, "0"), ("0", None)])
+def test_both_units_have_a_question_in_common(
+    col, web, add_deck, students, intervals, study_new, tmp_path, then, now
+):
+    """
+    The deck of the first unit is gone, the rows of the tab are replaced, and the user adds
+    it again, maybe with the other kind of link.
+    """
+    common = {12: "{{c1::Both}} units"}  # the only note with its note type
+    first, second = ({**rows(text), **common} for text in ("unit 1", "unit 2"))
+
+    def publish(questions):
+        """Both links lead to the only tab."""
+        return {g: tabs.publish(web, "S1", questions, gid=g) for g in (None, "0")}
+
+    def synchronize_new(link, interval):
+        add_deck(link)
+        assert sync() == {"created": 12}
+        study_new(interval)
+
+    students("Ana")
+    cm.set_auto_backup_config(enabled=False)
+    synchronize_new(publish(first)[then], 30)
+    bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    anki_ops.remove_decks(col, decks.own_area(col, "S1"))
+    cm.disconnect_deck(web.url("S1"))
+    synchronize_new(publish(second)[now], 40)
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    assert (restored.kept_cards, restored.deleted_cards) == (12, 0)
+    assert restored.separate_decks == ("Biology",)
+    # Regression: the notes of both were in the connected deck, and those of the first unit
+    # got the text of later rows. Or those of the second one lost the common question.
+    assert intervals(FIRST) == dict.fromkeys(first.values(), 30)
+    assert intervals(SECOND) == dict.fromkeys(second.values(), 40)
+    assert sync() == {"unchanged": 12}
+    publish({**second, 1: "corrected", 13: "new"})
+    assert sync() == {"created": 1, "updated": 1, "unchanged": 11}
+    assert intervals(FIRST) == dict.fromkeys(first.values(), 30)
+
+
+@pytest.mark.parametrize("is_disconnected", [False, True])
+def test_the_rows_of_the_first_unit_come_back(
+    col, web, add_deck, students, intervals, study_new, tmp_path, is_disconnected
+):
+    """Both are in the same tab, but the user only marks the rows of the present one."""
+    first, both = rows("q"), rows("q", 24)
+    second = {number: both[number] for number in both.keys() - first.keys()}
+    students("Ana")
+    cm.set_auto_backup_config(enabled=False)
+    add_deck(link := tabs.publish(web, "S1", first))
+    assert sync() == {"created": 12}
+    study_new(30)
+    bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    if is_disconnected:
+        deck_manager._disconnect(link, delete_local_data=True)
+    else:
+        anki_ops.remove_decks(col, decks.own_area(col, "S1"))
+    tabs.publish(web, "S1", second)
+    if is_disconnected:
+        add_deck(link)
+    assert sync() == {"created": 12}
+    study_new(40)
+    restored = bs.restore_backup(tmp_path / "b.zip")
+    assert restored.separate_decks == ("Biology",)
+    assert sync() == {"unchanged": 12}
+
+    tabs.publish(web, "S1", both)
+
+    # Regression: they were created again, next to those with the review history.
+    assert sync() == {"unchanged": 24}
+    assert intervals(FIRST) == dict.fromkeys(first.values(), 30)
+    assert intervals(SECOND) == dict.fromkeys(second.values(), 40)
+
+
 @pytest.mark.parametrize(("text", "gid"), [("q", "0"), ("other", None)])
 def test_several_spreadsheets(
     col, web, add_deck, students, folder, tmp_path, monkeypatch, text, gid
@@ -683,7 +759,7 @@ def test_several_spreadsheets(
     restored = bs.restore_backup(tmp_path / "b.zip")
 
     # Regression: it began again for each of them. With many decks, this took minutes.
-    assert len(attempts) == (2 if gid else 4)
+    assert len(attempts) == 2
     assert restored.kept_links == (titles if gid else ())
     assert restored.separate_decks == (() if gid else titles)
     assert restored.kept_cards == (0 if gid else 36)

@@ -21,6 +21,9 @@ from src.backup_import import Twin
 from src.backup_system import BackupError
 from src.deck_options import apply_automatic_deck_options_system
 from src.note_type_marks import Marks
+from src.note_type_marks import put_mark
+from src.note_type_marks import read_marks
+from src.note_types import create_model
 from src.note_types import update_existing_note_type_templates
 from src.remote_deck import comparable
 from src.templates_and_definitions import KEPT_TAG
@@ -2055,6 +2058,7 @@ class TestPlanning:
             known={1: card},
             later_notes={card.guid: 1},
             rows={},
+            separate=set(),
             stored=cm.complete_meta({}),
         )
         twin = Twin(note_id=9, note_type_ids={5, 6}, deck_id=0, row=("Ana_1", "old"))
@@ -2174,11 +2178,44 @@ def test_cards_that_have_the_id_of_another_one():
 )
 def test_whether_restored_cards_are_from_a_spreadsheet(rows, known, are_from_it):
     present = {made_card("S1#", question=number).row for number in known}
-    plan = types.SimpleNamespace(rows={"S1#": present, "S2#": {FIRST.row}})
+    present_rows = {"S1#": present, "S2#": {FIRST.row}}
+    plan = types.SimpleNamespace(rows=present_rows, separate=set())
     found = {made_card(None, question=number).row for number in rows}
 
     assert backup_decks._are_from(plan, "S1#", found) == are_from_it
     assert not backup_decks._are_from(plan, "S3#", found)
+    # If the backup has other notes of the tab, those that both have prove nothing.
+    plan.separate.add("S1#")
+    assert not backup_decks._are_from(plan, "S1#", found)
+
+
+@pytest.mark.parametrize(
+    ("made_for", "tab", "followed", "is_left"),
+    [
+        ("S1#", "S1#", None, False),
+        ("S1#0", "S1#0", None, False),
+        # The spreadsheet has another tab, whose notes may be the ones in the backup.
+        ("S1#7", "S1#", None, True),
+        ("S1#", "S1#0", None, True),
+        ("S2#", "S1#", None, True),
+        # Another computer names the tab that the link here leads to.
+        ("S1#7", "S1#", "7", False),
+    ],
+)
+def test_marks_that_are_about_other_notes(col, made_for, tab, followed, is_left):
+    """In the backup, the tab has other notes, so they do not tell which notes are its own."""
+    note_type = create_model(col, "Sheets2Anki - Biology - Ana - Basic", naming.BASIC)
+    put_mark(col, note_type["id"], made_for, "Ana", naming.BASIC)
+    [mark] = read_marks(Marks(col).to_save()).values()
+    info = {"sheet_gid": tab.partition("#")[2] or None, "followed_gid": followed}
+    present = {"decks": {"S1": info}, "disconnected_decks": {}}
+    cards = {1: made_card(tab), 2: made_card("S9#")._replace(note_type_id=5)}
+    plan = types.SimpleNamespace(present=present, known=cards)
+
+    left = backup_decks._without_marks_of({"0": mark, "5": mark}, plan, tab)
+
+    # Its present notes have the first note type, so this one tells nothing in any case.
+    assert left == ({"5": mark} if is_left else {})
 
 
 def test_what_has_to_be_kept():
@@ -2190,6 +2227,8 @@ def test_what_has_to_be_kept():
         assert not kept.learn(backup_decks._Kept(**more))
 
     assert kept == backup_decks._Kept({1, 3}, {2, 4}, {"S1#", "S2#"})
+    kept.learn(backup_decks._Kept(separate={"S1#"}))
+    assert kept.separate == {"S1#"}
 
 
 def test_the_spreadsheet_of_a_card(col, deck, connect):
