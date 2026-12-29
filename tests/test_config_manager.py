@@ -477,7 +477,7 @@ class TestConnectedDecks:
         other = URL.replace("SHEET1", "SHEET2")
         cm.add_remote_deck(other, cm.create_deck_info(other, 11, "x", "Chem"))
         for url in (URL, other):
-            cm.register_note_types(url, {5: "a", 6: "b"}, are_new=True)
+            cm.register_note_types(url, {5: "a", 6: "b"}, are_examined=True)
         cm.disconnect_deck(other)
 
         cm.unregister_note_types([5, 7])

@@ -1620,7 +1620,7 @@ class TestNoteTypesOfOthers:
 
     def register(self, deck, note_type_id):
         name = self.OWN_NAME
-        cm.register_note_types(deck.url, {note_type_id: name}, are_new=False)
+        cm.register_note_types(deck.url, {note_type_id: name}, are_examined=False)
 
     def move(self, col, note_type_id, deck, count=1):
         """Moves some of the cards that are not in a deck of Biology yet."""

@@ -322,8 +322,8 @@ class DeckNoteTypes:
                 mark is one.
         """
         for note_type_id in self._marked.keys() - self.registered - self._foreign:
-            self._remember(*self._marked[note_type_id].owner, note_type_id)
-            self.examined({note_type_id: set()})
+            # Whoever marked it has examined its notes.
+            self._remember(*self._marked[note_type_id].owner, note_type_id, True)
         found = note_types_by_title(self._col, self._deck, known_students())
         found |= {i: mark.owner for i, mark in self._in_doubt.items()}
         candidates = found.keys() - self.registered - self._foreign
@@ -333,17 +333,17 @@ class DeckNoteTypes:
                 self._remember(*found[note_type_id], note_type_id)
 
     def _remember(
-        self, student: str, kind: str, note_type_id: int, is_new: bool = False
+        self, student: str, kind: str, note_type_id: int, is_examined: bool = False
     ) -> None:
         self._use(note_type_id, (student, kind))
         self.owners[note_type_id] = (student, kind)
         self.registered.add(note_type_id)
-        if is_new:
+        if is_examined:
             self._unclear[note_type_id] = set()
         # Registered under the canonical name: that is what tells whose it is, even if
         # Anki had to alter the visible name to keep it unique.
         name = naming.note_type_name(self._deck, student, kind)
-        register_note_types(self._url, {note_type_id: name}, is_new)
+        register_note_types(self._url, {note_type_id: name}, is_examined)
 
     def _unused(self, name: str) -> int | None:
         """Returns a note type with this name that has no notes and belongs to no deck."""
@@ -370,7 +370,7 @@ class DeckNoteTypes:
             name = naming.note_type_name(self._deck, student, kind)
             unused = self._unused(name)
             note_type_id = unused or int(create_model(self._col, name, kind)["id"])
-            self._remember(student, kind, note_type_id, is_new=True)
+            self._remember(student, kind, note_type_id, is_examined=True)
             put_mark(self._col, note_type_id, self._tab, student, kind)
         return self._ids[student, kind]
 

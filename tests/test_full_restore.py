@@ -1298,7 +1298,7 @@ class TestMovedByTheUser:
         """The next synchronization with version 3.0.3 followed."""
         col.set_deck([card.id], deck.deck_id)
         name = "Sheets2Anki - Biology - Ana - Basic"
-        cm.register_note_types(deck.url, {card.note().mid: name}, are_new=False)
+        cm.register_note_types(deck.url, {card.note().mid: name}, are_examined=False)
 
     def test_since(self, col, deck, physics, study, tmp_path):
         before = state(col)

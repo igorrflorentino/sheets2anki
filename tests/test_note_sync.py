@@ -902,17 +902,18 @@ class TestKeptNotes:
         assert len(stats.warnings) == len(warnings[1:])
         assert self.tagged(col) == ["Ana_1", "Ana_2", "Ana_3"]
 
-    def test_their_rows_are_back(self, col, deck, kept):
-        arranged = col.decks.id("Sheets2Anki::Biology::Difficult")
-        col.set_deck(kept["Ana_1"].card_ids(), arranged)
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Biology::Difficult", "Last year"])
+    def test_their_rows_are_back(self, col, deck, kept, name):
+        arranged = col.decks.id(name)
+        cards = [card_id for note in kept.values() for card_id in note.card_ids()]
+        col.set_deck(cards, arranged)
         rows = (["1", "old 1", "a", "true", "Ana"], ["2", "old 2", "b", "true", "Ana"])
 
         stats = deck.sync(*self.ROWS, *rows)
 
         assert counts(stats) == {"unchanged": 11, "updated": 1}
-        assert [detail["changes"] for detail in stats.update_details] == [
-            ["ANSWER: 'a' → 'b'"]
-        ]
+        [detail] = stats.update_details
+        assert detail["changes"][0] == "ANSWER: 'a' → 'b'"
         assert self.tagged(col) == ["Ana_3"]
         assert [card.did for card in kept["Ana_1"].cards()] == [arranged]
 

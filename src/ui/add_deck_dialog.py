@@ -535,7 +535,7 @@ class AddDeckDialog(QDialog):
             font-size: 12px;
             color: {colors[color]};
             padding: 4px 0;
-            font-weight: {'normal' if status in ('waiting', 'validating') else 'bold'};
+            font-weight: {'bold' if status in ('success', 'error') else 'normal'};
         """)
 
     # -- preview --------------------------------------------------------------

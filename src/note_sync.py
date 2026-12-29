@@ -1044,7 +1044,6 @@ class NoteSync:
         self, key: str, note: Any, reason: str, parts: KeyParts | None
     ) -> None:
         student, note_id = parts[:2] if parts else self._display_parts(key, note)
-        question = note[cols.question] if cols.question in note else ""
         self.stats.deleted += 1
         self.stats.deletion_details.append(
             {
@@ -1052,7 +1051,7 @@ class NoteSync:
                 "student": student,
                 "note_id": note_id,
                 "reason": reason,
-                "question": shorten(question, 100),
+                "question": shorten(_question_of(note), 100),
             }
         )
 

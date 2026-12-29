@@ -290,7 +290,7 @@ class TestTheSameSpreadsheet:
     @pytest.mark.parametrize("names", ["Ana", "Ana, Bia"])
     @pytest.mark.parametrize("is_corrected", [False, True])
     def test_moved_notes_of_a_new_note_type(
-        self, col, use, publish, add_deck, content, links, names, is_corrected
+        self, col, use, publish, add_deck, content, asked, links, names, is_corrected
     ):
         """The other computer made it, and the user moved all the notes that have it."""
         questions = rows("q")
@@ -313,8 +313,12 @@ class TestTheSameSpreadsheet:
         for gid in links:
             publish("S1", questions, names, gid=gid)
 
-        # Regression: they were created again.
+        # Regression: they were created again, or only if the user declined first.
         use("A")
+        if is_corrected:
+            asked.reply = False
+            assert sync() == {}
+            asked.reply = True
         assert sync() == {"updated" if is_corrected else "unchanged": 24}
 
         assert content().keys() == before.keys()
