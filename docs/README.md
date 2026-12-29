@@ -529,12 +529,12 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
 - If the link names no tab, it may have led to another one when the backup was made. So the
   decks, the note types and their marks tell which one it was
   (`backup_settings.tell_tabs_apart()`). If it is not the present one, both keep their decks.
-- If the deck in the backup does not exist any more, only the questions can tell whether a
-  spreadsheet has other rows now, such as those of the next unit. If fewer than a tenth of them
-  are the same, it keeps its present deck, with all cards, and the one from the backup is next
-  to it, but not connected (`backup_decks._compare_with_backup()`). The user is told so. But if
-  the present notes are in the deck that the backup has, they are replaced: the user may want
-  to go back because it was a mistake to replace the rows.
+- If the deck in the backup does not exist here, only the notes can tell whether a spreadsheet
+  has other rows now, such as those of the next unit. If fewer than a tenth of them are the
+  same, or have the same questions, it keeps its present deck, with all cards, and the one from
+  the backup is next to it, but not connected (`backup_decks._compare_with_backup()`). The user
+  is told so. But if the present notes are in the deck that the backup has, they are replaced:
+  the user may want to go back because it was a mistake to replace the rows.
 - Options groups that still exist keep their values, as whenever Anki imports a package: other
   decks of the user may have the same ones.
 - The settings take effect in the cards at once. There is one exception: mobile support stays

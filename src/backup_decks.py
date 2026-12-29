@@ -506,8 +506,9 @@ class _Plan:
     later_notes: dict[str, int]
     # The content of tabs that may be the same as one in the backup: ``{(old, new): …}``
     look_alikes: dict[tuple[str, str], set[tuple[str, str]]]
-    # The questions of tabs that have another local deck than in the backup
-    other_questions: dict[str, set[str]]
+    # The questions of tabs that have another local deck than in the backup, with the guids
+    # of the notes: ``{tab: {question: {guid, …}}}``
+    other_questions: dict[str, dict[str, set[str]]]
 
 
 @dataclass(frozen=True)
@@ -614,20 +615,20 @@ def _look_alikes(
 
 def _other_questions(
     local_decks: dict[str, list[int]], cards: dict[int, _Card], stored: dict[str, Any]
-) -> dict[str, set[str]]:
+) -> dict[str, dict[str, set[str]]]:
     """
-    Returns the questions of tabs whose local deck was made since the backup, without those
-    that the user kept when their rows were gone.
+    Returns the questions of tabs that have another local deck than in the backup, without
+    those that the user kept when their rows were gone. See ``_Plan``.
     """
     then = decks_by_tab(stored)
-    found: dict[str, set[str]] = {
-        tab: set()
+    found: dict[str, dict[str, set[str]]] = {
+        tab: defaultdict(set)
         for tab, deck_ids in local_decks.items()
         if then[tab]["local_deck_id"] not in deck_ids
     }
     for card in cards.values():
         if card.certain_tab in found and card.is_at_home and not card.is_kept:
-            found[card.certain_tab].add(card.question)
+            found[card.certain_tab][card.question].add(card.guid)
     return found
 
 
@@ -878,22 +879,29 @@ def _compare_with_backup(col: Any, plan: _Plan, found: dict[str, int]) -> None:
 
     Raises:
         _SameTab: One of the ``look_alikes`` has at least half of the notes.
-        _OtherNotes: A tab has almost none of these questions any more.
+        _OtherNotes: A tab has almost none of these notes and questions any more.
     """
 
-    def restored(tab: str) -> set[tuple[str, str]]:
+    def restored(tab: str) -> set[int]:
         tree = anki_ops.deck_tree_ids(col, found[tab])
-        return _contents(col, anki_ops.note_ids_in_decks(col, tree))
+        return {*anki_ops.note_ids_in_decks(col, tree)}
 
     for (old, new), present in plan.look_alikes.items():
-        then = restored(old)
+        then = _contents(col, restored(old))
         common = len(present & then)
         if common and 2 * common >= min(len(present), len(then)):
             raise _SameTab(old, new)
     for tab, now in plan.other_questions.items():
-        before = {text for _, text in restored(tab)}
+        note_ids = restored(tab)
+        before = {text for _, text in _contents(col, note_ids)}
+        # Another computer has decks with other ids. If the user takes a backup from there,
+        # the notes may be the same ones, although their rows were replaced.
+        guids = {
+            g for i, g in col.db.all("select id, guid from notes") if i in note_ids
+        }
+        same = [q for q in now if q in before or not guids.isdisjoint(now[q])]
         fewer = min(len(now), len(before))
-        if fewer >= FEW_NOTES and 10 * len(now & before) < fewer:
+        if fewer >= FEW_NOTES and 10 * len(same) < fewer:
             raise _OtherNotes(tab)
 
 

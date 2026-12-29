@@ -1960,7 +1960,26 @@ class TestPlanning:
         deck.sync(
             *([str(n), q, "a", "true", "Ana, Bia"] for n, q in enumerate(questions))
         )
-        now = {*questions[:in_both], *(f"new {n}" for n in range(present - in_both))}
+        new = [f"new {n}" for n in range(present - in_both)]
+        now = dict.fromkeys([*questions[:in_both], *new], {"guid"})
+        plan = types.SimpleNamespace(look_alikes={}, other_questions={"SHEET1#": now})
+        found = {"SHEET1#": deck.deck_id}
+
+        expected = pytest.raises(backup_decks._OtherNotes)
+        with expected if are_others else contextlib.nullcontext():
+            backup_decks._compare_with_backup(col, plan, found)
+
+    @pytest.mark.parametrize(("in_both", "are_others"), [(1, True), (2, False)])
+    def test_whether_a_tab_has_other_notes_now(
+        self, col, connect, students, in_both, are_others
+    ):
+        """All questions are others. But if a backup is from another computer, the user may
+        have replaced those of the same notes there."""
+        students("Ana")
+        deck = connect()
+        deck.sync(*([str(n), f"q{n}", "a", "true", "Ana"] for n in range(11)))
+        guids = [note.guid for note in deck.notes().values()][:in_both]
+        now = {f"new {n}": {f"guid {n}"} | {*guids[n : n + 1]} for n in range(11)}
         plan = types.SimpleNamespace(look_alikes={}, other_questions={"SHEET1#": now})
         found = {"SHEET1#": deck.deck_id}
 
@@ -1973,7 +1992,8 @@ class TestPlanning:
         entries = {"S1#": {"local_deck_id": 1}, "S2#": {"local_deck_id": 2}}
         stored = cm.complete_meta({"decks": {}, "disconnected_decks": entries})
         cards = [
-            made_card("S1#", "a"),
+            made_card("S1#", "a", note_id=1),
+            made_card("S1#", "a", note_id=2),
             made_card("S1#", "kept", tags=[KEPT_TAG]),
             made_card("S1#", "elsewhere", is_at_home=False),
             made_card("S1#", "perhaps", is_certain=False),
@@ -1985,7 +2005,7 @@ class TestPlanning:
             {"S1#": [5], "S2#": [6, 2]}, dict(enumerate(cards)), stored
         )
 
-        assert found == {"S1#": {"a"}}
+        assert found == {"S1#": {"a": {"guid 1", "guid 2"}}}
 
     def test_what_tells_the_cards_of_a_note_apart(self, col, deck):
         """It must not depend on the order that the user has given the card types."""

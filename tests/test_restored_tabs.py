@@ -1,11 +1,13 @@
 """Restoring a backup from before a spreadsheet went on with another link, or another tab."""
 
 import pytest
+from anki.collection import Collection
 
 from src import anki_ops
 from src import backup_system as bs
 from src import config_manager as cm
 from src import decks
+from src import paths
 from src.note_type_marks import Marks
 from src.note_type_marks import move_marks
 from tests import tabs
@@ -572,6 +574,31 @@ class TestAnotherUnit:
             assert sum(sync().values()) == 12
             assert sync() == {"unchanged": 12}
             assert intervals() == both
+
+    @pytest.mark.parametrize("is_old", [False, True])
+    def test_a_backup_from_another_computer(
+        self, web, mw, monkeypatch, path, tmp_path, dialogs, intervals
+    ):
+        """The user carries backups from one computer to the other, instead of AnkiWeb."""
+        there = Collection(str(tmp_path / "there.anki2"))
+        with monkeypatch.context() as patch:
+            patch.setattr(mw, "col", there)
+            patch.setattr(paths, "addon_dir", lambda: str(tmp_path))
+            there.decks.id("Mine")
+            bs.restore_backup(path)
+            tabs.publish(web, "S1", self.UNIT_2)
+            dialogs.answer(True)
+            assert sync() == {"updated": 12}
+            bs.create_backup(path, with_deck=True)
+        there.close()
+
+        restored = bs.restore_backup(path)
+
+        # Regression: the notes were there twice, because the deck has another id there.
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        assert restored.separate_decks == ()
+        assert intervals() == dict.fromkeys(self.UNIT_2.values(), 30)
+        assert sync() == {"unchanged": 12}
 
     @pytest.mark.parametrize("is_old", [False, True])
     @pytest.mark.parametrize("before", ["notes deleted"])
