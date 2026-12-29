@@ -846,6 +846,24 @@ class TestMovedNotes:
 
         assert counts(stats) == {"updated": 1, "unchanged": 3}
 
+    @pytest.mark.parametrize("name", ["Nothing", "Sheets2Anki - Biology - Basic"])
+    def test_the_settings_do_not_tell_the_student(self, col, deck, move, name):
+        """They are damaged or very old, and a restore has brought back notes."""
+        deck.sync(*self.ROWS)
+        move(*deck.notes())
+        [note_type_id] = deck.info["note_types"]
+        config_manager.update_deck_info(deck.key, note_types={note_type_id: name})
+        without_marks(col)
+        flag_restored(col, [int(note_type_id)])
+        before = {*col.find_notes("")}
+        rows = (*self.edited(self.ROWS[:1]), *self.ROWS[1:])
+
+        # All of them get another note type, and keep their review history.
+        assert counts(deck.sync(*rows)) == {"updated": 4}
+
+        assert {*col.find_notes("")} == before
+        assert counts(deck.sync(*rows)) == {"unchanged": 4}
+
     def test_the_sheet_was_empty_then(self, deck, move, after_an_update):
         """That says nothing at all."""
         deck.sync(*self.ROWS)

@@ -671,8 +671,8 @@ class NoteSync:
                 continue
             # The names of the note types of "Bio - Ana" for Silva, and of those of "Bio"
             # for "Ana - Silva", are the same. Older versions confused them.
-            owner = self.note_types.owners.get(note.mid)
-            is_certain = are_ours and (owner is None or owner[0] == wanted[key].student)
+            student, _ = self.note_types.owners.get(note.mid, (None, ""))
+            is_certain = are_ours and student in (None, wanted[key].student)
             if is_certain or self._is_source_of([note_id]):
                 found.setdefault(key, []).append(note)
                 self.note_types.settle(note_id)
