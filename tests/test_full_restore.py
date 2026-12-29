@@ -69,18 +69,22 @@ def made_card(
     is_certain=True,
     is_at_home=True,
     is_foreign=False,
+    texts=(("ANSWER", "A!"),),
+    tags=(),
 ):
     """A card the add-on made from row 1, as a restore sees it."""
+    note = {"ID": "Ana_1", "QUESTION": question, **dict(texts)}
     return backup_decks._Card(
         origin=backup_decks._Origin(tab, "Ana_1", 0),
         question=question,
-        answer="A!",
+        fields=list(note),
+        values="\x1f".join(note.values()),
+        tags=frozenset(tags),
         note_id=note_id,
         guid=f"guid {note_id}",
         is_certain=is_certain,
         is_at_home=is_at_home,
         is_foreign=is_foreign,
-        is_kept=False,
         note_type_id=0,
         deck_id=0,
     )
@@ -307,8 +311,8 @@ class TestFullRestore:
         assert restored.deleted_cards == 1
 
     @pytest.mark.parametrize("row", ["2", "3"])
-    @pytest.mark.parametrize("field", ["QUESTION", "ANSWER"])
-    def test_a_copy_the_user_changed(self, col, deck, study, tmp_path, row, field):
+    @pytest.mark.parametrize("change", ["QUESTION", "ANSWER", "MNEMONIC", "tags"])
+    def test_a_copy_the_user_changed(self, col, deck, study, tmp_path, row, change):
         """
         With "Create Copy" in Anki's browser. Regression: it was deleted, although no
         synchronization creates it again.
@@ -318,7 +322,10 @@ class TestFullRestore:
         original = deck.notes()[f"Ana_{row}"]
         copy = col.new_note(original.note_type())
         copy.fields = [*original.fields]
-        copy[field] = "my own"
+        if change == "tags":
+            copy.tags = [*original.tags, "exam"]
+        else:
+            copy[change] = "my own"
         col.add_note(copy, original.cards()[0].did)
         study(copy, interval=99)
 
@@ -328,13 +335,12 @@ class TestFullRestore:
         assert [card.ivl for card in col.get_note(copy.id).cards()] == [99]
         assert col.card_count() == 3
 
-    @pytest.mark.parametrize(("is_first", "kept"), [(False, 2), (True, 4)])
-    def test_a_card_type_added_since(self, col, deck, tmp_path, is_first, kept):
+    @pytest.mark.parametrize("is_first", [False, True])
+    def test_a_card_type_added_since(self, col, deck, tmp_path, is_first):
         """
-        Regression: its cards were deleted. Synchronizing only creates new notes.
-
-        If the user put it first, the other cards stay, too: Anki does not import a card
-        if one of the note has its number.
+        Regression: its cards were deleted. Synchronizing only creates new notes. And if the
+        user had put it first, the other cards were not restored: Anki does not import a
+        card if another one of the note has its number.
         """
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         note_type = deck.notes()["Ana_1"].note_type()
@@ -353,15 +359,59 @@ class TestFullRestore:
         for days, card_id in enumerate(col.find_cards("card:Mine"), start=80):
             col.db.execute("update cards set ivl = ? where id = ?", days, card_id)
         before = [card for card in mine() if card[2] != "Ana_3"]
+        col.db.execute("update cards set ivl = 1 where ivl = 30")
 
         restored = bs.restore_backup(tmp_path / "b.zip")
 
-        assert (restored.kept_cards, restored.deleted_cards) == (kept, 2)
+        assert (restored.kept_cards, restored.deleted_cards) == (2, 2)
         assert mine() == before
         assert len(before) == 2
         assert [30] == [c.ivl for c in deck.notes()["Ana_1"].cards() if c.ivl < 80]
         assert deck.sync(ROW, ROW_2, ROW_3).created == 1
         assert len(deck.notes()["Ana_3"].cards()) == 2
+
+    def test_a_copy_has_a_card_type_added_since(self, col, deck, tmp_path):
+        """
+        Regression: the card of the original was deleted without a word. The backup has the
+        copy, which is in a deck of the user, but not its new card.
+        """
+        original = deck.notes()["Ana_1"]
+        copy = col.new_note(original.note_type())
+        copy.fields = [*original.fields]
+        col.add_note(copy, col.decks.id("Medicine"))
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        note_type = original.note_type()
+        added = col.models.new_template("Mine")
+        added["qfmt"], added["afmt"] = "{{ANSWER}}", "{{QUESTION}}"
+        col.models.add_template(note_type, added)
+        col.models.update_dict(note_type)
+        mine = sorted(col.find_cards("card:Mine"))
+        assert len(mine) == 3
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert (restored.kept_cards, restored.deleted_cards) == (2, 0)
+        assert sorted(col.find_cards("card:Mine")) == mine
+
+    @pytest.mark.parametrize("moved", [[], [1], [2], [1, 2]])
+    def test_a_new_note_with_two_cards(self, col, deck, tmp_path, moved):
+        """
+        Regression: if the user had moved one of them, only the other one was deleted. But
+        a synchronization creates none for a note that exists.
+        """
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+        new = ("3", "{{c1::one}} and {{c2::two}}", "", "true", "Ana")
+        deck.sync(ROW, ROW_2, new)
+        for number in moved:
+            col.set_deck(col.find_cards(f"card:{number}"), col.decks.id("Exam"))
+        cards = col.find_cards("ID:Ana_3")
+
+        restored = bs.restore_backup(tmp_path / "b.zip")
+
+        assert restored.deleted_cards == (0 if moved else 2)
+        assert col.find_cards("ID:Ana_3") == (cards if moved else [])
+        assert deck.sync(ROW, ROW_2, new).created == (0 if moved else 1)
+        assert len(col.find_cards("ID:Ana_3")) == 2
 
     @pytest.mark.parametrize("student", ["Bia", "[MISSING_STUDENT]"])
     def test_a_student_the_backup_turns_off(
@@ -401,22 +451,35 @@ class TestFullRestore:
 
     @pytest.mark.parametrize("is_known", [True, False])
     @pytest.mark.parametrize(
-        ("question", "answer", "kept"),
-        [("Q?", "A!", 0), ("another", "A!", 1), ("Q?", "another", 1)],
+        ("changes", "tags", "kept"),
+        [
+            ({}, [], 0),
+            ({}, ["leech", "SHEETS2ANKI::Topics::other"], 0),
+            ({}, ["exam"], 1),
+            ({"QUESTION": "another"}, [], 1),
+            ({"ANSWER": "another"}, [], 1),
+            ({"MNEMONIC": "my own"}, [], 1),
+        ],
     )
     def test_a_copy_made_since(
-        self, col, deck, tmp_path, is_known, question, answer, kept
+        self, col, deck, tmp_path, is_known, changes, tags, kept
     ):
         """
         Version 3.0.3 made notes again if it had lost track of them, sometimes in another
         deck. The backup has the older one.
         """
+        original = deck.notes()["Ana_1"]
+        original.tags.append("marked")
+        col.update_note(original)
         if not is_known:
             cm.update_deck_info(deck.key, note_types={})
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
         before = state(col)
-        copy = col.new_note(deck.notes()["Ana_1"].note_type())
-        copy["ID"], copy["QUESTION"], copy["ANSWER"] = "Ana_1", question, answer
+        copy = col.new_note(original.note_type())
+        texts = {"ID": "Ana_1", "QUESTION": "Q?", "ANSWER": "A!", **changes}
+        for name, text in texts.items():
+            copy[name] = text
+        copy.tags = tags
         col.add_note(copy, col.decks.id("Sheets2Anki::Other"))
 
         restored = bs.restore_backup(tmp_path / "b.zip")
@@ -520,7 +583,7 @@ class TestFullRestore:
         assert not folder.exists()
 
     @pytest.mark.parametrize(
-        "step", ["_import_decks", "restore_meta", "relink_local_decks", "set_tabs"]
+        "step", ["import_next_to", "restore_meta", "relink_local_decks", "set_tabs"]
     )
     def test_a_failure_half_way_changes_nothing(
         self, col, deck, study, tmp_path, monkeypatch, step
@@ -835,9 +898,9 @@ class TestFullRestore:
         note = deck.notes()["Ana_5"]
         assert [card.id for card in note.cards()] == [first.id, second.id]
         assert note.cards()[0].ivl == 20
-        content, changed_at = ("changed", 2000) if has_other_type else ("b", 1000)
+        content = "changed" if has_other_type else "b"
         assert note["QUESTION"] == f"{{{{c1::a}}}} and {{{{c2::{content}}}}}"
-        assert note.mod == changed_at
+        assert (note.mod == 2000) == has_other_type
         assert note.mid == own_type["id"]
         assert parts_of_note_types(col) == note_types
 
@@ -973,19 +1036,22 @@ class TestFullRestore:
         assert deck.sync(ROW, cloze_row).unchanged == 2
 
     def test_a_note_type_that_anki_has_to_add(self, col, deck, add_basic, tmp_path):
-        """It has another field now, and cannot be merged because of the other note."""
+        """
+        It has another field now, and Anki must not merge the note types, because one of the
+        user's own has fewer fields.
+        """
+        own_type = add_basic(deck_name(col, deck)).note_type()
         path = tmp_path / "b.zip"
         bs.create_backup(path, with_deck=True)
+        col.models.remove_field(own_type, own_type["flds"][1])
+        own_type["tmpls"][0]["afmt"] = "text"
+        col.models.update_dict(own_type)
         note_type = deck.notes()["Ana_1"].note_type()
         col.models.add_field(note_type, col.models.new_field("Added later"))
         col.models.update_dict(note_type)
-        col.set_deck(deck.notes()["Ana_2"].card_ids(), col.decks.id("Exam"))
-        rows = [
-            ("1", "Corrected?", "A!", "true", "Ana"),
-            ("2", "{{c1::Q2}}?", "A2!", "true", "Ana"),
-        ]
+        rows = [("1", "Corrected?", "A!", "true", "Ana"), ROW_2]
         deck.sync(*rows)
-        add_basic(deck_name(col, deck))
+        add_basic(deck_name(col, deck), "since then")
 
         assert bs.restore_backup(path).kept_cards == 1  # Everything was done twice.
 

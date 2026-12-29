@@ -166,6 +166,7 @@ Each module starts with a docstring that says what it does and which rules it fo
   dictionaries.
 - **`backup_decks.py`** — exports the decks for a backup, and replaces the present ones with
   them.
+- **`backup_import.py`** — imports them, and unites the restored notes with those that stayed.
 - **`later_notes.py`** — finds out which decks and note types may be those of another
   spreadsheet by now, although a backup says otherwise.
 - **`debug.py`** — the debug log.
@@ -434,17 +435,28 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   the add-on created since then for the same spreadsheets are deleted, because the next sync
   creates them again (`backup_decks._new_cards()`). The user is told how many there are, since
   a restore cannot know whether their rows are still marked for sync.
-- All other cards that are not in the backup stay: those of the user, with the copies they
-  changed and the card types they added, those of students that the backup turns off, and
-  those that a backup of an older version left out. The user is told how many there are, too.
-  So do those of a spreadsheet that the settings do not know, for example because it was
-  connected on another computer: it may be a copy with the same rows, but the marks of its
-  note types tell that it is another one (`Marks.of_unknown()`).
+- All other cards that are not in the backup stay: those of the user, with the copies in which
+  they changed any text or added a tag, and the card types they added, those of students that
+  the backup turns off, and those that a backup of an older version left out. So do those of a
+  spreadsheet that the settings do not know, for example because it was connected on another
+  computer: it may be a copy with the same rows, but the marks of its note types tell that it
+  is another one (`Marks.of_unknown()`). If one card of a new note stays, for example because
+  the user moved it to another deck, all of them do: a sync only creates whole notes. The user
+  is told how many there are, too.
 - Notes that are only in other decks of the user keep their content, tags and history, even if
-  the backup has them. Anki would replace their content, too. If they do not exist any more,
-  they come back.
+  the backup has them. If they do not exist any more, they come back.
+- So the backup may have notes that still exist, because some of their cards stay. Anki's
+  importer is not made for that: it leaves out cards whose number is taken, and creates new
+  ones where the backup has some with a history. So `backup_import.py` lets it take all notes in
+  the backup for new ones, and then unites each with the one that stayed. This one gets back the
+  cards that it lacks, and the content, unless it is only in other decks of the user. If the
+  user wrote something into a field of their own that was empty in the backup, it stays. If the
+  note has another note type now, because its question got or lost its clozes, it stays as it is.
+  In the end, all of them get a card of each card type that the user added since, or that is
+  back. Anki does so, too, but in the middle of the import, where they would be taken for those
+  in the backup.
 - The note types of the user do not change. If they removed a field or a card type since the
-  backup, Anki would put it back, for their notes in all decks. In this case, the restored cards
+  backup, Anki would put it back, for their notes in all decks. In this case, the restored notes
   get a second note type instead, whose name ends with "+".
 - Anki can only tell what is in a package by importing it. So a full restore imports it, looks
   for cards that would be lost, and starts again without touching those

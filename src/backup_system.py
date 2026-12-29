@@ -28,9 +28,9 @@ from pathlib import Path
 from typing import Any
 
 from . import anki_ops
-from .backup_decks import BackupError
 from .backup_decks import export_decks
 from .backup_decks import replace_decks
+from .backup_import import BackupError
 from .backup_settings import is_key_in_cards
 from .backup_settings import learn_decks
 from .backup_settings import settings_to_restore
