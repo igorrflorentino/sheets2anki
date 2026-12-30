@@ -6,7 +6,6 @@ Nothing here touches Anki's collection, so all of it can run on a worker thread.
 import csv
 import io
 import re
-from collections.abc import Collection
 from collections.abc import Iterable
 from typing import Any
 
@@ -67,13 +66,12 @@ def comparable(question: str) -> str:
     return "".join(nfc(clean_cloze_formatting(question)).split())
 
 
-def _is_almost_none(left: Collection[str], questions: Collection[str]) -> bool:
+def is_almost_none(count: int, total: int) -> bool:
     """
     Checks whether almost none of some questions is left: fewer than a tenth, or a single one.
     Each tab of a spreadsheet may begin with the same example.
     """
-    is_single = len(left) == 1 and len(questions) > FEW_NOTES
-    return is_single or 10 * len(left) < len(questions)
+    return 10 * count < total or (count == 1 and total > FEW_NOTES)
 
 
 class _Students:
@@ -211,7 +209,7 @@ class RemoteDeck:
         """
         left, questions = self._left(notes)
         enough = 10 if is_right_tab else FEW_NOTES
-        return len(questions) >= enough and _is_almost_none(left, questions)
+        return len(questions) >= enough and is_almost_none(len(left), len(questions))
 
     def has_other_rows_than(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
@@ -219,7 +217,9 @@ class RemoteDeck:
         almost no question is left, and there are other rows.
         """
         left, questions = self._left(notes)
-        return _is_almost_none(left, questions) and len(left) < len(self._questions)
+        return is_almost_none(len(left), len(questions)) and (
+            len(left) < len(self._questions)
+        )
 
     def has_other_questions(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
@@ -228,7 +228,7 @@ class RemoteDeck:
         would have done by numbering the rows again.
         """
         left, questions = self._left(notes)
-        return _is_almost_none(left, questions) and (
+        return is_almost_none(len(left), len(questions)) and (
             2 * len(questions & self.questions) < len(questions)
         )
 

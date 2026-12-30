@@ -133,18 +133,21 @@ class TestLostCards:
         # Regression: if two computers restored the same note, both have the same guid.
         assert lost(original, original) == {2}
 
-    def test_the_question_was_corrected_since(self, lost):
+    def test_the_question_was_corrected_since(self, deck, lost):
         """If it is not certain where a card is from, it may be another one."""
-        assert lost(self.card(question="other")) == set()
-        assert lost(self.card(question="other", is_certain=False)) == {1}
+        both, same = deck.notes().values(), self.card(question="Q2?", row=2)
+        assert lost(self.card(question="other"), same, restored=both) == set()
+        uncertain = self.card(question="other", is_certain=False)
+        assert lost(uncertain, same, restored=both) == {1}
         assert lost(self.card(is_certain=False)) == set()
 
     def test_the_rows_were_replaced_since(self, lost):
-        """The user is told how many of the new cards are deleted."""
+        """The user is told how many of the new cards are deleted. The others stay."""
         same, *others = (self.card(question=text) for text in ("Q?", "other", "more"))
         # Regression: the card in the backup counted as an older version of this one.
         assert lost(others[0], new=[1]) == {1}
         assert lost(others[0], later=[1]) == {1}
+        assert lost(others[0]) == {1}
         assert lost(*others, same, new=[1, 2, 3]) == {1, 2}
         # One of two copies has the question of the row in the backup.
         assert lost(others[0], same, new=[1, 2]) == {1}
@@ -168,13 +171,14 @@ class TestLostCards:
         others = (self.card(question="better"), self.card(question="Q2?", row=2))
         assert lost(*others, later=[1, 2]) == {1, 2}
 
-    def test_the_one_with_the_same_question_is_the_same(self, col, note, lost):
+    def test_the_one_with_the_same_question_is_the_same(self, col, deck, note, lost):
         """The backup has two cards that were made from this row."""
         copy = col.new_note(note.note_type())
         copy.fields = [*note.fields]
         copy["QUESTION"] = "another"
         col.add_note(copy, note.cards()[0].did)
-        both = (note, copy)
+        both = (note, copy, deck.notes()["Ana_2"])
+        same = self.card(question="Q2?", row=2)
 
         for question, rest in (("Q?", "another"), ("another", "Q?")):
             certain = self.card(question=question)
@@ -183,7 +187,7 @@ class TestLostCards:
             assert lost(certain, certain, uncertain, restored=both) == {3}
             # That one comes first, although it is the later one.
             corrected = self.card(question="corrected")
-            assert lost(corrected, uncertain, restored=both) == set()
+            assert lost(corrected, uncertain, same, restored=both) == set()
 
     def test_one_card_of_a_copy_stays(self, deck, note, lost):
         """Then the others do, too, although the backup has the same ones."""
@@ -308,10 +312,14 @@ class TestPlanning:
             (2, 0, 12, False),
             (12, 0, 2, False),
             # The smaller one may be a part of the other one.
-            (30, 1, 11, True),
-            (30, 1, 10, False),
-            (11, 1, 30, True),
-            (10, 1, 30, False),
+            (30, 2, 21, True),
+            (30, 2, 20, False),
+            (21, 2, 30, True),
+            (20, 2, 30, False),
+            # Regression: a single one was enough to delete all cards of a new unit.
+            (100, 1, 5, True),
+            (4, 1, 4, True),
+            (3, 1, 4, False),
         ],
     )
     def test_whether_a_tab_has_other_questions_now(
@@ -343,20 +351,35 @@ class TestPlanning:
         ("before", "after", "are_others"),
         [
             ("Where is {}?", "<b>Where is {}?</b>", False),
-            ("Where is {}?", '<div class="big">where&nbsp;is<br>{}</div>', False),
-            ("<i>Where</i> is {}", "Where is {}.", False),
+            ("Where is {}?", '<div class="big">where is {}</div>', False),
+            ("Where is {}?", "<P>Where is {}?</P><br />", False),
+            ("where is {}", "Where is {}.", False),
             ("Where is {}?", "Where was {}?", True),
+            # Regression: only letters and digits counted. But signs may be what tells the
+            # units apart, so all cards of the present one were deleted.
+            ("{} + 7 = ?", "{} - 7 = ?", True),
+            (r"\(x^{}\)", r"\(x_{}\)", True),
+            ("x<sup>{}</sup>", "x<sub>{}</sub>", True),
+            ("The <u>cat</u> has {}", "The cat <u>has</u> {}", True),
+            ("<math><msup>x{}</msup></math>", "<math><msub>x{}</msub></math>", True),
+            ("Cross Aa and AA: {}", "Cross aa and aa: {}", True),
+            ("\u0915\u093f {}", "\u0915\u0940 {}", True),
             # Only the picture tells what the question is.
             ('What is it? <img src="a{}">', 'What is it? <img src="b{}">', True),
             (
+                'What? <svg><path d="M{}"/></svg>',
+                'What? <svg><path d="N{}"/></svg>',
+                True,
+            ),
+            (
                 'What is it? <img src="a{}">',
-                '<b>What is it?</b> <img src="a{}">',
+                '<b>What is it? <img src="a{}"></b>',
                 False,
             ),
         ],
     )
-    def test_questions_with_another_format(self, before, after, are_others):
-        """The rows are the same ones, but almost none has exactly the same question."""
+    def test_questions_that_look_different(self, before, after, are_others):
+        """No row has exactly the same question. Some are the same nevertheless."""
         then = {(f"Ana_{n}", comparable(before.format(n))) for n in range(20)}
         now = {(f"Ana_{n}", comparable(after.format(n))): {"guid"} for n in range(20)}
         renumbered = {(f"Bia_{n}", text): {"guid"} for n, (_, text) in enumerate(now)}
@@ -364,11 +387,10 @@ class TestPlanning:
         assert backup_decks._has_other_notes(now, then, set()) == are_others
         assert backup_decks._has_other_notes(renumbered, then, set())
 
-    def test_questions_without_words(self):
-        """There are decks about symbols."""
+    def test_questions_with_nothing_but_signs(self):
         first, second = (
             {(f"Ana_{n}", symbol): {"guid"} for n, symbol in enumerate(symbols)}
-            for symbols in ("+-*/", "<=>%")
+            for symbols in (("+", "-", ".", "?"), ("<", "%", "...", "??"))
         )
 
         assert backup_decks._has_other_notes(second, {*first}, set())

@@ -647,6 +647,40 @@ class TestAnotherUnit:
         assert len(intervals()) == 24
 
 
+def test_the_other_computer_is_behind(
+    col, web, mw, add_deck, students, intervals, study_new, monkeypatch, tmp_path
+):
+    """
+    The user carries backups from one computer to the other, instead of AnkiWeb. Each has
+    made its own notes, and most rows were replaced in between.
+    """
+    first = rows("unit 1")
+    second = {**rows("unit 2"), 1: first[1], 2: first[2]}
+
+    def synchronize(questions):
+        students("Ana")
+        cm.set_auto_backup_config(enabled=False)
+        add_deck(tabs.publish(web, "S1", questions))
+        assert sync() == {"created": 12}
+
+    synchronize(second)
+    study_new(40)
+    there = Collection(str(tmp_path / "there.anki2"))
+    with monkeypatch.context() as patch:
+        patch.setattr(mw, "col", there)
+        patch.setattr(paths, "addon_dir", lambda: str(tmp_path))
+        synchronize(first)
+        bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    there.close()
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    # Regression: those with other questions were gone, and nobody said so.
+    assert (restored.kept_cards, restored.deleted_cards) == (10, 0)
+    expected = dict.fromkeys(second.values(), 40) | dict.fromkeys(first.values(), 0)
+    assert intervals() == expected
+
+
 @pytest.mark.parametrize("then, now", [(None, None), (None, "0"), ("0", None)])
 def test_both_units_have_a_question_in_common(
     col, web, add_deck, students, intervals, study_new, tmp_path, then, now

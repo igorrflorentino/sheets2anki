@@ -6,7 +6,6 @@ not in the package: then all is undone and done again, without touching those ca
 """
 
 import copy
-import html
 import re
 from collections import defaultdict
 from collections.abc import Container
@@ -66,6 +65,7 @@ from .note_types import note_type_kinds
 from .note_types import note_type_owners
 from .remote_deck import FEW_NOTES
 from .remote_deck import comparable
+from .remote_deck import is_almost_none
 from .templates_and_definitions import DEFAULT_STUDENT
 from .templates_and_definitions import KEPT_TAG
 from .templates_and_definitions import identifier
@@ -75,6 +75,13 @@ from .templates_and_definitions import question
 _IDENTITY = ("id", "name", "mod", "usn")
 # Whether its subdecks are hidden in the list of decks, and in the Browser
 _LOOK = ("collapsed", "browserCollapsed")
+# HTML tags around a question that only change its look, and punctuation at its end. The
+# questions have no spaces (see ``comparable``).
+_TAG = (
+    r"</?(?:b|big|br|center|div|em|font|h\d|i|p|small|span|strong|u)"
+    r"(?:(?:align|class|color|dir|face|id|lang|size|style)=[^>]*)?/?>"
+)
+_DECORATION = re.compile(rf"^(?:{_TAG})+|(?:{_TAG}|[.:?])+$", re.IGNORECASE)
 
 
 # =============================================================================
@@ -919,8 +926,8 @@ def _has_other_notes(
     now: dict[tuple[str, str], set[str]], then: set[tuple[str, str]], guids: set[str]
 ) -> bool:
     """
-    Checks whether fewer than a tenth of the questions in a deck are in the backup, too. A
-    row with the same words may have another format now.
+    Checks whether almost none of the questions in a deck is in the backup, too. That of a
+    row may look a bit different now.
 
     Another computer has decks with other ids. If the user takes a backup from there, the
     notes may be the same ones, although their rows were replaced.
@@ -930,23 +937,25 @@ def _has_other_notes(
         then: The rows in the backup.
         guids: Those of the notes in the backup.
     """
-    before, words = {text for _, text in then}, {(i, _words(text)) for i, text in then}
+    before, plain = {text for _, text in then}, {(i, _plain(text)) for i, text in then}
     same = {
         text
         for (key, text), having in now.items()
-        if text in before or (key, _words(text)) in words or having & guids
+        if text in before or (key, _plain(text)) in plain or having & guids
     }
     fewer = min(len({text for _, text in now}), len(before))
-    return fewer >= FEW_NOTES and 10 * len(same) < fewer
+    return fewer >= FEW_NOTES and is_almost_none(len(same), fewer)
 
 
-def _words(text: str) -> str:
+def _plain(question: str) -> str:
     """
-    Returns a question without what only is its format: HTML that shows no file, capital
-    letters and punctuation.
+    Returns a question without what never makes another one of it: the tags around it, a
+    capital letter at its beginning, and punctuation at its end.
+
+    All else may be what it is about, such as the sign in "7 + 1" and "7 - 1".
     """
-    text = html.unescape(re.sub(r"<(?![^>]*src=)[^>]*>", "", text)).casefold()
-    return "".join(filter(str.isalnum, text)) or text
+    text = _DECORATION.sub("", question)
+    return text[:1].casefold() + text[1:] or question
 
 
 def _remove_empty_decks(col: Any, plan: _Plan, new_decks: set[int]) -> None:
@@ -1385,9 +1394,7 @@ def _restored_with_other_ids(
     the backup.
 
     Args:
-        corrected: See ``_tabs_with_same_questions``. This only matters for cards that were
-            created since the backup. If older ones have other ids there, the backup is from
-            another computer.
+        corrected: See ``_tabs_with_same_questions``.
     """
     missing = {i: plan.known[i] for i in sorted(card_ids & plan.known.keys())}
     by_note = {(card.guid, card.content): card for card in imported}
@@ -1412,8 +1419,7 @@ def _restored_with_other_ids(
         card = missing[card_id]
         candidates = by_origin[card.origin] if card.origin.tab else []
         fitting = [c for c in candidates if c.question == card.question]
-        is_corrected = card.certain_tab in corrected or card_id not in plan.later_cards
-        if not fitting and card.is_certain and is_corrected:
+        if not fitting and card.certain_tab in corrected:
             fitting = candidates
         if fitting:
             candidates.remove(fitting[-1])

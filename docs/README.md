@@ -543,12 +543,14 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   (`backup_settings.tell_tabs_apart()`). If it is not the present one, both keep their decks.
 - If the deck in the backup does not exist here, only the notes can tell whether a spreadsheet
   has other rows now, such as those of the next unit. If fewer than a tenth of them are the
-  same, or have the same questions, it keeps its present deck, with all cards, and the one from
-  the backup is next to it, but not connected (`backup_decks._compare_with_backup()`). The user
-  is told so. Then neither a mark in the backup nor a question that both have tells that the
-  restored notes are the present ones. A sync only goes on with them once their rows are back.
-  But if the present notes are in the deck that the backup has, they are replaced: the user may
-  want to go back because it was a mistake to replace the rows.
+  same, or have the same questions, or if only one does, it keeps its present deck, with all
+  cards, and the one from the backup is next to it, but not connected
+  (`backup_decks._compare_with_backup()`). The user is told so. Then neither a mark in the
+  backup nor a question that both have tells that the restored notes are the present ones. A
+  sync only goes on with them once their rows are back. A question is still the same if only
+  its format, the case of its first letter or the punctuation at its end has changed
+  (`backup_decks._plain()`). But if the present notes are in the deck that the backup has, they
+  are replaced: the user may want to go back because it was a mistake to replace the rows.
 - Options groups that still exist keep their values, as whenever Anki imports a package: other
   decks of the user may have the same ones.
 - The settings take effect in the cards at once. There is one exception: mobile support stays
