@@ -114,8 +114,9 @@ def _covered_cards(col: Any, decks: Iterable[int]) -> set[int]:
 
 def export_decks(col: Any, tabs: Container[str], path: Path) -> bool:
     """
-    Exports the decks as an Anki package, and the cards that the user moved from there to
-    other decks. A restore only adds these if they do not exist any more.
+    Exports the decks as an Anki package, and the cards that are in other decks: the user
+    moved them there, or the deck of a tab that has another one now (see
+    ``decks.ensure_local_deck``). A restore only adds these if they do not exist any more.
 
     Returns:
         False if there are no cards to export.
@@ -126,7 +127,11 @@ def export_decks(col: Any, tabs: Container[str], path: Path) -> bool:
 
     known = _cards_by_id(col, _prefixes(get_meta()))
     card_ids = _covered_cards(col, _decks_of(col, tabs))
-    card_ids.update(i for i, card in known.items() if card.certain_tab in tabs)
+    card_ids.update(
+        card_id
+        for card_id, card in known.items()
+        if card.certain_tab in tabs or card.is_foreign
+    )
     if not card_ids:
         return False
     col.export_anki_package(

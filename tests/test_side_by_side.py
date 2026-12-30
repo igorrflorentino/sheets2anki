@@ -582,6 +582,35 @@ class TestGoingBack:
         assert (cm.get_meta(), Marks(col).to_save(), places(col)) == before
 
 
+@pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize("deck", [FIRST, SECOND])
+@pytest.mark.parametrize("name", ["Exam::Unit", "Sheets2Anki::Unit"])
+def test_a_backup_has_the_other_deck_too(
+    col, publish, restore, tmp_path, by_hand, deck, name
+):
+    """That is the one with the rows that are not in the spreadsheet at the moment."""
+    first, second = rows("unit 1"), rows("unit 2")
+    restore(first, second, by_hand=by_hand)
+    if deck == SECOND:
+        publish(first)
+        assert sync() == {"unchanged": 12}
+    assert connected_deck() != deck
+    col.decks.rename(col.decks.id(deck), name)
+    bs.create_backup(tmp_path / "both.zip", with_deck=True)
+    before = places(col)
+    col.decks.remove([d.id for d in col.decks.all_names_and_ids() if d.id != 1])
+    assert places(col) == {}
+
+    bs.restore_backup(tmp_path / "both.zip")
+
+    # Regression: it was only there if the user had left it below "Sheets2Anki".
+    assert places(col) == before
+    for questions in (first, second, first):
+        publish(questions)
+        assert sync() == {"unchanged": 12}
+        assert places(col) == before
+
+
 @pytest.mark.parametrize(("gid", "count"), [(None, 3), (None, 9), ("0", 10)])
 def test_only_the_last_notes_of_a_unit_are_left(
     col, publish, restore, intervals, move_all, dialogs, gid, count
