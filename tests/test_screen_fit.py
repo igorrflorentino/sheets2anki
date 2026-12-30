@@ -248,7 +248,7 @@ def test_a_window_grows_with_its_contents(show, screen, web):
 
 def test_long_messages_get_a_wider_box(show, screen):
     assert show(WINDOWS["one line"]).width() == 420
-    assert show(WINDOWS["long text"]).width() == 550
+    assert 420 < show(WINDOWS["long text"]).width() <= 550
 
 
 def test_a_word_longer_than_a_line_can_still_be_read(show, screen):

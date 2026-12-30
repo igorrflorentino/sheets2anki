@@ -414,15 +414,17 @@ class TestStatus:
 
     def test_a_folder_that_cannot_be_used(self, tmp_path, choose):
         """The window must open, or there would be no way to pick another folder."""
-        file = tmp_path / "&lt;b&gt;file"  # Windows allows no "<" in a name.
-        file.touch()
-        cm.set_auto_backup_config(directory=str(file / "x"))
+        folder = tmp_path / "&lt;b&gt;file" / "x"  # Windows allows no "<" in a name.
+        folder.parent.touch()
+        with pytest.raises(OSError) as error:
+            folder.mkdir(parents=True, exist_ok=True)
+        cm.set_auto_backup_config(directory=str(folder))
 
         dialog = BackupDialog()
 
         status = dialog.backup_status_label
         text = QTextDocumentFragment.fromHtml(status.text()).toPlainText()
-        assert "cannot be used" in text and f"'{file / 'x'}'" in text
+        assert text.replace("\u200b", "").endswith(f"cannot be used: {error.value}")
         # Regression: without a tag in it, Qt showed the text as "&#x27;/home/...".
         assert status.textFormat() == Qt.TextFormat.RichText
         dialog.dir_input.clear()

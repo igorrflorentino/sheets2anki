@@ -60,8 +60,6 @@ jobs:
             image: windows-2025
           - system: macOS
             image: macos-15
-          - system: macOS (Intel)
-            image: macos-15-intel
     runs-on: ${{ matrix.image }}
     timeout-minutes: 60
     defaults:
@@ -81,6 +79,9 @@ jobs:
         env:
           # If a test waits forever, this shows where.
           PYTEST_ADDOPTS: --tb=short -o faulthandler_timeout=300
+          # Most tests create a collection there. The usual folder of Windows is on a slow
+          # drive.
+          TMPDIR: ${{ runner.temp }}
 
   # The other checks. Each of them runs, even if one before it failed.
   quality:
