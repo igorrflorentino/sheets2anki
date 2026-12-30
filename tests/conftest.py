@@ -301,7 +301,11 @@ def web(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fake.urlopen)
     # Anki's own one, with which the add-on asks for AnkiWeb
     monkeypatch.setattr(HttpClient, "get", refuse)
-    return fake
+    yield fake
+    # A cancelled download goes on. It must neither reach the real network nor the next test.
+    for thread in threading.enumerate():
+        if thread.name == "sheets2anki-net":
+            thread.join(10)
 
 
 @pytest.fixture(autouse=True)
