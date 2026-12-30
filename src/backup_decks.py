@@ -1424,8 +1424,7 @@ def _mixed_decks(
         guids = {card.guid for card in came[deck_id]}
         if not guids or before & are_there[deck_id] <= guids:
             return False
-        same = len(before & guids)
-        return not same or is_almost_none(same, min(len(before), len(guids)))
+        return is_almost_none(len(before & guids), min(len(before), len(guids)))
 
     return {deck_id: came[deck_id] for deck_id in plan.in_place if is_mixed(deck_id)}
 

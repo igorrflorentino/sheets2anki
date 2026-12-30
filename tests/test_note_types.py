@@ -236,6 +236,23 @@ class TestDeckNoteTypes:
         types = self.types(col, deck)
         assert types.get("Ana", "Basic", of_another["id"])["id"] == first["id"]
 
+    def test_several_note_types_with_the_added_card_type(
+        self, col, connect, of_another, add_notes
+    ):
+        """That for new notes comes first, whatever the order in the settings is."""
+        deck = connect()
+        name = naming.note_type_name(DECK, "Ana", "Basic")
+        ids = [note_types.create_model(col, name, "Basic")["id"] for _ in range(2)]
+        for note_type_id in ids:
+            NoteType(col, note_type_id).add_card_type("Mine")
+        cm.register_note_types(deck.url, dict.fromkeys(ids, name))
+        add_notes(ids[1], 1, col.decks.id("Sheets2Anki::Biology::Ana"))
+
+        types = self.types(col, deck)
+
+        assert types.get("Ana", "Basic")["id"] == ids[1]
+        assert types.get("Ana", "Basic", of_another["id"])["id"] == ids[1]
+
     def test_an_added_card_type_with_the_name_of_ours(self, col, connect, of_another):
         """Then the one of the add-on has another name. That of new notes is not the same."""
         changed = NoteType(col, of_another["id"])

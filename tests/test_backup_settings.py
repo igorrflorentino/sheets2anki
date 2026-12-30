@@ -5,7 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from src import backup_decks
 from src import config_manager as cm
+from src import note_type_marks
 from src.backup_settings import changed_tabs
 from src.backup_settings import go_back_to_deck
 from src.backup_settings import learn_decks
@@ -211,6 +213,22 @@ class TestTheSameTabUnderAnotherLink:
         [info] = cm.known_decks(result).values()
         assert info["sheet_gid"] == "0"
         assert stored == before
+
+    def test_a_restore_starts_again_with_one(self):
+        """The marks in the backup name it, too: its settings may not know all note types."""
+        mark = note_type_marks.Mark(note_type_marks._hidden("S1"), "", "Ana", "Basic")
+        start = backup_decks._Start(
+            present=settings({"S1": entry(10, 1, gid="0")}, {"S1#": entry(11, 2)}),
+            stored=settings({"S1": entry(11, 2)}),
+            marks={"3": mark},
+        )
+
+        backup_decks._unite(start, [("S1#", "S1#0")])
+
+        for meta in (start.present, start.stored):
+            [info] = cm.known_decks(meta).values()
+            assert info["sheet_gid"] == "0"
+        assert start.marks["3"].is_of("S1#0")
 
 
 class TestADeckThatGoesOnWithAnotherLink:

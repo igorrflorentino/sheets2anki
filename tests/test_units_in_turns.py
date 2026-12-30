@@ -211,6 +211,19 @@ class TestDecksWithTheSameName:
         assert restored.separate_decks == ("Biology",)
         check((two, SECOND), (one, FIRST))
 
+    def test_there_is_nothing_else(self, col, connect):
+        """A restore had set it aside, and the user has deleted the other one since."""
+        one, two, three = units(100)
+        first, second, _ = connect(one, 30), connect(two, 40), connect(three, 50)
+        bs.restore_backup(second)
+        anki_ops.remove_decks(col, own_area(col, "S1"))
+        assert in_decks(col) == notes(two, 40, FIRST)
+
+        restored = bs.restore_backup(first)
+
+        assert (restored.kept_cards, restored.deleted_cards) == (12, 0)
+        assert in_decks(col) == notes(one, 30, FIRST) | notes(two, 40, SECOND)
+
     @BOTH_LINKS
     def test_it_also_has_kept_notes(self, col, connect, mix, check, tmp_path, gid):
         """These are those of the unit in the backup, so they say nothing about the deck."""
