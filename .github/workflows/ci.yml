@@ -49,6 +49,37 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv run --no-sync coverage report --format=markdown --fail-under=0 >> "$GITHUB_STEP_SUMMARY"
 
+  # The same tests on the other systems that Anki runs on.
+  systems:
+    name: Tests on ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: Windows
+            image: windows-2025
+          - system: macOS
+            image: macos-15
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+      - name: Install Anki and the tools
+        run: |
+          python -m pip install "uv==$UV_VERSION"
+          uv sync --locked --extra dev
+      - name: Run the tests
+        run: uv run --no-sync python tests/run_tests.py
+        env:
+          # If a test waits forever, this shows where.
+          PYTEST_ADDOPTS: --tb=short -o faulthandler_timeout=300
+
   # The other checks. Each of them runs, even if one before it failed.
   quality:
     name: Lint, complexity, file length and types
