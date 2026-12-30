@@ -483,6 +483,53 @@ def test_the_tab_has_a_deck_of_its_own_now(
     }
 
 
+@pytest.mark.parametrize("gid", ["7", ""])
+def test_both_tabs_have_other_rows_now(
+    col, web, add_deck, students, study_new, intervals, tmp_path, gid
+):
+    """
+    The backup has notes of the first tab, which another computer knows by its number. Since
+    then, this tab has got other rows, and another one is the first now.
+    """
+    students("Ana")
+    cm.set_auto_backup_config(enabled=False)
+
+    def connect_instead(questions, gid=None):
+        for info in cm.get_remote_decks().values():
+            cm.disconnect_deck(info["remote_deck_url"])
+        name = add_deck(tabs.publish(web, "S1", questions, gid=gid))
+        return name, sync()
+
+    assert connect_instead(rows("before")) == (FIRST, {"created": 12})
+    study_new(30)
+    [note_type_id] = Marks(col).of("S1#")
+    move_marks(col, [note_type_id], f"S1#{gid}")
+    bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    [info] = cm.get_remote_decks().values()
+    tab = cm.disconnect_deck(info["remote_deck_url"])
+    anki_ops.remove_decks(col, decks.own_area(col, tab))
+    cm.forget_deck(tab)
+    col.models.remove(note_type_id)
+    assert connect_instead(rows("now"), "7") == (FIRST, {"created": 12})
+    study_new(40)
+    assert connect_instead(rows("first tab")) == (SECOND, {"created": 12})
+    study_new(50)
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    # Regression: both units of the tab were in one deck, and each row had two notes.
+    third = "Sheets2Anki::Biology_3"
+    expected = {
+        FIRST: dict.fromkeys(rows("before").values(), 30),
+        SECOND: dict.fromkeys(rows("first tab").values(), 50),
+        third: dict.fromkeys(rows("now").values(), 40),
+    }
+    assert {name: intervals(name) for name in expected} == expected
+    assert restored.kept_cards == 24
+    assert connect_instead(rows("now"), "7") == (third, {"unchanged": 12})
+    assert {name: intervals(name) for name in expected} == expected
+
+
 class TestAnotherUnit:
     """
     Each unit has a tab of its own, and the present one comes first. So the link of the

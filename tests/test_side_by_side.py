@@ -182,6 +182,30 @@ def test_the_backup_has_the_other_kind_of_link(
 
 
 @pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize("gid", [None, "0"])
+def test_another_restore(publish, restore, add_deck, intervals, tmp_path, by_hand, gid):
+    """
+    The settings do not know the notes of the second unit any more, and some rows of the
+    first one were deleted. The backup has these, too.
+    """
+    first, second = rows("unit 1"), rows("unit 2", 9)
+    restore(first, second, gid=gid, by_hand=by_hand)
+    publish(first)
+    assert sync() == {"unchanged": 12}
+    link = publish({n: text for n, text in first.items() if n > 3}, gid)
+    deck_manager._disconnect(link, delete_local_data=True)
+    add_deck(link)
+    assert sync() == {"created": 9}
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    # Regression: those of the second unit with the same IDs were taken for corrected ones,
+    # so they were gone, and nobody said so.
+    assert (restored.kept_cards, restored.deleted_cards) == (9, 0)
+    assert intervals() == history(first, second)
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
 def test_both_units_have_other_ids(publish, restore, intervals, by_hand):
     """A question may also be corrected at the same time."""
     first = rows("unit 1")

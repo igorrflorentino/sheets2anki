@@ -2,6 +2,7 @@
 
 import contextlib
 import dataclasses
+import itertools
 import types
 
 import pytest
@@ -168,6 +169,9 @@ class TestLostCards:
         assert lost(*cards, later=[1, 2, 3], restored=both) == {2, 3}
         # Only those that are replaced tell, and only those that come from the backup.
         assert lost(*cards, later=[1, 2, 3], restored=both, staying=[3]) == set()
+        # One in another deck may be from rows that the tab had before.
+        cards = (same, corrected, another._replace(is_at_home=False))
+        assert lost(*cards, later=[1, 2, 3], restored=both) == {3}
         others = (self.card(question="better"), self.card(question="Q2?", row=2))
         assert lost(*others, later=[1, 2]) == {1, 2}
 
@@ -572,32 +576,61 @@ def test_whether_restored_cards_are_from_a_spreadsheet(rows, known, are_from_it)
 
 
 @pytest.mark.parametrize(
-    ("made_for", "tab", "followed", "is_left"),
+    ("made_for", "tab", "followed", "is_registered", "is_left"),
     [
-        ("S1#", "S1#", None, False),
-        ("S1#0", "S1#0", None, False),
+        ("S1#", "S1#", None, False, False),
+        ("S1#0", "S1#0", None, False, False),
         # The spreadsheet has another tab, whose notes may be the ones in the backup.
-        ("S1#7", "S1#", None, True),
-        ("S1#", "S1#0", None, True),
-        ("S2#", "S1#", None, True),
-        # Another computer names the tab that the link here leads to.
-        ("S1#7", "S1#", "7", False),
+        ("S1#7", "S1#", None, False, True),
+        ("S1#", "S1#0", None, False, True),
+        ("S2#", "S1#", None, False, True),
+        # Another computer names the tab that the link here leads to, ...
+        ("S1#7", "S1#", "7", False, False),
+        # ... or did so when the backup was made, but not here.
+        ("S1#7", "S1#", None, True, False),
+        ("S1#", "S1#0", None, True, False),
     ],
 )
-def test_marks_that_are_about_other_notes(col, made_for, tab, followed, is_left):
+def test_marks_that_are_about_other_notes(
+    col, made_for, tab, followed, is_registered, is_left
+):
     """In the backup, the tab has other notes, so they do not tell which notes are its own."""
     note_type = create_model(col, "Sheets2Anki - Biology - Ana - Basic", naming.BASIC)
     put_mark(col, note_type["id"], made_for, "Ana", naming.BASIC)
     [mark] = read_marks(Marks(col).to_save()).values()
     info = {"sheet_gid": tab.partition("#")[2] or None, "followed_gid": followed}
     present = {"decks": {"S1": info}, "disconnected_decks": {}}
+    then = {**info, "note_types": {"5": note_type["name"]} if is_registered else {}}
+    stored = {"decks": {"S1": then}, "disconnected_decks": {}}
     cards = {1: made_card(tab), 2: made_card("S9#")._replace(note_type_id=5)}
     plan = types.SimpleNamespace(present=present, known=cards)
 
-    left = backup_decks._without_marks_of({"0": mark, "5": mark}, plan, tab)
+    left = backup_decks._without_marks_of({"0": mark, "5": mark}, plan, stored, tab)
 
     # Its present notes have the first note type, so this one tells nothing in any case.
     assert left == ({"5": mark} if is_left else {})
+
+
+@pytest.mark.parametrize("numbers", itertools.permutations(range(3)))
+def test_the_names_of_decks_that_stay(col, numbers):
+    """
+    Those whose name a restored deck has get another one, but only these. Regression: Anki
+    returns the decks in any order. So the first one sometimes got the name of the second one,
+    which then had to have a third name.
+    """
+    names = ("A", "A_2", "A::x")
+    ids = [int(col.decks.id(f"restore {number}")) for number in range(3)]
+    parents = (None, None, ids[0])
+    displaced = [
+        backup_decks._Displaced(ids[n], parents[n], ("A", "A_2", "x")[n], False)
+        for n in numbers
+    ]
+    col.decks.id("A::x")  # the restored ones
+
+    backup_decks._give_names_back(col, displaced)
+
+    assert [*map(col.decks.name, ids)] == ["A_3", "A_2", "A_3::x"]
+    assert {*names} < {deck.name for deck in col.decks.all_names_and_ids()}
 
 
 def test_what_has_to_be_kept():

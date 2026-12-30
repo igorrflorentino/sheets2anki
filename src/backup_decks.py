@@ -446,6 +446,9 @@ def _give_names_back(col: Any, displaced: list[_Displaced]) -> None:
 
     If a name is taken, one of both decks gets a number: the restored one if the other is the
     user's own, and else the other one.
+
+    Args:
+        displaced: Anki returns the decks in any order.
     """
 
     def free_name(name: str) -> str:
@@ -454,7 +457,11 @@ def _give_names_back(col: Any, displaced: list[_Displaced]) -> None:
             number += 1
         return f"{name}_{number}"
 
-    for deck in displaced:
+    def is_taken(deck: _Displaced) -> bool:
+        return col.decks.by_name(deck.name) is not None
+
+    # Those whose name is free come first, or another one might get it.
+    for deck in sorted(displaced, key=is_taken):
         name = deck.name
         if deck.parent_id:
             name = f"{col.decks.name(deck.parent_id)}::{name}"
@@ -1075,6 +1082,9 @@ def _register_restored_notes(col: Any, plan: _Plan, others: Container[int]) -> N
     """
     meta, then, marks = get_meta(), decks_by_tab(plan.stored), Marks(col)
     owners, tabs = deck_owners(col), decks_by_tab(meta)
+    names = {
+        i: name for info in tabs.values() for i, name in info["note_types"].items()
+    }
     rows = defaultdict(set)
     for card_id, card in _cards_by_id(col, plan.prefixes).items():
         tab = owners.get(card.deck_id)
@@ -1083,7 +1093,8 @@ def _register_restored_notes(col: Any, plan: _Plan, others: Container[int]) -> N
     for (tab, note_type_id), found in rows.items():
         is_marked = note_type_id in marks.of_others(tab)
         if not is_marked and _are_from(plan, tab, found):
-            name = col.models.get(note_type_id)["name"]
+            # If there is another one with its name, Anki has added a "+".
+            name = names.get(str(note_type_id), col.models.get(note_type_id)["name"])
             tabs[tab]["note_types"].setdefault(str(note_type_id), name)
     save_meta(meta)
 
@@ -1358,9 +1369,9 @@ def _tabs_with_same_questions(
     plan: _Plan, now: dict[int, _Card], others: Container[int]
 ) -> set[str | None]:
     """
-    Returns the tabs that have at least half of their questions in the backup, too. If one of
-    the others has the ID of a row there, it was corrected since. Otherwise, the rows were
-    replaced.
+    Returns the tabs that have at least half of the questions in their deck in the backup,
+    too. If one of the others there has the ID of a row, it was corrected since. Otherwise,
+    the rows were replaced.
 
     Args:
         now: See ``_cards_by_id``.
@@ -1369,7 +1380,8 @@ def _tabs_with_same_questions(
     before, after = defaultdict(set), defaultdict(set)
     for card_id in plan.cards & plan.known.keys():
         card = plan.known[card_id]
-        before[card.certain_tab].add(card.question)
+        if card.is_at_home:
+            before[card.certain_tab].add(card.question)
     for card_id, card in now.items():
         if card_id not in others:
             after[card.origin.tab].add(card.question)
@@ -1419,7 +1431,8 @@ def _restored_with_other_ids(
         card = missing[card_id]
         candidates = by_origin[card.origin] if card.origin.tab else []
         fitting = [c for c in candidates if c.question == card.question]
-        if not fitting and card.certain_tab in corrected:
+        # In another deck, it may be from a unit of a course that was in this tab before.
+        if not fitting and card.is_at_home and card.certain_tab in corrected:
             fitting = candidates
         if fitting:
             candidates.remove(fitting[-1])
@@ -1477,7 +1490,9 @@ def _missing_cards(
     return missing - {i for i in copies if plan.known[i].note_id not in notes}
 
 
-def _without_marks_of(marks: dict[str, Mark], plan: _Plan, tab: str) -> dict[str, Mark]:
+def _without_marks_of(
+    marks: dict[str, Mark], plan: _Plan, stored: dict[str, Any], tab: str
+) -> dict[str, Mark]:
     """
     Returns the marks in a backup without those that would tell that notes there are the
     present ones of a tab, after they turned out to be others.
@@ -1485,6 +1500,8 @@ def _without_marks_of(marks: dict[str, Mark], plan: _Plan, tab: str) -> dict[str
     names = {tab, tab_in_use(tab, decks_by_tab(plan.present)[tab])}
     cards = plan.known.values()
     in_use = {str(card.note_type_id) for card in cards if card.certain_tab == tab}
+    # Another computer may have the other kind of link, and have marked these for its tab.
+    in_use.update(decks_by_tab(stored)[tab]["note_types"])
     return {
         note_type_id: mark
         for note_type_id, mark in marks.items()
@@ -1566,8 +1583,8 @@ def replace_decks(
         return replace_decks(col, stored, known_tabs, marks, created, package, start)
     except _OtherNotes as e:
         for tab in e.tabs:
+            marks = _without_marks_of(marks, plan, stored, tab)
             stored = without_notes(stored, tab)
-            marks = _without_marks_of(marks, plan, tab)
         restore_meta(present)
         cards = {
             card_id
