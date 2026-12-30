@@ -620,6 +620,30 @@ class TestOtherQuestions:
         refused = "⏸️ Sheets2Anki::Biology: Nothing was changed"
         assert (refused in log) == (not reply)
 
+    @pytest.mark.parametrize("reply", [True, False])
+    def test_new_rows_have_the_ids_of_old_ones(self, deck, publish, asked, reply):
+        """The rows of the last unit are switched off, and the next one also begins with 1."""
+        rows = [
+            (str(n), f"{text}{n}", "a", sync)
+            for text, sync in (("q", "false"), ("new ", "true"))
+            for n in range(12)
+        ]
+        publish("SHEET1", *rows)
+        asked.reply(reply)
+
+        report = syncDecks()
+
+        [question] = asked
+        assert "Other rows have the IDs of 12 notes in the spreadsheet of" in question
+        assert "Give these rows IDs that no row had before" in question
+        assert "[REPLACE QUESTIONS]" in question
+        assert report.total_stats.updated == (12 if reply else 0)
+        first = {
+            note["QUESTION"].rstrip("0123456789") for note in deck.notes().values()
+        }
+        assert first == {"new " if reply else "q"}
+        assert "Duplicate IDs" in report.deck_results[0].stats.error_details[0]
+
     def test_the_rows_were_numbered_again(self, deck, publish, asked):
         publish("SHEET1", *[(str(n), f"q{n - 1}", "a") for n in range(13)])
         asked.reply(False)

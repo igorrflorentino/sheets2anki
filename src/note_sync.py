@@ -32,6 +32,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from functools import partial
+from itertools import chain
 from typing import Any
 
 from . import anki_ops
@@ -64,13 +65,14 @@ from .remote_deck import FEW_NOTES
 from .remote_deck import RemoteDeck
 from .remote_deck import comparable
 from .remote_deck import has_reverse
+from .remote_deck import is_almost_none
 from .remote_deck import is_marked_for_sync
 from .remote_deck import row_id
 from .remote_deck import row_students
 from .sync_stats import SyncStats
 from .templates_and_definitions import DEFAULT_STUDENT
 
-# A sync that would delete at least this many notes and this share of the deck, or the
+# A sync that would delete at least this many notes and this share of the deck, or almost the
 # whole deck, is more likely a mistake in the spreadsheet than an intention.
 MASS_DELETION_MIN = 10
 MASS_DELETION_SHARE = 0.3
@@ -87,6 +89,7 @@ ID_TAKEN = "id_taken"  # Another row leads to the same ID.
 OTHER_IDS = "the questions of {} notes have other IDs in the spreadsheet now"
 OTHER_QUESTIONS = "almost all questions in the spreadsheet are others now"
 OTHER_NOTES = "the spreadsheet has the questions of {} notes in other decks now"
+SAME_IDS = "other rows have the IDs of {} notes in the spreadsheet now"
 OTHER_ROWS = "the spreadsheet has almost none of the {} notes any more"
 
 _STUDENT_SETTINGS = "Tools → Sheets2Anki → Configure Students Globally"
@@ -165,9 +168,9 @@ class WantedNote:
         return str(self.row.get(cols.question, ""))
 
     @property
-    def content(self) -> tuple[str, str]:
-        """Question and answer, for comparison (see ``_content_of``)."""
-        return comparable(self.question), comparable(self.row.get(cols.answer, ""))
+    def texts(self) -> tuple[str, str]:
+        """Question and answer (see ``_texts_of``)."""
+        return self.question, str(self.row.get(cols.answer, ""))
 
     def is_like(self, key: str) -> bool:
         """
@@ -192,9 +195,9 @@ class WantedNote:
 
 def is_mass_deletion(count: int, total: int) -> bool:
     """Checks whether a deletion is large enough to ask the user first."""
-    everything = count == total and count > 2
+    almost_everything = count > 2 and is_almost_none(total - count, total)
     large = count >= MASS_DELETION_MIN and count >= total * MASS_DELETION_SHARE
-    return everything or large
+    return almost_everything or large
 
 
 def _never_confirm(*_: Any) -> bool:
@@ -263,7 +266,7 @@ class NoteSync:
         # Those that a restore brought back, and that no spreadsheet takes for its own
         self._restored = restored_notes()
         # The notes that the user kept when their rows were gone, wherever they are
-        self._tagged = {*col.find_notes(f'"tag:{cols.KEPT_TAG}"')}
+        self._tagged = anki_ops.notes_with_tag(col, cols.KEPT_TAG)
         self._kept: set[int] = set()  # see ``_kept_beside_rows``
         self._of_other_tabs: set[int] = set()  # see ``_kept_in_other_tabs``
         # The new note that one of these takes the place of (see ``_go_on_with_kept``)
@@ -272,6 +275,8 @@ class NoteSync:
         self._by_question: set[int] = set()
         # Warnings about notes that do not matter if the user refuses the synchronization
         self._remarks: list[str] = []
+        # The question about another tab has announced one about the old notes.
+        self._must_ask = False
         self._subdeck_ids: dict[str, int] = {}
         self._scratch: Any = None
 
@@ -313,7 +318,7 @@ class NoteSync:
         for done, note in enumerate(wanted.values(), 1):
             self._apply(note, next(iter(existing.get(note.key, ())), None))
             self.progress(done, len(wanted))
-        self._report_copies(wanted.keys() - existing.keys())
+        self._report_copies({k: v for k, v in wanted.items() if k not in existing})
         if outdated and self.remote.valid_note_lines == 0:
             self._report_empty_sheet(len(outdated))
         else:
@@ -330,8 +335,9 @@ class NoteSync:
             self.stats.add_error(
                 f"Duplicate IDs in the spreadsheet ({len(duplicates)}): "
                 f"{_listed(duplicates)}. "
-                f"Each '{cols.identifier}' must be unique: a note gets the content of "
-                f"the last row that has its ID."
+                f"Each '{cols.identifier}' must be unique: if several rows for a student "
+                f"have the same one, only the last that is marked for synchronization "
+                f"counts."
             )
         headers = self.remote.headers
         repeated = [
@@ -503,13 +509,13 @@ class NoteSync:
         question: a new row often gets the number of a deleted one.
 
         They stay as they are, wherever they are, and the row gets a note of its own. But if
-        a row is back with the question of such a note, it goes on with it.
+        the row is back with the question of such a note, it goes on with it.
         """
         return {
-            note_id
-            for note_id in self._tagged
-            if self._key_of(self.col.get_note(note_id)) in wanted
-            and not self._is_source_of([note_id])
+            note.id
+            for note in map(self.col.get_note, self._tagged)
+            if (key := self._key_of(note)) in wanted
+            and not self._is_its_row(wanted[key], note)
         }
 
     def _kept_in_other_tabs(self) -> set[int]:
@@ -671,7 +677,7 @@ class NoteSync:
         are_ours = self._have_our_questions(bare)
         left_alone |= self._add_missing_notes(found, wanted, bare, are_ours)
         moved, doubtful = self._elsewhere(found, outdated, wanted)
-        doubtful = self._without_better_ones(doubtful, moved)
+        doubtful = self._without_better_ones(wanted, doubtful, moved)
         left_alone |= self._add_missing_notes(found, wanted, doubtful)
         left_alone |= self._add_missing_notes(found, wanted, moved, are_ours=True)
         of_others |= self._of_other_tabs
@@ -679,10 +685,10 @@ class NoteSync:
         if left_alone := left_alone - found.keys():
             self._remarks.append(
                 f"{len(left_alone)} note(s) in Anki have the '{cols.identifier}' of a "
-                f"row, but another question: {_listed(left_alone)}. They may come from "
-                f"another spreadsheet, or you kept them, so they stay as they are, and "
-                f"the rows get notes of their own. Delete the old ones in the Browser if "
-                f"you do not need them."
+                f"row, but another question or answer: {_listed(left_alone)}. They may "
+                f"come from another spreadsheet, or you kept them, so they stay as they "
+                f"are, and the rows get notes of their own. Delete the old ones in the "
+                f"Browser if you do not need them."
             )
 
         copies = [key for key in wanted if len(found.get(key, ())) > 1]
@@ -742,10 +748,12 @@ class NoteSync:
         new note. To say that once is enough: in the first synchronization of the tab, or when
         the new note is created.
         """
-        rows: dict[str, list[WantedNote]] = {}
+        rows: dict[str, list[tuple[WantedNote, str]]] = defaultdict(list)
         for key, row in wanted.items() if self._tagged else ():
             if self._is_first or key not in existing:
-                rows.setdefault(row.content[0], []).append(row)
+                question, answer = row.texts
+                identity = self.remote.identity(question, answer)
+                rows[identity].append((row, comparable(answer)))
         if not rows:
             return
         types = self.note_types
@@ -756,14 +764,15 @@ class NoteSync:
         left_behind = set()
         for note_id in self._tagged.intersection(ours) - types.unclear_notes - in_use:
             note = self.col.get_note(note_id)
-            key, content = self._key_of(note), _content_of(note)
-            for row in rows.get(content[0], ()):
-                present = existing.get(row.key, ())
-                more = _reviews_of(note) - sum(map(_reviews_of, present))
+            key, (question, answer) = self._key_of(note), _texts_of(note)
+            present = [
+                sum(map(_reviews_of, existing.get(row.key, ())))
+                for row, text in rows.get(self.remote.identity(question, answer), ())
                 # Without the ID, the answer has to tell, too, that it is the same row.
-                is_its_row = row.key == key or row.content == content
-                if more > 0 and is_its_row and row.is_like(key):
-                    left_behind.add(key)
+                if (row.key == key or text == comparable(answer)) and row.is_like(key)
+            ]
+            if present and _reviews_of(note) > min(present):
+                left_behind.add(key)
         if left_behind:
             self.stats.warnings.append(
                 f"The questions of {len(left_behind)} note(s) that you kept "
@@ -774,7 +783,7 @@ class NoteSync:
                 f"instead. Then synchronize again."
             )
 
-    def _report_copies(self, created: set[str]) -> None:
+    def _report_copies(self, created: Mapping[str, WantedNote]) -> None:
         """
         Tells about notes in other decks that have the ID and the question of a new one.
 
@@ -784,7 +793,7 @@ class NoteSync:
         do those of a deck that this tab may have under another link.
 
         Args:
-            created: The keys of the new notes.
+            created: The new notes, by key.
         """
         if not created:
             return
@@ -799,7 +808,7 @@ class NoteSync:
             key
             for note in map(self.col.get_note, others)
             if (key := self._key_of(note)) in created
-            and self._is_source_of([note.id])
+            and self._is_its_row(created[key], note)
             and not _homes_of(note) <= self._area | self._area_of_others
         }
         if copies:
@@ -809,6 +818,14 @@ class NoteSync:
                 f"belong to another spreadsheet or tab, so they stay as they are. Delete "
                 f"them in the Browser if you do not need them."
             )
+
+    def _is_its_row(self, wanted: WantedNote, note: Any) -> bool:
+        """
+        Checks whether the row that has the ID of a note also has its question. If another one
+        with the same ID has it, that only tells where the note comes from.
+        """
+        identity = self.remote.identity
+        return identity(*wanted.texts) == identity(*_texts_of(note))
 
     def _may_be_of(self, wanted: WantedNote, note: Any) -> bool:
         """
@@ -862,7 +879,7 @@ class NoteSync:
             # for "Ana - Silva", are the same. Older versions confused them.
             student, _ = self.note_types.owners.get(note.mid, (None, ""))
             is_certain = are_ours and student in (None, wanted[key].student)
-            if is_certain or self._is_source_of([note_id]):
+            if is_certain or self._is_its_row(wanted[key], note):
                 found.setdefault(key, []).append(note)
                 self.note_types.settle(note_id)
                 if not is_certain:
@@ -927,7 +944,9 @@ class NoteSync:
         }
         return {note.id for note in elsewhere} - unclear - doubtful, doubtful
 
-    def _without_better_ones(self, doubtful: set[int], moved: set[int]) -> set[int]:
+    def _without_better_ones(
+        self, wanted: Mapping[str, WantedNote], doubtful: set[int], moved: set[int]
+    ) -> set[int]:
         """
         Returns those of the ``doubtful`` notes for whose rows none of those that the user has
         ``moved`` has the question. A restore may have brought back the notes of another
@@ -935,7 +954,12 @@ class NoteSync:
         """
         if not doubtful:
             return doubtful
-        better = self._keys_of(i for i in moved if self._is_source_of([i]))
+        better = {
+            key
+            for note in map(self.col.get_note, moved)
+            if (key := self._key_of(note)) in wanted
+            and self._is_its_row(wanted[key], note)
+        }
         return {i for i in doubtful if self._key_of(self.col.get_note(i)) not in better}
 
     def _ours_among(self, notes: Mapping[int, int]) -> set[int]:
@@ -1019,9 +1043,9 @@ class NoteSync:
             outdated: All notes that no row asks for.
         """
         return self.remote.renumbered(
-            _keyed_questions(in_rows),
-            _keyed_questions(_without_kept(outdated)),
-            ((note.student, note.question) for note in wanted.values()),
+            ((key, *_texts_of(note)) for key, note in in_rows),
+            ((key, *_texts_of(note)) for key, note in _without_kept(outdated)),
+            ((note.student, *note.texts) for note in wanted.values()),
         )
 
     def _witnesses(self, in_rows: list[KeyedNote]) -> list[KeyedNote]:
@@ -1064,7 +1088,9 @@ class NoteSync:
         )
         return len(questions) if is_other_tab else 0
 
-    def _of_other_notes(self, in_rows: list[KeyedNote]) -> int:
+    def _of_other_notes(
+        self, wanted: Mapping[str, WantedNote], in_rows: list[KeyedNote]
+    ) -> int:
         """
         Counts the notes that would get the question of another note, which is in another deck.
         So the rows may be those of an earlier unit of a course: the user has moved its notes
@@ -1076,7 +1102,7 @@ class NoteSync:
         Args:
             in_rows: The notes that a row asks for.
         """
-        changing = {key for key, note in in_rows if not self._is_source_of([note.id])}
+        changing = {k for k, note in in_rows if not self._is_its_row(wanted[k], note)}
         if len(changing) < FEW_NOTES:
             return 0
         types = self.note_types
@@ -1090,13 +1116,30 @@ class NoteSync:
             key
             for note in map(self.col.get_note, notes - self._in_area)
             if (key := self._key_of(note)) in changing
-            and self._is_source_of([note.id])
+            and self._is_its_row(wanted[key], note)
             and (note.mid in in_deck | restored or not self._is_in_place(note))
         }
         return len(found) if len(found) >= FEW_NOTES else 0
 
+    def _beside_their_rows(
+        self, wanted: Mapping[str, WantedNote], in_rows: list[KeyedNote]
+    ) -> int:
+        """
+        Counts the notes that would get the question of another row with the same ID (see
+        ``RemoteDeck.beside_their_rows``).
+
+        Args:
+            in_rows: The notes that a row asks for.
+        """
+        return self.remote.beside_their_rows(
+            (key, *_texts_of(note))
+            for key, note in in_rows
+            if not self._is_its_row(wanted[key], note)
+        )
+
     def _has_other_rows(
         self,
+        wanted: Mapping[str, WantedNote],
         in_rows: list[KeyedNote],
         doomed: list[DoomedNote],
         outdated: list[KeyedNote],
@@ -1105,7 +1148,7 @@ class NoteSync:
         Checks whether a spreadsheet has almost nothing of the notes any more, but other
         rows. Perhaps the user has replaced them. But if the link names no tab, another one
         may be the first one now. ``_may_delete`` would only ask about the old notes, and the
-        new ones would already be in the same deck.
+        new ones would already be in the same deck. If there are none, that is enough.
 
         Notes whose rows were gone before, and that the user has kept or moved to another
         deck, tell nothing about that.
@@ -1118,6 +1161,7 @@ class NoteSync:
         notes = in_rows + _without_kept(outdated)
         return (
             not self._names_tab
+            and len(wanted) > len(in_rows)
             and is_mass_deletion(new, new)
             and self.remote.has_other_rows_than(_keyed_questions(notes))
         )
@@ -1131,8 +1175,8 @@ class NoteSync:
     ) -> tuple[int, str] | None:
         """
         Finds out whether many reviews would end up with other questions, or get lost (see
-        ``_renumbered``, ``_of_other_notes``, ``_with_other_questions`` and
-        ``_has_other_rows``).
+        ``_renumbered``, ``_of_other_notes``, ``_beside_their_rows``,
+        ``_with_other_questions`` and ``_has_other_rows``).
 
         Args:
             in_rows: The notes that a row asks for.
@@ -1143,8 +1187,10 @@ class NoteSync:
         """
         if count := self._renumbered(wanted, in_rows, outdated):
             return count, OTHER_IDS
-        if count := self._of_other_notes(in_rows):
+        if count := self._of_other_notes(wanted, in_rows):
             return count, OTHER_NOTES
+        if count := self._beside_their_rows(wanted, in_rows):
+            return count, SAME_IDS
         witnesses = self._witnesses(in_rows)
         count = self._with_other_questions(witnesses, doomed)
         if not (count or self.remote.known(_keyed_questions(witnesses))):
@@ -1153,7 +1199,7 @@ class NoteSync:
             count = self._with_other_questions(witnesses, outdated)
         if count:
             return count, OTHER_QUESTIONS
-        if self._has_other_rows(in_rows, doomed, outdated):
+        if self._has_other_rows(wanted, in_rows, doomed, outdated):
             return len(in_rows) + len(_without_kept(doomed)), OTHER_ROWS
         return None
 
@@ -1190,9 +1236,14 @@ class NoteSync:
                 for notes in (in_rows, outdated)
             )
             replaced = self._replaced(wanted, in_rows, doomed, outdated)
-        if not replaced or self.confirm_replacement(self.deck_name, *replaced):
+        if not replaced:
             return True
         count, reason = replaced
+        if self.confirm_replacement(self.deck_name, count, reason):
+            self._must_ask = reason == OTHER_ROWS
+            return True
+        # They want to keep the notes, whatever they change in the spreadsheet now.
+        update_deck_info(self._deck_key, deletion_declined=True)
         self.stats.warnings.append(
             f"Sync safety: {reason.format(count)}. Nothing in this deck was changed. "
             f"Check the spreadsheet, then sync again."
@@ -1396,7 +1447,8 @@ class NoteSync:
         }
         note_ids = [note.id for _, note, *_ in doomed]
         is_risky = (
-            is_mass_deletion(len(doomed), total)
+            self._must_ask
+            or is_mass_deletion(len(doomed), total)
             or self._is_doubtful([(key, note) for key, note, *_ in doomed])
             or self._have_other_ids(wanted, doomed)
         )
@@ -1471,14 +1523,15 @@ class NoteSync:
         for a student who is not enabled. The user may have given these other IDs. Without
         that, the notes would have stayed.
         """
+        identity = self.remote.identity
         questions = {
-            comparable(_question_of(note))
+            identity(*_texts_of(note))
             for _, note, reason, _ in doomed
             if reason == OBSOLETE
         }
-        questions &= self.remote.questions
+        questions &= {*chain(*self.remote.identities().values())}
         if len(questions) >= FEW_NOTES:
-            questions -= {comparable(note.question) for note in wanted.values()}
+            questions -= {identity(*note.texts) for note in wanted.values()}
         return len(questions) >= FEW_NOTES
 
     def _may_delete(
@@ -1487,9 +1540,9 @@ class NoteSync:
         """
         Asks the user before a large deletion, or if there is another risk.
 
-        After a refusal, every deletion in this deck needs their consent until there is
-        nothing left to delete. By then it also has the notes of the new rows, so those
-        they wanted to keep may look like a small part of it.
+        After a refusal, also one to replace questions, every deletion in this deck needs
+        their consent until there is nothing left to delete. By then it also has the notes of
+        the new rows, so those they wanted to keep may look like a small part of it.
 
         So does every deletion of notes of disabled students. The sync asked about those it
         knew of before it began (see ``student_manager``), and these are not among them.
@@ -1570,10 +1623,9 @@ def _question_of(note: Any) -> str:
     return anki_ops.text_of(note, cols.question)
 
 
-def _content_of(note: Any) -> tuple[str, str]:
-    """Returns the question and the answer of a note, for comparison with those of rows."""
-    answer = anki_ops.text_of(note, cols.answer)
-    return comparable(_question_of(note)), comparable(answer)
+def _texts_of(note: Any) -> tuple[str, str]:
+    """Returns the question and the answer of a note."""
+    return _question_of(note), anki_ops.text_of(note, cols.answer)
 
 
 def _homes_of(note: Any) -> set[int]:

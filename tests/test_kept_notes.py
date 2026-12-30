@@ -62,7 +62,8 @@ class TestKeptNotes:
         note = col.get_note(kept["Ana_2"].id)
         assert (note["QUESTION"], note["ANSWER"]) == ("old 2", "a")
         # Regression: nobody said that the one in the deck of the user stays behind.
-        warnings = ["another question: Ana_2.", "no longer contain"][: 2 - is_moved]
+        warnings = ["another question or answer: Ana_2."]
+        warnings += [] if is_moved else ["no longer contain"]
         assert len(stats.warnings) == len(warnings)
         assert all(map(str.__contains__, stats.warnings, warnings))
         # From then on, there is nothing to say about it.
@@ -70,6 +71,61 @@ class TestKeptNotes:
         assert counts(stats) == {"unchanged": 10, "updated": 1}
         assert len(stats.warnings) == len(warnings[1:])
         assert self.tagged(col) == ["Ana_1", "Ana_2", "Ana_3"]
+
+    def test_the_note_type_of_one_is_gone(self, col, deck, kept):
+        """In a damaged collection. Anki itself cannot read this note."""
+        note_id = kept["Ana_1"].id
+        col.db.execute("update notes set mid = 1 where id = ?", note_id)
+        rows = (*self.ROWS, ["1", "old 1", "a", "true", "Ana"])
+
+        # Regression: no spreadsheet could be synchronized any more.
+        stats = deck.sync(*rows)
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        assert "no longer contains 2 of 12" in stats.warnings[0]
+        assert col.db.scalar("select mid from notes where id = ?", note_id) == 1
+
+    @pytest.mark.parametrize("is_moved", [False, True])
+    def test_a_new_row_next_to_theirs(self, col, deck, kept, is_moved):
+        """Their rows are back, but not marked for synchronization, and new ones have the IDs."""
+        if is_moved:
+            cards = [card_id for note in kept.values() for card_id in note.card_ids()]
+            col.set_deck(cards, col.decks.id("Last year"))
+        old = [[str(i), f"old {i}", "a", "false", "Ana"] for i in (1, 2, 3)]
+        new = [[str(i), f"new {i}", "a", "true", "Ana"] for i in (1, 2, 3)]
+
+        # Regression: they got the new questions, and lost their tag.
+        stats = deck.sync(*self.ROWS, *old, *new)
+
+        assert counts(stats) == {"created": 3, "unchanged": 10, "errors": 1}
+        questions = {col.get_note(note.id)["QUESTION"] for note in kept.values()}
+        assert questions == {"old 1", "old 2", "old 3"}
+        assert self.tagged(col) == ["Ana_1", "Ana_2", "Ana_3"]
+        # Once theirs are marked again, they go on.
+        for row in old:
+            row[3] = "true"
+        stats = deck.sync(*self.ROWS, *old)
+        if is_moved:
+            assert "questions of 3 notes in other decks" in stats.warnings[0]
+        else:
+            assert counts(stats) == {"unchanged": 13} and not self.tagged(col)
+
+    def test_a_new_row_with_the_same_question(self, col, deck):
+        """Many rows have it, so the answer tells which one a note belongs to."""
+        rows = [[str(i), "Definition?", f"a{i}", "true", "Ana"] for i in range(1, 9)]
+        deck.sync(*rows, *self.ROWS)
+        kept = deck.notes()["Ana_2"].id
+        col.tags.bulk_add([kept], cols.KEPT_TAG)
+        rows[1][2] = "another concept"
+
+        # Regression: the note that the user wanted to keep got the other answer.
+        stats = deck.sync(*rows, *self.ROWS)
+
+        assert counts(stats) == {"created": 1, "unchanged": 17}
+        assert "another question or answer: Ana_2." in stats.warnings[0]
+        assert col.get_note(kept)["ANSWER"] == "a2"
+        rows[1][2] = "a2"
+        assert deck.sync(*rows, *self.ROWS).unchanged == 18
 
     def test_two_spreadsheets_have_their_note_type(self, deck, kept, connect):
         """Version 3.0.3 may have registered it for both. But they are in this deck."""
@@ -80,7 +136,7 @@ class TestKeptNotes:
         stats = deck.sync(*self.ROWS, ["2", "new", "b", "true", "Ana"])
 
         assert counts(stats) == {"created": 1, "unchanged": 10}
-        assert "another question: Ana_2." in stats.warnings[0]
+        assert "another question or answer: Ana_2." in stats.warnings[0]
 
     @pytest.mark.parametrize("is_first", [True, False])
     def test_their_rows_are_back_with_other_ids(self, deck, kept, study, is_first):
@@ -189,7 +245,7 @@ class TestKeptNotes:
         stats = deck.sync(*self.ROWS, ["1", "new", "b", "true", "Ana"])
 
         assert counts(stats) == {"created": 1, "unchanged": 10}
-        assert "another question: Ana_1. They may" in stats.warnings[0]
+        assert "another question or answer: Ana_1. They may" in stats.warnings[0]
         moved.load()
         assert (moved["QUESTION"], moved["ANSWER"]) == ("old", "a")
         assert [card.reps for card in moved.cards()] == [7]
@@ -341,7 +397,7 @@ class TestKeptNotesOfAnotherTab:
         # Regression: nobody said that its reviews stay behind.
         [warning] = stats.warnings
         assert "1 note(s) in Anki have the 'ID' of a row, but another" in warning
-        assert "question: Ana_3. They may" in warning
+        assert "question or answer: Ana_3. They may" in warning
         note = col.get_note(kept["Ana_3"].id)
         assert (note["QUESTION"], note.mid) == ("other", kept["Ana_3"].mid)
         assert note.has_tag(cols.KEPT_TAG)
@@ -755,6 +811,20 @@ class TestKeptNotesInsteadOfNewOnes:
 
         assert counts(stats) == {"updated": 11, "unchanged": 1}
         assert not stats.warnings
+
+    def test_two_rows_with_the_same_question(self, keep, switch_to, study):
+        """The note of the other one has more reviews. That says nothing about this one."""
+        twin = ["13", *self.ROWS[0][1:]]
+        keep(twin)
+        deck = switch_to("7", *self.ROWS, twin)
+        study(deck.notes()["Ana_1"], reviews=1)
+        study(deck.notes()["Ana_13"], reviews=12)
+
+        stats = deck.sync(*self.ROWS, twin)
+
+        assert counts(stats) == {"updated": 11, "unchanged": 2}
+        [warning] = stats.warnings
+        assert "1 note(s) that you kept (Ana_1) are in the spreadsheet again" in warning
 
     def test_old_ones_in_two_tabs(self, col, keep, switch_to, study):
         """The one with more reviews goes on, because all else is the same."""

@@ -589,7 +589,8 @@ def create_deck_info(
         # This version has synchronized the local deck, so nothing is left of what version
         # 3.0.3 stored of note types (see ``decks.check_note_types``).
         "note_types_checked": False,
-        # The user refused to delete notes that are not in the spreadsheet any more.
+        # The user refused to delete notes that are not in the spreadsheet any more, or to
+        # replace their questions. So the next deletion needs their consent, too.
         "deletion_declined": False,
         "is_test_deck": False,
         "is_sync": True,

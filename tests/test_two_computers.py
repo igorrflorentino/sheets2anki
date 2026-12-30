@@ -995,18 +995,22 @@ class TestARestoredBackup:
         check_in_turns(publish_tab, order)
 
     @pytest.mark.parametrize("name", ["A", "B"])
+    @pytest.mark.parametrize("keeps_others", [False, True])
     def test_the_user_has_moved_the_notes_of_both(
-        self, col, use, two_units, content, asked, name
+        self, col, use, two_units, content, asked, publish, name, keeps_others
     ):
-        publish_tab = two_units(None, "0")
+        """The rows of the other unit may also be there, but switched off."""
+        two_units(None, "0")
         use(name)
         sync()
         col.set_deck(col.find_cards(""), col.decks.id("Mine"))
         before = content()
         asked.clear()
 
-        for text in ("one", "two", "one"):
-            publish_tab(text)
+        for text, other in (("one", "two"), ("two", "one"), ("one", "two")):
+            others = rows(other) if keeps_others else ()
+            for gid in (None, "0"):
+                publish("S1", rows(text), gid=gid, switched_off=others)
             # Regression: on computer B, the notes of the second unit got the questions of
             # the first one.
             assert sync() == {"unchanged": 12}

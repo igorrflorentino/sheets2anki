@@ -367,15 +367,43 @@ class TestSource:
     ):
         sheet = remote_deck(*([str(i), str(q)] for i, q in enumerate(rows)))
         notes = [
-            (f"{name}_{i}{suffix}", f" {question}")
+            (f"{name}_{i}{suffix}", f" {question}", "")
             for i, question in enumerate(questions)
             for name, suffix in (("Ana", ""), ("Ana", "_REV"), ("Bia", ""))
         ]
 
         assert sheet.renumbered(iter(notes), [], []) == 3 * len(expected)
         # No matter whether there are rows with their IDs now
-        wanted = [(name, str(q)) for q in rows for name in ("Ana", "Bia")]
+        wanted = [(name, str(q), "") for q in rows for name in ("Ana", "Bia")]
         assert sheet.renumbered([], iter(notes), wanted) == 3 * len(expected)
+
+    @pytest.mark.parametrize("question", ["Definition?", ""])
+    @pytest.mark.parametrize(
+        ("answers", "expected"),
+        [
+            (["new", *range(12)], 12),
+            ([*range(9), "new", 9, 10, 11], 3),
+            ([*range(10), "new", 10, 11], 0),
+            # They were corrected, or are in turns: a question has several right answers.
+            ([f"{i}." for i in range(12)], 0),
+            ([1, 2, 3, 0, 0, 1, 2, 3, *range(8, 12)], 0),
+            ([""] * 12, 0),
+        ],
+    )
+    def test_rows_with_the_same_question(
+        self, remote_deck, question, answers, expected
+    ):
+        """The front of the card also shows the concept, and only the answer tells which it is."""
+        rows = [[str(i), question, str(a)] for i, a in enumerate(answers)]
+        sheet = remote_deck(*rows, ["99", "other", "1"])
+        before = [0, 1, 2, 3, *range(4)] if answers[4] == 0 else range(12)
+        notes = [(f"Ana_{i}", f"{question} ", f" {a}") for i, a in enumerate(before)]
+
+        # Regression: nobody noticed that all have other IDs.
+        assert sheet.renumbered(iter(notes), [], []) == expected
+        wanted = [("Ana", question, str(answer)) for answer in answers]
+        assert sheet.renumbered([], iter(notes), wanted) == expected
+        assert sheet.renumbered([], iter(notes), [("Bia", question, "1")]) == 0
 
     @pytest.mark.parametrize(
         ("wanted", "expected"),
@@ -392,20 +420,65 @@ class TestSource:
     ):
         """The rows of one may have the questions of those that were deleted."""
         sheet = remote_deck(*([str(20 + i), f"q{i}"] for i in range(12)))
-        notes = [(f"Ana_{i}", f"q{i}") for i in range(6)]
-        notes += [(f"Bia_{20 + i}", f"q{i}") for i in range(12)]
-        wanted = [(who, f"q {i}") for who, i in wanted]
+        notes = [(f"Ana_{i}", f"q{i}", "") for i in range(6)]
+        notes += [(f"Bia_{20 + i}", f"q{i}", "") for i in range(12)]
+        wanted = [(who, f"q {i}", "") for who, i in wanted]
 
         assert sheet.renumbered(notes[6:], notes[:6], wanted) == expected
 
     def test_notes_that_stay_tell_that_the_rows_have_other_ids(self, remote_deck):
         """If one row is new, only one of them gets another text now."""
         sheet = remote_deck(*([str(i), f"q{i - 1}"] for i in range(12)))
-        notes = [(f"Ana_{i}", f"q{i}") for i in range(11)]
+        notes = [(f"Ana_{i}", f"q{i}", "a") for i in range(11)]
 
         assert sheet.renumbered(notes[:1], notes[1:], []) == 11
         assert sheet.renumbered(notes[:1], notes[1:3], []) == 3
         assert sheet.renumbered(notes[:1], notes[1:2], []) == 0
+
+    @pytest.mark.parametrize(
+        ("questions", "expected"),
+        [
+            (["old 1", "old 2", "old 3"], 6),
+            (["old 1", "old 2", "gone"], 0),
+            # The same one several times tells no more than once.
+            (["old 1", "old 2", "same", "same", "same"], 10),
+            (["old 1", "same", "same", "same"], 0),
+        ],
+    )
+    def test_other_rows_with_the_same_ids(self, remote_deck, questions, expected):
+        rows = [[str(i), q, "a"] for i, q in enumerate(questions) if q != "gone"]
+        new = [[str(i), f"new {i}", "a"] for i in range(len(questions))]
+        notes = [
+            (f"Ana_{i}{suffix}", f" {question}", "a")
+            for i, question in enumerate(questions)
+            for suffix in ("", "_REV")
+        ]
+
+        assert remote_deck(*rows, *new).beside_their_rows(iter(notes)) == expected
+        # The order of the rows does not matter, but there must be some with the same ID.
+        assert remote_deck(*new, *rows).beside_their_rows(iter(notes)) == expected
+        assert remote_deck(*rows).beside_their_rows(iter(notes)) == 0
+
+    def test_what_tells_questions_apart(self, remote_deck):
+        sheet = remote_deck(
+            ["1", "Definition ?", " a  b"],
+            ["2", "{{c1::Definition?}}", ""],
+            ["3", "q", "a"],
+            ["3", "q", "b"],
+            ["4", "", "a"],
+            ["", "q", "without an ID"],
+        )
+
+        assert sheet.identities() == {
+            "1": {"Definition?\nab"},
+            "2": {"Definition?"},
+            "3": {"q"},
+            "4": {""},
+        }
+        assert sheet.identity("Definition?", "other") == "Definition?\nother"
+        assert sheet.identity("unknown", "a") == "unknown"
+        sheet = remote_deck(["1", "", "a"], ["2", "", ""], ["3", "", "c"])
+        assert sheet.identities() == {"1": {"\na"}, "2": {""}, "3": {"\nc"}}
 
     @pytest.mark.parametrize(
         ("notes", "similarity"),

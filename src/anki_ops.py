@@ -268,6 +268,17 @@ def note_ids_of_types(col: Any, note_type_ids: Iterable[int]) -> list[int]:
     return col.db.list(f"select id from notes where mid in ({ids})") if ids else []
 
 
+def notes_with_tag(col: Any, tag: str) -> set[int]:
+    """
+    Returns the notes with this tag, in any deck. In a damaged collection, some may have no
+    note type any more. Anki cannot read these.
+    """
+    if not (notes := {*col.find_notes(f'"tag:{tag}"')}):
+        return notes
+    note_types = (int(entry.id) for entry in col.models.all_names_and_ids())
+    return notes.intersection(note_ids_of_types(col, note_types))
+
+
 def note_counts(col: Any, deck_ids: Iterable[int] | None = None) -> Counter[int]:
     """Returns the number of notes of each note type, optionally only in these decks."""
     if deck_ids is None:

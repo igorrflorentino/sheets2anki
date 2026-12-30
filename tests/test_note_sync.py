@@ -841,6 +841,11 @@ class TestMassDeletion:
             (1, 1, False),
             (2, 2, False),
             (3, 3, True),
+            # Each tab may begin with the same example.
+            (2, 3, False),
+            (3, 4, True),
+            (9, 10, True),
+            (8, 10, False),
             (9, 20, False),
             (10, 34, False),
             (10, 33, True),
@@ -965,7 +970,7 @@ class TestSheetProblems:
 
         assert counts(stats) == {"created": 2, "errors": 1}
         assert "Duplicate IDs in the spreadsheet (1): 1." in stats.error_details[0]
-        assert "the content of the last row that has its ID" in stats.error_details[0]
+        assert "only the last that is marked for" in stats.error_details[0]
         assert deck.notes()["Ana_1"]["QUESTION"] == "second"
         assert deck.notes()["Bia_1"]["QUESTION"] == "for Bia"
 
@@ -1426,7 +1431,7 @@ class TestOldInstallations:
         stats = deck.sync(*rows)
 
         assert counts(stats) == {"updated": 1, "created": 1}
-        assert "another question: Ana_2." in stats.warnings[0]
+        assert "another question or answer: Ana_2." in stats.warnings[0]
 
     @pytest.mark.parametrize("studied", ["original", "copy"])
     def test_copies_of_a_note(self, col, deck, study, studied):

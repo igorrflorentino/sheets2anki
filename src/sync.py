@@ -52,6 +52,7 @@ from .note_sync import OTHER_IDS
 from .note_sync import OTHER_NOTES
 from .note_sync import OTHER_QUESTIONS
 from .note_sync import OTHER_ROWS
+from .note_sync import SAME_IDS
 from .note_sync import NoteSync
 from .note_sync import disabled_students_hint
 from .note_types import update_existing_note_type_templates
@@ -127,8 +128,21 @@ _REPLACEMENTS = {
         "already have notes with these, in another deck.\n\nReplace the questions anyway? "
         "The notes keep the review history of the old ones.",
         "Perhaps the rows of an earlier unit are back. To go on with its notes, keep those in "
-        "this deck, and move them to a deck of your own, too. Then synchronize again.\n\n"
-        "If you do not need the notes in the other deck, delete them there.",
+        "this deck, and move them to a deck of your own, too. Then synchronize again.",
+        "REPLACE QUESTIONS",
+        "KEEP NOTES",
+    ),
+    SAME_IDS: _Question(
+        "Replace Questions?",
+        "Other rows have the IDs of {count} notes in the spreadsheet of '{deck}' now.\n\n"
+        "Replace the questions? The notes keep the review history of the old ones.",
+        "The rows with the old questions are still there, too. But they are not marked for "
+        "synchronization any more, or are for another student now, or above the others. Only "
+        "one row can have the ID of a note.\n\n"
+        "If the others have new questions, keep the notes. Give these rows IDs that no row "
+        "had before, and synchronize again.\n\n"
+        "If they only have the old ones in other words, replace them, and delete the old "
+        "rows.",
         "REPLACE QUESTIONS",
         "KEEP NOTES",
     ),

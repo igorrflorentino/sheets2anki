@@ -1079,16 +1079,29 @@ def test_the_user_has_moved_all_notes(col, publish, restore, intervals, move_all
     assert intervals() == history(first, second)
 
 
-def test_rows_of_neither_unit(publish, restore, intervals, dialogs):
-    """The user is asked, as always."""
+@pytest.mark.parametrize("keeps_first", [False, True])
+def test_rows_of_neither_unit(
+    publish, restore, intervals, dialogs, move_all, keeps_first
+):
+    """
+    The user is asked, as always. Those of the first one may still be there, too, but
+    switched off, and the user has moved its notes to a deck of their own.
+    """
     first, second = rows("unit 1"), rows("unit 2")
     restore(first, second)
+    if keeps_first:
+        move_all(first.values(), "Mine")
 
-    publish(rows("unit 3") | {1: first[1], 2: first[2]})
+    publish(
+        rows("unit 3") | {1: first[1], 2: first[2]},
+        switched_off=first if keeps_first else (),
+    )
     dialogs.answer(False)
 
     assert sync() == {}
     assert "Replace Questions?" in dialogs.text or "Right Tab?" in dialogs.text
+    # Only the notes for the first two rows are there. That is no reason to look for others.
+    assert "in another deck" not in dialogs.text
     assert connected_deck() == SECOND
     assert intervals() == history(first, second)
 

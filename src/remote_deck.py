@@ -6,7 +6,9 @@ Nothing here touches Anki's collection, so all of it can run on a worker thread.
 import csv
 import io
 import re
+from collections import defaultdict
 from collections.abc import Iterable
+from collections.abc import Mapping
 from typing import Any
 
 from . import templates_and_definitions as cols
@@ -74,13 +76,24 @@ def is_almost_none(count: int, total: int) -> bool:
     return 10 * count < total or (count == 1 and total > FEW_NOTES)
 
 
+def _is_in_row(rows: Mapping[str, set[str]], key: str, question: str) -> bool:
+    """
+    Checks whether a row has the question of the note with this key.
+
+    Args:
+        rows: The questions of the rows, by row id.
+    """
+    row_ids = (key, *(parts.row_id for parts in split_key(key, rows)))
+    return any(question in rows.get(candidate, ()) for candidate in row_ids)
+
+
 class _Students:
     """Tells which students have a question."""
 
     def __init__(self, questions: Iterable[tuple[str, str]]) -> None:
         """
         Args:
-            questions: Each student with one of their questions, as ``comparable`` returns it.
+            questions: Each student with one of their questions (see ``RemoteDeck.identity``).
         """
         self._prefixes: dict[str, set[str]] = {}
         for student, question in questions:
@@ -126,6 +139,8 @@ class RemoteDeck:
         self.notes_per_student: dict[str, int] = {}
         self.duplicate_ids: list[str] = []
         self._questions: dict[str, set[str]] = {}  # by row id
+        self._first_ids: dict[str, str] = {}  # by question
+        self._repeated: set[str] = set()  # questions of rows with different ids
 
     @property
     def total_potential_anki_notes(self) -> int:
@@ -158,7 +173,10 @@ class RemoteDeck:
     def _register(self, note_id: str, question: str) -> None:
         if note_id in self._questions and note_id not in self.duplicate_ids:
             self.duplicate_ids = sorted([*self.duplicate_ids, note_id])
-        self._questions.setdefault(note_id, set()).add(comparable(question))
+        question = comparable(question)
+        self._questions.setdefault(note_id, set()).add(question)
+        if self._first_ids.setdefault(question, note_id) != note_id:
+            self._repeated.add(question)
 
     def _count_students(self, row: Row) -> None:
         per_student = 2 if has_reverse(row) else 1
@@ -182,6 +200,26 @@ class RemoteDeck:
         """
         columns = cols.ALL_AVAILABLE_COLUMNS
         return [[row.get(name, "") for name in columns] for row in self.notes]
+
+    def identity(self, question: str, answer: str) -> str:
+        """
+        Returns what tells a question from the others in this spreadsheet. If several rows
+        have the same one, for example "Definition?" for each concept, the answer does.
+        """
+        question = comparable(question)
+        if question not in self._repeated:
+            return question
+        return f"{question}\n{comparable(answer)}".rstrip("\n")
+
+    def identities(self) -> dict[str, set[str]]:
+        """Returns the ``identity`` of the questions in all rows with an ID, by row id."""
+        if not self._repeated:
+            return self._questions
+        found = defaultdict(set)
+        for row in filter(row_id, self.notes):
+            texts = row.get(cols.question, ""), row.get(cols.answer, "")
+            found[row_id(row)].add(self.identity(*texts))
+        return dict(found)
 
     def is_source_of(self, notes: Iterable[tuple[str, ...]]) -> bool:
         """
@@ -251,35 +289,55 @@ class RemoteDeck:
 
     def renumbered(
         self,
-        in_rows: Iterable[tuple[str, ...]],
-        others: Iterable[tuple[str, ...]],
-        wanted: Iterable[tuple[str, str]],
+        in_rows: Iterable[tuple[str, str, str]],
+        others: Iterable[tuple[str, str, str]],
+        wanted: Iterable[tuple[str, str, str]],
     ) -> int:
         """
-        Counts the notes, given their ID and QUESTION, whose question only has another ID now.
-        That is what is left if the user has numbered the rows again.
+        Counts the notes, given their ID, QUESTION and ANSWER, whose question only has another
+        ID now. That is what is left if the user has numbered the rows again.
 
         Args:
             in_rows: The notes that a row asks for. They get the question it has now.
             others: Those that no row asks for. They may stay as they are, for example because
                 their rows are not marked for synchronization any more.
-            wanted: Each student with a question that they get a note of now.
+            wanted: Each student with a question that they get a note of now, and its answer.
 
         Returns:
             0 if there are only one or two such questions, or if these notes stay, or are
             deleted, and their students do not get new ones for them. Then the user may only
             have deleted rows whose questions another student has, too, or a draft.
         """
-        replaced = [(key, comparable(question)) for key, question in in_rows]
-        content = replaced + [(key, comparable(question)) for key, question in others]
-        moved = self._with_other_ids({*content})
+        replaced = [(key, self.identity(*texts)) for key, *texts in in_rows]
+        notes = replaced + [(key, self.identity(*texts)) for key, *texts in others]
+        moved = self._with_other_ids({*notes})
         if len({question for _, question in moved}) < FEW_NOTES:
             return 0
-        students = _Students((who, comparable(question)) for who, question in wanted)
+        students = _Students((who, self.identity(*texts)) for who, *texts in wanted)
         is_affected = not moved.isdisjoint(replaced) or any(
             students.include(*note) for note in moved
         )
-        return sum(note in moved for note in content) if is_affected else 0
+        return sum(note in moved for note in notes) if is_affected else 0
+
+    def beside_their_rows(self, notes: Iterable[tuple[str, str, str]]) -> int:
+        """
+        Counts the notes that a row with another question asks for, given their ID, QUESTION
+        and ANSWER, although their own one is still in the spreadsheet, with the same ID.
+        Perhaps its row is not marked for synchronization any more, or is for another student
+        now, and the user has numbered those of the next unit of a course from 1 again.
+
+        Returns:
+            0 if there are only one or two such questions.
+        """
+        if not self.duplicate_ids:
+            return 0
+        rows = self.identities()
+        questions = [
+            question
+            for key, *texts in notes
+            if _is_in_row(rows, key, question := self.identity(*texts))
+        ]
+        return len(questions) if len({*questions}) >= FEW_NOTES else 0
 
     def _with_other_ids(self, notes: set[tuple[str, str]]) -> set[tuple[str, str]]:
         """
@@ -288,13 +346,15 @@ class RemoteDeck:
         If another note of the student still has the ID of the question, there were several
         rows with this one, and the user has removed one, or changed it.
         """
-        gone = {note for note in notes if not self._has_question(*note)}
-        questions = {question for _, question in gone} & (self.questions - {""})
+        rows = self.identities()
+        gone = {note for note in notes if not _is_in_row(rows, *note)}
+        present = {question for questions in rows.values() for question in questions}
+        questions = {question for _, question in gone} & (present - {""})
         still_there = _Students(
             (parts.student, question)
             for key, question in notes - gone
             if question in questions
-            for parts in split_key(key, self._questions)
+            for parts in split_key(key, rows)
         )
         return {
             note
@@ -323,7 +383,7 @@ class RemoteDeck:
             if self.may_be_key(key)
         }
         return {
-            (row_key, question): self._has_question(key, question)
+            (row_key, question): _is_in_row(self._questions, key, question)
             for (row_key, question), key in distinct.items()
         }
 
@@ -353,18 +413,6 @@ class RemoteDeck:
         """
         # Very old versions used the row id alone.
         return "_" in note_id or note_id in self._questions
-
-    def _has_question(self, key: str, question: str) -> bool:
-        """
-        Checks whether a row has the question of the note with this key.
-
-        Args:
-            question: As ``comparable`` returns it.
-        """
-        row_ids = (key, *(parts.row_id for parts in split_key(key, self._questions)))
-        return any(
-            question in self._questions.get(candidate, ()) for candidate in row_ids
-        )
 
     def get_statistics(self) -> dict[str, Any]:
         """Returns the metrics as a dictionary."""
