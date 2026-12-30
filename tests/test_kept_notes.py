@@ -6,6 +6,7 @@ from src import config_manager
 from src import templates_and_definitions as cols
 from src.note_type_marks import Marks
 from tests.conftest import FULL
+from tests.conftest import HEADERS
 from tests.conftest import counts
 from tests.test_backup_import import NoteType
 from tests.test_note_sync import deck_names
@@ -62,7 +63,7 @@ class TestKeptNotes:
         note = col.get_note(kept["Ana_2"].id)
         assert (note["QUESTION"], note["ANSWER"]) == ("old 2", "a")
         # Regression: nobody said that the one in the deck of the user stays behind.
-        warnings = ["another question or answer: Ana_2."]
+        warnings = ["another question, answer or concept: Ana_2."]
         warnings += [] if is_moved else ["no longer contain"]
         assert len(stats.warnings) == len(warnings)
         assert all(map(str.__contains__, stats.warnings, warnings))
@@ -122,7 +123,7 @@ class TestKeptNotes:
         stats = deck.sync(*rows, *self.ROWS)
 
         assert counts(stats) == {"created": 1, "unchanged": 17}
-        assert "another question or answer: Ana_2." in stats.warnings[0]
+        assert "another question, answer or concept: Ana_2." in stats.warnings[0]
         assert col.get_note(kept)["ANSWER"] == "a2"
         rows[1][2] = "a2"
         assert deck.sync(*rows, *self.ROWS).unchanged == 18
@@ -140,7 +141,7 @@ class TestKeptNotes:
         )
 
         assert counts(stats) == {"created": 1, "unchanged": 10}
-        assert "another question or answer: Ana_2." in stats.warnings[0]
+        assert "another question, answer or concept: Ana_2." in stats.warnings[0]
         assert col.get_note(kept["Ana_2"].id)["ANSWER"] == "a2"
 
     def test_some_rows_have_other_questions(self, col, deck):
@@ -155,7 +156,7 @@ class TestKeptNotes:
         stats = deck.sync(*self.ROWS, *rows)
 
         assert counts(stats) == {"created": 2, "unchanged": 17}
-        assert "another question or answer: Ana_1, Ana_2." in stats.warnings[0]
+        assert "another question, answer or concept: Ana_1, Ana_2." in stats.warnings[0]
         assert self.tagged(col) == ["Ana_1", "Ana_2"]
 
     @pytest.mark.parametrize("is_moved", [False, True])
@@ -183,7 +184,69 @@ class TestKeptNotes:
         updates = {"created": new} if new else {"updated": corrected}
         assert counts(stats) == updates | {"unchanged": 22 - corrected}
         assert len(self.tagged(col)) == new
-        assert ("another question or answer" in "".join(stats.warnings)) == bool(new)
+        assert (
+            "another question, answer or concept" in "".join(stats.warnings)
+        ) == bool(new)
+
+    @staticmethod
+    def statements(numbers, question="Definition?", answer="It is {}", topic=""):
+        """Makes rows with TOPIC and CONCEPT. They all have the same question."""
+        return [
+            [str(i), question, answer.format(i), "true", "Ana", topic, f"concept {i}"]
+            for i in numbers
+        ]
+
+    @pytest.mark.parametrize("is_moved", [False, True])
+    @pytest.mark.parametrize("back", [1, 4])
+    def test_a_new_row_about_another_concept(self, col, deck, is_moved, back):
+        """It has the ID of a deleted one, and the same question as those that are back."""
+        headers = (*HEADERS, "TOPIC", "CONCEPT")
+        rest = self.statements(range(20, 30), "Example {}?")
+        rows = self.statements(range(1, back + 2))
+        deck.sync(*rows, *rest, headers=headers)
+        notes = deck.notes()
+        key = f"Ana_{back + 1}"
+        theirs = [notes[f"Ana_{row[0]}"] for row in rows]
+        if is_moved:
+            cards = [note.cards()[0].id for note in theirs]
+            col.set_deck(cards, col.decks.id("Mine"))
+        else:
+            col.tags.bulk_add([note.id for note in theirs], cols.KEPT_TAG)
+        deck.sync(*rest, headers=headers)
+        rows[-1][2], rows[-1][-1] = "It is new", "another concept"
+
+        # Regression: because the others had their answers, it was taken for a corrected one.
+        # So the reviews of the kept note went on with another concept.
+        stats = deck.sync(*rows, *rest, headers=headers)
+
+        assert counts(stats) == {"created": 1, "unchanged": 10 + back}
+        assert f"another question, answer or concept: {key}." in stats.warnings[0]
+        note = col.get_note(notes[key].id)
+        assert (note["ANSWER"], note["CONCEPT"]) == (
+            f"It is {back + 1}",
+            f"concept {back + 1}",
+        )
+        assert self.tagged(col) == [key]
+
+    @pytest.mark.parametrize("change", ["topic", "answers"])
+    def test_what_the_user_has_added_since(self, col, deck, change):
+        """Only the concept tells these rows apart, because few have other answers."""
+        headers = (*HEADERS, "TOPIC", "CONCEPT")
+        rest = self.statements(range(20, 30), "Example {}?")
+        rows = self.statements(range(1, 11), "True or false?", "true")
+        deck.sync(*rows, *rest, headers=headers)
+        deck.sync(*rest, headers=headers)
+        assert len(self.tagged(col)) == 10
+        for row in rows:
+            row[2] = "false" if change == "answers" else row[2]
+            row[5] = "Exam" if change == "topic" else row[5]
+
+        # Regression: with another topic, or if most answers were corrected, all rows got
+        # new notes, and the user was told that these questions are others.
+        stats = deck.sync(*rows, *rest, headers=headers)
+
+        assert counts(stats) == {"updated": 10, "unchanged": 10}
+        assert not stats.warnings and not self.tagged(col)
 
     def test_two_spreadsheets_have_their_note_type(self, deck, kept, connect):
         """Version 3.0.3 may have registered it for both. But they are in this deck."""
@@ -194,7 +257,7 @@ class TestKeptNotes:
         stats = deck.sync(*self.ROWS, ["2", "new", "b", "true", "Ana"])
 
         assert counts(stats) == {"created": 1, "unchanged": 10}
-        assert "another question or answer: Ana_2." in stats.warnings[0]
+        assert "another question, answer or concept: Ana_2." in stats.warnings[0]
 
     @pytest.mark.parametrize("other", ["Bia", "ANA"])
     @pytest.mark.parametrize("is_first", [True, False])
@@ -227,6 +290,25 @@ class TestKeptNotes:
         config_manager.update_deck_sync_status(deck.url)
         [warning] = deck.sync(*self.ROWS, *rows).warnings
         assert "They were kept" in warning
+
+    @pytest.mark.parametrize(
+        ("concept", "is_told"), [("heart", True), ("", True), ("Virus", False)]
+    )
+    def test_a_row_with_another_id(self, col, deck, kept, study, concept, is_told):
+        """It may ask the same as a kept one, and have the same answer, but be another card."""
+        study(kept["Ana_1"])
+        note = col.get_note(kept["Ana_1"].id)
+        note["CONCEPT"] = "Heart"
+        col.update_note(note)
+
+        stats = deck.sync(
+            *([*row, ""] for row in self.ROWS),
+            ["101", "old 1", "a", "true", "Ana", concept],
+            headers=(*HEADERS, "CONCEPT"),
+        )
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        assert ("that you kept (Ana_1) are in the" in stats.warnings[0]) == is_told
 
     def test_their_rows_are_back_twice(self, deck, kept, study):
         """The note goes on with the row that has its ID, so it is not left behind."""
@@ -307,7 +389,9 @@ class TestKeptNotes:
         stats = deck.sync(*self.ROWS, ["1", "new", "b", "true", "Ana"])
 
         assert counts(stats) == {"created": 1, "unchanged": 10}
-        assert "another question or answer: Ana_1. They may" in stats.warnings[0]
+        assert (
+            "another question, answer or concept: Ana_1. They may" in stats.warnings[0]
+        )
         moved.load()
         assert (moved["QUESTION"], moved["ANSWER"]) == ("old", "a")
         assert [card.reps for card in moved.cards()] == [7]
@@ -459,7 +543,7 @@ class TestKeptNotesOfAnotherTab:
         # Regression: nobody said that its reviews stay behind.
         [warning] = stats.warnings
         assert "1 note(s) in Anki have the 'ID' of a row, but another" in warning
-        assert "question or answer: Ana_3. They may" in warning
+        assert "question, answer or concept: Ana_3. They may" in warning
         note = col.get_note(kept["Ana_3"].id)
         assert (note["QUESTION"], note.mid) == ("other", kept["Ana_3"].mid)
         assert note.has_tag(cols.KEPT_TAG)

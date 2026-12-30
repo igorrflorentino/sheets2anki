@@ -1491,7 +1491,7 @@ class TestOldInstallations:
         stats = deck.sync(*rows)
 
         assert counts(stats) == {"updated": 1, "created": 1}
-        assert "another question or answer: Ana_2." in stats.warnings[0]
+        assert "another question, answer or concept: Ana_2." in stats.warnings[0]
 
     @pytest.mark.parametrize("studied", ["original", "copy"])
     def test_copies_of_a_note(self, col, deck, study, studied):

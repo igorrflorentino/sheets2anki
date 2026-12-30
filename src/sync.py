@@ -104,9 +104,11 @@ _REPLACEMENTS = {
         "other questions, or gets lost.",
         "The ID tells which note belongs to a row, so it always has to stay with its "
         "question. A new row needs an ID that no row had before, wherever you insert it."
-        "\n\nIf the rows were numbered again, or are copies of the former ones, or the "
-        "column got another number format, keep the notes. Give the rows their former IDs, "
-        "for example with the version history in Google Sheets, and synchronize again.\n\n"
+        "\n\nIf the rows were numbered again, or the column got another number format, keep "
+        "the notes. Give the rows their former IDs, for example with the version history in "
+        "Google Sheets, and synchronize again.\n\n"
+        "If they are copies, keep the notes, too, and use the former rows again instead. If "
+        "several students share a row, write all their names into its 'STUDENTS' cell.\n\n"
         + _ANOTHER_TAB.format("keep the notes, too"),
         "SYNCHRONIZE ANYWAY",
         "KEEP NOTES",

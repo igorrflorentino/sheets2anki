@@ -366,10 +366,19 @@ history:
     does, the user has replaced the rows, and is only asked before the old notes are deleted.
 
   Several rows may have the same question, such as "Definition?" for each concept. Then the
-  answers tell them apart, and if these are the same, too, everything else in the rows
-  (`row_identity.Identities`): in the first three cases, and when the sync looks for the note
-  of a row. But whose a whole deck is, and whether another tab is the first one now, only the
-  questions tell: the user may have changed all answers.
+  answers tell them apart, then what they are about (the concept, or else the subtopic or the
+  topic), and then everything else in the rows (`row_identity.Identities`): in the first three
+  cases, and when the sync looks for the note of a row. The student may only have one row with
+  such a question at a time. So one that asks the same about something else, with another
+  answer, is another card, too. An answer that several rows have, such as "yes", is no proof
+  that it is the same one. But whose a whole deck is, and whether another tab is the first one
+  now, only the questions tell: the user may have changed all answers.
+
+  The user may also have corrected some rows, and kept their former versions as drafts, or for
+  another student. So if a row has another question now, but still the answer, or the other
+  way round, and this tells it from the other rows of the student, it still counts as the one
+  of its note. But if there are more such notes than those that still fit their rows, these
+  may be other cards, such as the same words in another language.
 
   Each student only has the rows with their name. The others may have rows of their own with
   the same questions, and some rows may be drafts. So these only tell something if the student
@@ -392,11 +401,11 @@ history:
 - **The notes that the user kept get the tag `sheets2anki::kept`** (`KEPT_TAG`). It is in the
   collection, so other computers ask before they delete them, too, and so does this one if its
   settings are lost. New rows often get the number of a deleted one. So a row that has the ID
-  of such a note, but another question, gets a note of its own. If the row is back with the
-  same question, the note goes on, and loses the tag. If several rows have this question, at
-  least half of these notes must have the answers in their rows, too. Notes that the user had
-  moved to another deck before their row was deleted get the tag, too, although nobody asked
-  about them.
+  of such a note, but another question, or the same one about another concept, gets a note of
+  its own. If the row is back with the same question, the note goes on, and loses the tag. If
+  several rows have this question, and none of them tells what it is about, at least half of
+  these notes must have the answers in their rows, too. Notes that the user had moved to
+  another deck before their row was deleted get the tag, too, although nobody asked about them.
 - **The rows of kept notes may be in another tab now.** If the user connects that one instead
   (only one of a spreadsheet can be connected at a time), and it gets a deck of its own, the
   notes go on there with their review history (`NoteSync._kept_in_other_tabs()`). They get the

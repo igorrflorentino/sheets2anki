@@ -521,8 +521,9 @@ class NoteSync:
 
         They stay as they are, wherever they are, and the row gets a note of its own. But if
         the row is back with the question of such a note, it goes on with it. If several rows
-        have the same question, at least half of these notes must have the answers of their
-        rows, too. The user may have corrected the others.
+        have the same question, but not about the same, only the answer tells which one is
+        back. The user may have corrected some, but at least half of these notes must have the
+        answers of their rows.
         """
         beside: set[int] = set()
         others: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -530,13 +531,15 @@ class NoteSync:
         for note in map(self.col.get_note, self._tagged):
             if (key := self._key_of(note)) not in wanted:
                 continue
-            row, question = wanted[key], _content_of(note).question
-            if question != row.content.question:
+            row, content = wanted[key], _content_of(note)
+            if content.question != row.content.question:
                 beside.add(note.id)
             elif self._is_its_row(row, note):
-                same[row.student, question] += 1
+                same[row.student, content.question] += 1
+            elif content.is_about_something_else(row.content):
+                beside.add(note.id)
             else:
-                others[row.student, question].append(note.id)
+                others[row.student, content.question].append(note.id)
         for group, note_ids in others.items():
             if same[group] < len(note_ids):
                 beside.update(note_ids)
@@ -709,10 +712,10 @@ class NoteSync:
         if left_alone := left_alone - found.keys():
             self._remarks.append(
                 f"{len(left_alone)} note(s) in Anki have the '{cols.identifier}' of a "
-                f"row, but another question or answer: {_listed(left_alone)}. They may "
-                f"come from another spreadsheet, or you kept them, so they stay as they "
-                f"are, and the rows get notes of their own. Delete the old ones in the "
-                f"Browser if you do not need them."
+                f"row, but another question, answer or concept: {_listed(left_alone)}. "
+                f"They may come from another spreadsheet, or you kept them, so they stay "
+                f"as they are, and the rows get notes of their own. Delete the old ones in "
+                f"the Browser if you do not need them."
             )
 
         copies = [key for key in wanted if len(found.get(key, ())) > 1]
@@ -794,6 +797,7 @@ class NoteSync:
                 for row in rows.get(self._identities.of(content), ())
                 # Without the ID, the answer has to tell, too, that it is the same row.
                 if (row.key == key or row.content.answer == content.answer)
+                and not row.content.is_about_something_else(content)
                 and row.is_like(parts)
             ]
             if present and _reviews_of(note) > min(present):
@@ -862,17 +866,14 @@ class NoteSync:
         for note in map(self.col.get_note, self._tagged):
             student, row_id_, _ = self._parts_of(self._key_of(note), note)
             kept[student].append((row_id_, _content_of(note)))
-        return Identities([*rows.values(), *kept.values()])
+        return Identities(rows.values(), kept.values())
 
     def _is_its_row(self, wanted: WantedNote, note: Any) -> bool:
         """
         Checks whether the row that has the ID of a note also has its question. If another one
         with the same ID has it, that only tells where the note comes from.
         """
-        identities = self._identities
-        return identities.of(_content_of(note)) in identities.of_notes_for(
-            wanted.content
-        )
+        return self._identities.is_of(_content_of(note), wanted.content)
 
     def _may_be_of(self, wanted: WantedNote, note: Any) -> bool:
         """
@@ -1193,7 +1194,7 @@ class NoteSync:
         notes = (
             (_entry(wanted[key].parts, note), wanted[key].row) for key, note in in_rows
         )
-        return beside_their_rows(self._identities, self._rows, notes)
+        return beside_their_rows(self._rows, notes)
 
     def _has_other_rows(
         self,

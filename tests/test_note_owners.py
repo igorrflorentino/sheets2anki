@@ -555,7 +555,7 @@ class TestSpreadsheetsWithTheSameTitle:
         assert counts(stats) == {"updated": 1, "created": 2}
         assert col.get_note(note.id).mid != old_type
         (warning,) = stats.warnings
-        assert "another question or answer: Ana_0, Ana_2." in warning
+        assert "another question, answer or concept: Ana_0, Ana_2." in warning
 
 
 class TestTheDeckOfLastYear:
@@ -730,7 +730,7 @@ class TestTheDeckOfLastYear:
         assert counts(stats) == {"unchanged": len(rows), "created": 1}
         assert this_year.notes()["Ana_4"]["QUESTION"] == "new 4"
         (warning,) = stats.warnings
-        assert "another question or answer: Ana_4." in warning
+        assert "another question, answer or concept: Ana_4." in warning
 
     def test_a_deck_with_few_notes(self, col, this_year, unchanged):
         """That none of them has a counterpart proves nothing."""
@@ -810,7 +810,7 @@ class TestTheDeckOfLastYear:
         stats = this_year.sync(*self.NEW, new)
 
         assert counts(stats) == {"unchanged": 3, "created": 1}
-        assert "another question or answer: Ana_5." in stats.warnings[0]
+        assert "another question, answer or concept: Ana_5." in stats.warnings[0]
         students("Bia", auto_remove_disabled_students=True)
         assert remove_student_data(col, {"Ana"}) == {"Ana": 4}
         assert this_year.notes().keys() == {"Ana_5"}
@@ -855,7 +855,7 @@ class TestTheDeckOfLastYear:
 
         assert counts(stats) == {"unchanged": 2, "updated": 1, "created": 1}
         assert col.get_note(moved.id)["QUESTION"] == "corrected"
-        assert "another question or answer: Ana_4." in stats.warnings[0]
+        assert "another question, answer or concept: Ana_4." in stats.warnings[0]
 
     def test_the_deck_of_this_year_was_emptied(self, col, this_year, unchanged):
         col.remove_notes([note.id for note in this_year.notes().values()])
@@ -1135,7 +1135,7 @@ class TestForeignNotes:
         stats = deck.sync(*rows)
 
         assert counts(stats) == {"unchanged": 4, "updated": 1, "created": 1}
-        assert "another question or answer: Ana_6" in stats.warnings[0]
+        assert "another question, answer or concept: Ana_6" in stats.warnings[0]
         assert config_manager.foreign_notes(deck.info) == {*others}
         assert counts(deck.sync(*rows)) == {"unchanged": 6}
 
@@ -1400,7 +1400,9 @@ class TestNoteTypesOfVersion303:
         assert counts(stats) == {"updated": 3, "created": 1}
         assert first.notes()["Ana - Silva_1"].cards()[0].id == before.id
         assert col.get_card(before.id).ivl == 30
-        assert "another question or answer: Ana - Silva_2." in stats.warnings[0]
+        assert (
+            "another question, answer or concept: Ana - Silva_2." in stats.warnings[0]
+        )
         stats = first.sync(*rows)
         assert counts(stats) == {"unchanged": 4}
         assert not stats.warnings
@@ -1541,7 +1543,7 @@ class TestSeveralDecks:
         stats = first.sync(*rows)
 
         assert counts(stats) == {"unchanged": 5, "created": 2}
-        assert "another question or answer: Ana_6" in stats.warnings[0]
+        assert "another question, answer or concept: Ana_6" in stats.warnings[0]
         assert [col.get_note(note.id)["QUESTION"] for note in moved] == [
             f"second {n}" for n in range(6, 6 + count)
         ]
