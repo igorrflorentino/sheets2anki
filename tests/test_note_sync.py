@@ -1061,6 +1061,32 @@ class TestAmbiguousKeys:
         [detail] = stats.deletion_details
         assert (detail["student"], detail["note_id"]) == ("Ana_B", "1")
 
+    def test_only_the_id_tells_the_student(self, col, deck, students):
+        """The settings know the name with other capital letters than the notes have."""
+        students("Ana")
+        deck.sync(["1", "q 1", "a", "true", "Ana"], ["2", "q 2", "a", "true", "Ana"])
+        without_marks(col)
+        note_type = deck.notes()["Ana_1"].note_type()
+        note_type["name"] = "Sheets2Anki - Mine"
+        col.models.update_dict(note_type)
+        config_manager.update_deck_info(
+            "SHEET1", note_types={str(note_type["id"]): note_type["name"]}
+        )
+        meta = config_manager.get_meta()
+        meta["students"] |= {
+            "enabled_students": ["ANA"],
+            "available_students": ["ANA"],
+            "sync_history": {},
+        }
+        config_manager.save_meta(meta)
+
+        stats = deck.sync(
+            ["3", "q 3", "a", "true", "ANA"], confirm_deletion=lambda *_: True
+        )
+
+        gone = {(d["student"], d["note_id"]) for d in stats.deletion_details}
+        assert gone == {("Ana", "1"), ("Ana", "2")}
+
     def test_a_switched_off_row_wins_over_an_active_one(self, deck, students):
         students("Ana", "Ana_B")
         deck.sync(["1", "q", "a", "true", "Ana_B"])
