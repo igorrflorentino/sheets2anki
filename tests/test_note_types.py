@@ -236,6 +236,21 @@ class TestDeckNoteTypes:
         types = self.types(col, deck)
         assert types.get("Ana", "Basic", of_another["id"])["id"] == first["id"]
 
+    def test_an_added_card_type_with_the_name_of_ours(self, col, connect, of_another):
+        """Then the one of the add-on has another name. That of new notes is not the same."""
+        changed = NoteType(col, of_another["id"])
+        changed.rename_card_type("Card 1", "Study")
+        changed.rename_card_type("Mine", "Card 1")
+        types = self.types(col, connect())
+        for_new_notes = types.get("Ana", "Basic")
+        assert self.card_types(for_new_notes) == ["Card 1"]
+
+        # Regression: the notes got this one, and lost the cards of a card type.
+        created = types.get("Ana", "Basic", of_another["id"])
+
+        assert created["id"] != for_new_notes["id"]
+        assert self.card_types(created) == ["Study", "Card 1"]
+
     def test_an_added_card_type_and_another_kind(self, col, connect, of_another):
         """A note type for clozes cannot have others."""
         types = self.types(col, connect())
@@ -501,6 +516,52 @@ class TestDeckNoteTypes:
 
 
 @pytest.mark.integration
+class TestMatchingCardTypes:
+    @pytest.mark.parametrize(
+        ("old", "new", "expected"),
+        [
+            ("OURS", "OURS", [0]),
+            ("OURS Mine", "Mine OURS", [1, 0]),
+            ("OURS", "Mine OURS", [-1, 0]),
+            ("OURS Mine", "Another Mine OURS", [-1, 1, 0]),
+            # The user has replaced ours in one of them. Its cards do not get lost.
+            ("Mine OURS", "First Mine", [1, 0]),
+            ("First Mine", "OURS Mine", [0, 1]),
+            ("OURS Mine", "OURS", [0]),
+            ("OURS First Second", "OURS Third Fourth", [0, 1, 2]),
+        ],
+    )
+    @pytest.mark.parametrize("ours", [("Card 1", "Card 1"), ("Card 1", "Study")])
+    def test_which_cards_go_on(self, old, new, expected, ours):
+        """Whatever the user calls the card type of the add-on, the cards go together."""
+        template = cols.create_card_template(is_cloze=False, is_reverse=False)
+
+        def note_type(names, name_of_ours):
+            card_types = [
+                (
+                    {"name": name_of_ours, **template}
+                    if name == "OURS"
+                    else {"name": name, "qfmt": "{{ANSWER}}", "afmt": ""}
+                )
+                for name in names.split()
+            ]
+            return {"tmpls": card_types}
+
+        for names in (ours, ours[::-1]):
+            before, after = map(note_type, (old, new), names)
+            found = note_types.matching_card_types(before, after, "Basic")
+            assert found == expected
+
+    def test_a_card_type_of_the_user_has_the_name_of_ours(self):
+        template = cols.create_card_template(is_cloze=False, is_reverse=False)
+        mine = {"qfmt": "{{ANSWER}}", "afmt": ""}
+        old = {"tmpls": [{"name": "Study", **template}, {"name": "Card 1", **mine}]}
+        new = {"tmpls": [{"name": "Card 1", **mine}, {"name": "Front", **template}]}
+
+        assert note_types.matching_card_types(old, new, "Basic") == [1, 0]
+        assert note_types.matching_card_types(new, old, "Basic") == [1, 0]
+
+
 class TestRenaming:
     def test_types_follow_the_deck(self, col, connect, students):
         students("Ana")

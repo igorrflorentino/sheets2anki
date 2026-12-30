@@ -58,6 +58,7 @@ from .naming import split_key
 from .note_types import DeckNoteTypes
 from .note_types import add_fields_of
 from .note_types import known_students
+from .note_types import matching_card_types
 from .note_types import restored_notes
 from .remote_deck import FEW_NOTES
 from .remote_deck import RemoteDeck
@@ -1277,6 +1278,10 @@ class NoteSync:
         request.new_fields[:] = [
             positions.get(field["name"].casefold(), -1) for field in new_type["flds"]
         ]
+        if not request.is_cloze:
+            request.new_templates[:] = matching_card_types(
+                note.note_type(), new_type, wanted.kind
+            )
         self.col.models.change_notetype_of_notes(request)
 
         note = self.col.get_note(note.id)

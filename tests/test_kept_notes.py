@@ -371,21 +371,41 @@ class TestKeptNotesOfAnotherTab:
         assert counts(stats) == {"created": len(others), "updated": 4 - len(others)}
         assert len(stats.warnings) == is_same
 
-    def test_a_card_type_of_the_user(self, col, deck, kept):
-        """The note type of the other tab does not have it, but they keep their cards."""
+    @pytest.mark.parametrize("names", [("Card 1", "Mine"), ("Study", "Card 1")])
+    @pytest.mark.parametrize("has_it", [False, True])
+    def test_a_card_type_of_the_user(self, col, deck, kept, names, has_it):
+        """
+        They keep their cards, whether or not the note type of the other tab has one with this
+        name, too. The user may also have renamed the card type of the add-on.
+        """
         new = ["9", "new", "a", "true", "Ana"]
         assert deck.sync(new).created == 1
-        NoteType(col, kept["Ana_3"].mid).add_card_type("Mine")
-        before = {key: note.card_ids() for key, note in kept.items()}
+        changed = NoteType(col, kept["Ana_3"].mid)
+        changed.rename_card_type("Card 1", names[0])
+        changed.add_card_type(names[1])
+        if has_it:
+            there = NoteType(col, deck.notes()["Ana_9"].mid)
+            there.rename_card_type("Card 1", "Front")
+            for name in (names[1], "Another"):
+                there.add_card_type(name)
+                there.move_card_type_to_the_front(name)
+        before = {
+            key: {card.id: card.question() for card in note.cards()}
+            for key, note in kept.items()
+        }
         assert sorted(map(len, before.values())) == [1, 2, 2, 2]
 
         stats = deck.sync(*self.ROWS, new, headers=FULL)
 
         # Regression: they stayed behind, and the rows got new notes.
         assert counts(stats) == {"updated": 4, "unchanged": 1}
-        notes = {key: col.get_note(note.id) for key, note in kept.items()}
-        assert {key: note.card_ids() for key, note in notes.items()} == before
-        assert all(note.mid != kept[key].mid for key, note in notes.items())
+        for key, cards in before.items():
+            note = col.get_note(kept[key].id)
+            assert note.mid != kept[key].mid
+            # Regression: Anki went by the names only.
+            assert {i: col.get_card(i).question() for i in cards} == cards
+            has_another = has_it and kept[key].mid == changed.id
+            assert len(note.cards()) == len(cards) + has_another
         assert counts(deck.sync(*self.ROWS, new, headers=FULL)) == {"unchanged": 5}
 
     def test_notes_that_still_have_a_row(self, connect, web, remote_deck, students):

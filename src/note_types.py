@@ -464,16 +464,16 @@ class DeckNoteTypes:
 
     def _find(self, owner: Owner, card_types: set[str]) -> int | None:
         """
-        Returns a note type for a student and kind that has these card types, or None. That
-        for new notes comes first.
+        Returns a note type for a student and kind to which the user has added these card
+        types, too, or None. That for new notes comes first.
         """
         best = self._ids.get(owner)
         if best is None or not card_types:
             return best
         ours = [i for i in self.owners if self.owners[i] == owner]
         for note_type_id in sorted(ours, key=lambda i: i != best):
-            note_type = self._col.models.get(note_type_id) or {"tmpls": ()}
-            if card_types <= {card_type["name"] for card_type in note_type["tmpls"]}:
+            note_type = self._col.models.get(note_type_id)
+            if card_types <= _names_of_added_card_types(note_type, owner[1]):
                 return note_type_id
         return None
 
@@ -537,6 +537,28 @@ def add_fields_of(col: Any, note: Any, note_type: dict[str, Any]) -> dict[str, A
     col.models.update_dict(changed)
     stored: dict[str, Any] = col.models.get(note_type["id"])
     return stored
+
+
+def matching_card_types(
+    old: dict[str, Any], new: dict[str, Any], kind: str
+) -> list[int]:
+    """
+    Returns for each card type of a note type the number of the one in another note type whose
+    cards it gets, or -1.
+
+    Anki only compares the names. But the user may have renamed the card type of the add-on,
+    and given its name to one of their own.
+    """
+
+    def names(note_type: dict[str, Any]) -> list[str]:
+        added = added_card_types(note_type, kind)
+        return [added.get(number, "") for number in range(len(note_type["tmpls"]))]
+
+    before = names(old)
+    found = [before.index(name) if name in before else -1 for name in names(new)]
+    # Like in Anki, the others go together in their order: their cards would be deleted.
+    others = [number for number in range(len(before)) if number not in found]
+    return [others.pop(0) if number < 0 and others else number for number in found]
 
 
 def rename_deck_in_note_types(col: Any, url: str, old: str, new: str) -> int:
