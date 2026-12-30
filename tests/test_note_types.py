@@ -262,6 +262,26 @@ class TestDeckNoteTypes:
         assert fields == {*cols.NOTE_FIELDS, "My notes"}
         assert self.card_types(created) == ["Card 1", "Mine"]
 
+    def test_a_marked_type_comes_before_one_with_more_notes_elsewhere(
+        self, col, connect, add_notes
+    ):
+        """
+        The user may have moved the notes of another unit of a course, which a restore has
+        brought back. Those in the deck come first in any case.
+        """
+        deck = connect()
+        name = naming.note_type_name(DECK, "Ana", "Basic")
+        marked, restored = (
+            note_types.create_model(col, name, "Basic")["id"] for _ in range(2)
+        )
+        cm.register_note_types(deck.url, {marked: name, restored: name})
+        put_mark(col, marked, f"{deck.key}#", "Ana", "Basic")
+        add_notes(restored, 3)
+        assert self.types(col, deck).get("Ana", "Basic")["id"] == marked
+
+        add_notes(restored, 1, col.decks.id("Sheets2Anki::Biology::Ana"))
+        assert self.types(col, deck).get("Ana", "Basic")["id"] == restored
+
     def test_a_registered_type_without_notes_gives_way(
         self, col, connect, students, add_notes
     ):

@@ -141,7 +141,8 @@ class TestKeptNotes:
         stats = deck.sync(*rows)
 
         assert counts(stats) == {"created": 1, "unchanged": 4}
-        assert not stats.warnings
+        [warning] = stats.warnings
+        assert "1 note(s) were created, although another deck has one" in warning
 
     @pytest.mark.parametrize("name", ["Sheets2Anki::Biology::Difficult", "Last year"])
     def test_their_rows_are_back(self, col, deck, kept, name):

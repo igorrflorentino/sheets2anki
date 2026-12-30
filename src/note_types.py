@@ -29,6 +29,7 @@ from .config_manager import get_meta
 from .config_manager import get_remote_decks
 from .config_manager import register_note_types
 from .config_manager import save_meta
+from .config_manager import spreadsheet_of
 from .config_manager import tab_in_use
 from .config_manager import unique_names
 from .config_manager import update_deck_info
@@ -116,6 +117,16 @@ def note_types_of_other_decks(deck_key: str) -> set[int]:
         int(note_type_id)
         for key, info in get_known_decks().items()
         if key != deck_key
+        for note_type_id in info["note_types"]
+    }
+
+
+def _note_types_of_all_tabs(deck_key: str) -> set[int]:
+    """Returns the note types registered for any tab of a spreadsheet, connected or not."""
+    return {
+        int(note_type_id)
+        for key, info in get_known_decks().items()
+        if spreadsheet_of(key) == spreadsheet_of(deck_key)
         for note_type_id in info["note_types"]
     }
 
@@ -262,6 +273,15 @@ class DeckNoteTypes:
         return self._foreign - self.registered
 
     @property
+    def certainly_foreign(self) -> set[int]:
+        """
+        Those of them that are not for this tab. Another link may lead to the same one, as
+        far as the settings know, if one of both links does not name the tab.
+        """
+        own = _note_types_of_all_tabs(self._deck_key)
+        return self.marked_for_others | (self.foreign - own)
+
+    @property
     def of_other_tabs(self) -> set[int]:
         """Note types that are marked for other tabs of this spreadsheet."""
         return self._of_all_tabs.keys() - self.registered
@@ -336,11 +356,11 @@ class DeckNoteTypes:
         Lets new notes get a note type.
 
         If there are several for the same student and kind, that is the one with most notes
-        in the deck. The others keep their notes.
+        in the deck, or else one that is marked for this tab. The others keep their notes.
         """
 
-        def count(i: int) -> tuple[int, int]:
-            return self._in_deck[i], self._anywhere[i]
+        def count(i: int) -> tuple[int, bool, int]:
+            return self._in_deck[i], i in self._marked, self._anywhere[i]
 
         current = self._ids.get(owner)
         if current is None or count(note_type_id) > count(current):

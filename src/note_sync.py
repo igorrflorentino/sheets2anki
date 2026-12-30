@@ -85,6 +85,7 @@ ID_TAKEN = "id_taken"  # Another row leads to the same ID.
 # ``NoteSync._may_replace``). ``{}`` is the number of notes.
 OTHER_IDS = "the questions of {} notes have other IDs in the spreadsheet now"
 OTHER_QUESTIONS = "almost all questions in the spreadsheet are others now"
+OTHER_NOTES = "the spreadsheet has the questions of {} notes in other decks now"
 OTHER_ROWS = "the spreadsheet has almost none of the {} notes any more"
 
 _STUDENT_SETTINGS = "Tools → Sheets2Anki → Configure Students Globally"
@@ -92,7 +93,7 @@ _STUDENT_SETTINGS = "Tools → Sheets2Anki → Configure Students Globally"
 # Gets the name of the deck, the number of notes to delete and of those in the deck, and
 # the disabled students some of them belong to.
 ConfirmDeletion = Callable[[str, int, int, list[str]], bool]
-# Gets the name of the deck, the number of notes, and one of the three reasons above.
+# Gets the name of the deck, the number of notes, and one of the reasons above.
 ConfirmReplacement = Callable[[str, int, str], bool]
 Progress = Callable[[int, int], None]
 # By the student their note type is registered for: the ids of notes, and the key of each
@@ -266,6 +267,8 @@ class NoteSync:
         self._of_other_tabs: set[int] = set()  # see ``_kept_in_other_tabs``
         # The new note that one of these takes the place of (see ``_go_on_with_kept``)
         self._instead_of: dict[int, int] = {}
+        # Notes of which only the question tells that they come from this spreadsheet
+        self._by_question: set[int] = set()
         # Warnings about notes that do not matter if the user refuses the synchronization
         self._remarks: list[str] = []
         self._subdeck_ids: dict[str, int] = {}
@@ -454,6 +457,10 @@ class NoteSync:
         Checks whether notes that belong together come from this spreadsheet: all of them,
         if there are only a few, or else most. Some rows may have been corrected since.
         """
+        if (latest := note_ids - self._tagged) and latest != note_ids:
+            # The rows of the others were gone, so first these tell.
+            if self._have_our_questions(latest):
+                return True
         if len(note_ids) >= FEW_NOTES:
             return self._is_source_of(note_ids)
         return all(self._is_source_of([note_id]) for note_id in note_ids)
@@ -476,6 +483,7 @@ class NoteSync:
         for notes in map(self._without_other_unit, groups.values()):
             if self._have_our_questions(notes):
                 self.note_types.settle(*notes)
+                self._by_question |= notes
 
     def _without_other_unit(self, note_ids: set[int]) -> set[int]:
         """
@@ -540,7 +548,7 @@ class NoteSync:
                 and self._have_our_questions(notes)
                 and not self._have_counterparts(notes)
             )
-        if self._is_source_of(here):
+        if self._is_source_of(here) or self._is_source_of(here - self._tagged):
             return True
         if 2 * len(here) < len(notes) or not self._may_be_corrected(note_type_id, here):
             return False
@@ -662,8 +670,9 @@ class NoteSync:
         are_ours = self._have_our_questions(bare)
         left_alone |= self._add_missing_notes(found, wanted, bare, are_ours)
         moved, doubtful = self._elsewhere(found, outdated, wanted)
-        left_alone |= self._add_missing_notes(found, wanted, moved, are_ours=True)
+        doubtful = self._without_better_ones(doubtful, moved)
         left_alone |= self._add_missing_notes(found, wanted, doubtful)
+        left_alone |= self._add_missing_notes(found, wanted, moved, are_ours=True)
         of_others |= self._of_other_tabs
         left_alone |= self._add_missing_notes(found, wanted, of_others)
         if left_alone := left_alone - found.keys():
@@ -770,7 +779,8 @@ class NoteSync:
 
         If two spreadsheets had the same title, and one was disconnected, version 3.0.3 gave
         the other one's new notes its deck and its note types. But such notes may also be
-        those of a copy of this spreadsheet that it forgot, so they do not go on here.
+        those of a copy of this spreadsheet that it forgot, so they do not go on here. Nor
+        do those of a deck that this tab may have under another link.
 
         Args:
             created: The keys of the new notes.
@@ -779,20 +789,24 @@ class NoteSync:
             return
         types = self.note_types
         all_types = anki_ops.add_on_note_type_ids(self.col)
-        others = self._anywhere_of_types(all_types - types.registered - types.foreign)
-        others |= self._restored & {*anki_ops.note_ids_of_types(self.col, all_types)}
+        certain = types.exclusive | types.certainly_foreign
+        others = self._anywhere_of_types(all_types - certain)
+        # Some of these may have been deleted since they were stored.
+        unclear = self._restored | types.unclear_notes
+        others |= unclear & {*anki_ops.note_ids_of_types(self.col, all_types)}
         copies = {
             key
-            for note_id in others
-            if (key := self._key_of(self.col.get_note(note_id))) in created
-            and self._is_source_of([note_id])
+            for note in map(self.col.get_note, others)
+            if (key := self._key_of(note)) in created
+            and self._is_source_of([note.id])
+            and not _homes_of(note) <= self._area | self._area_of_others
         }
         if copies:
             self.stats.warnings.append(
                 f"{len(copies)} note(s) were created, although another deck has one with "
                 f"the same '{cols.identifier}' and question: {_listed(copies)}. These may "
-                f"belong to another spreadsheet, so they stay as they are. Delete them in "
-                f"the Browser if you do not need them."
+                f"belong to another spreadsheet or tab, so they stay as they are. Delete "
+                f"them in the Browser if you do not need them."
             )
 
     def _may_be_of(self, wanted: WantedNote, note: Any) -> bool:
@@ -850,6 +864,8 @@ class NoteSync:
             if is_certain or self._is_source_of([note_id]):
                 found.setdefault(key, []).append(note)
                 self.note_types.settle(note_id)
+                if not is_certain:
+                    self._by_question.add(note_id)
             else:
                 left_alone.add(key)
         return left_alone
@@ -909,6 +925,17 @@ class NoteSync:
             if note.mid in restored and self._is_in_place(note)
         }
         return {note.id for note in elsewhere} - unclear - doubtful, doubtful
+
+    def _without_better_ones(self, doubtful: set[int], moved: set[int]) -> set[int]:
+        """
+        Returns those of the ``doubtful`` notes for whose rows none of those that the user has
+        ``moved`` has the question. A restore may have brought back the notes of another
+        unit of a course. If its rows are here again, these go on, not the others.
+        """
+        if not doubtful:
+            return doubtful
+        better = self._keys_of(i for i in moved if self._is_source_of([i]))
+        return {i for i in doubtful if self._key_of(self.col.get_note(i)) not in better}
 
     def _ours_among(self, notes: Mapping[int, int]) -> set[int]:
         """
@@ -996,6 +1023,21 @@ class NoteSync:
             ((note.student, note.question) for note in wanted.values()),
         )
 
+    def _witnesses(self, in_rows: list[KeyedNote]) -> list[KeyedNote]:
+        """
+        Returns those of the notes that a row asks for that tell whether the spreadsheet still
+        has the rows of the notes in this deck.
+
+        The others may come from other rows, for example those of an earlier unit of a course,
+        which are back now: the user has kept them when these were gone, or nothing but the
+        question tells that a note comes from this spreadsheet.
+        """
+        return [
+            (key, note)
+            for key, note in _without_kept(in_rows)
+            if note.mid in self._known_types and note.id not in self._by_question
+        ]
+
     def _with_other_questions(
         self, in_rows: list[KeyedNote], others: Iterable[Any]
     ) -> int:
@@ -1020,6 +1062,28 @@ class NoteSync:
             and self.remote.is_unrelated_to(questions, self._names_tab)
         )
         return len(questions) if is_other_tab else 0
+
+    def _of_other_notes(self, in_rows: list[KeyedNote]) -> int:
+        """
+        Counts the notes that would get the question of another note, which the user has moved
+        to a deck of their own. So the rows may be those of an earlier unit of a course: a
+        restored backup has brought back its notes, or the user has kept them.
+
+        Args:
+            in_rows: The notes that a row asks for.
+        """
+        changing = {key for key, note in in_rows if not self._is_source_of([note.id])}
+        if len(changing) < FEW_NOTES:
+            return 0
+        notes = self._anywhere_of_types(self.note_types.exclusive) - self._in_area
+        found = {
+            key
+            for note in map(self.col.get_note, notes)
+            if (key := self._key_of(note)) in changing
+            and self._is_source_of([note.id])
+            and not self._is_in_place(note)
+        }
+        return len(found) if len(found) >= FEW_NOTES else 0
 
     def _has_other_rows(
         self,
@@ -1057,7 +1121,8 @@ class NoteSync:
     ) -> tuple[int, str] | None:
         """
         Finds out whether many reviews would end up with other questions, or get lost (see
-        ``_renumbered``, ``_with_other_questions`` and ``_has_other_rows``).
+        ``_renumbered``, ``_of_other_notes``, ``_with_other_questions`` and
+        ``_has_other_rows``).
 
         Args:
             in_rows: The notes that a row asks for.
@@ -1068,11 +1133,14 @@ class NoteSync:
         """
         if count := self._renumbered(wanted, in_rows, outdated):
             return count, OTHER_IDS
-        count = self._with_other_questions(in_rows, doomed)
-        if not (count or self.remote.known(_keyed_questions(in_rows))):
+        if count := self._of_other_notes(in_rows):
+            return count, OTHER_NOTES
+        witnesses = self._witnesses(in_rows)
+        count = self._with_other_questions(witnesses, doomed)
+        if not (count or self.remote.known(_keyed_questions(witnesses))):
             # These may be outdated for long. So they only count if no other note tells that
             # this is still the same tab.
-            count = self._with_other_questions(in_rows, outdated)
+            count = self._with_other_questions(witnesses, outdated)
         if count:
             return count, OTHER_QUESTIONS
         if self._has_other_rows(in_rows, doomed, outdated):
@@ -1238,10 +1306,19 @@ class NoteSync:
         return self._subdeck_ids[name]
 
     @cached_property
+    def _spreadsheets(self) -> dict[int, str]:
+        """Those that the decks in Anki belong to, by the id of the deck."""
+        return {i: spreadsheet_of(tab) for i, tab in deck_owners(self.col).items()}
+
+    @cached_property
     def _area_of_all_tabs(self) -> set[int]:
         """The decks of this spreadsheet, also those of tabs that are not connected."""
-        owners = deck_owners(self.col)
-        return {i for i, tab in owners.items() if spreadsheet_of(tab) == self._deck_key}
+        return {i for i, key in self._spreadsheets.items() if key == self._deck_key}
+
+    @cached_property
+    def _area_of_others(self) -> set[int]:
+        """The decks of all other spreadsheets."""
+        return {i for i, key in self._spreadsheets.items() if key != self._deck_key}
 
     def _move_cards(self, note: Any, target: int) -> list[str]:
         """Moves cards to their subdeck, unless the user keeps them outside the area."""

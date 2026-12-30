@@ -852,10 +852,13 @@ class TestARestoredBackup:
         whose questions are there, whoever is the first.
         """
 
-        def check(publish_tab, order="AB", first=FIRST, second=SECOND):
+        def check(
+            publish_tab, order="AB", first=FIRST, second=SECOND, turns="one two one"
+        ):
             before = content()
             asked.clear()
-            for text, deck in (("one", first), ("two", second), ("one", first)):
+            for text in turns.split():
+                deck = {"one": first, "two": second}[text]
                 publish_tab(text)
                 for name in order:
                     use(name)
@@ -872,10 +875,14 @@ class TestARestoredBackup:
     @pytest.mark.parametrize("order", ["AB", "BA"])
     @pytest.mark.parametrize(("gid_a", "gid_b"), [(None, "0"), ("0", None)])
     @pytest.mark.parametrize("by_hand", [False, True])
+    @pytest.mark.parametrize("turns", ["one two one", "two one two"])
     def test_two_units_in_the_same_tab(
-        self, two_units, check_in_turns, order, gid_a, gid_b, by_hand
+        self, two_units, check_in_turns, order, gid_a, gid_b, by_hand, turns
     ):
-        check_in_turns(two_units(gid_a, gid_b, by_hand), order)
+        # Regression: with the rows of the second unit, computer B still went on with the
+        # restored notes. So it asked whether to replace their questions, although the other
+        # notes have these.
+        check_in_turns(two_units(gid_a, gid_b, by_hand), order, turns=turns)
 
     def test_one_unit_is_inside_of_the_other(self, col, two_units, check_in_turns):
         """The user has moved its deck there."""
@@ -895,6 +902,80 @@ class TestARestoredBackup:
         col.set_deck(col.find_cards('"QUESTION:two 1" or "QUESTION:two 2"'), deck_id)
 
         check_in_turns(publish_tab, order)
+
+    @pytest.mark.parametrize("name", ["A", "B"])
+    def test_the_user_has_moved_the_notes_of_both(
+        self, col, use, two_units, content, asked, name
+    ):
+        publish_tab = two_units(None, "0")
+        use(name)
+        sync()
+        col.set_deck(col.find_cards(""), col.decks.id("Mine"))
+        before = content()
+        asked.clear()
+
+        for text in ("one", "two", "one"):
+            publish_tab(text)
+            # Regression: on computer B, the notes of the second unit got the questions of
+            # the first one.
+            assert sync() == {"unchanged": 12}
+            assert content() == before
+        assert asked == []
+
+    @pytest.mark.parametrize("name", ["A", "B"])
+    def test_moved_notes_of_both_have_the_same_question(
+        self, col, use, two_units, content, publish, name
+    ):
+        """The present unit goes on with its own one."""
+        two_units(None, "0")
+        use(name)
+        sync()
+        col.set_deck(col.find_cards(""), col.decks.id("Mine"))
+        restored = col.get_note(*col.find_notes('"QUESTION:one 1"'))
+        restored["QUESTION"] = "two 1"
+        col.update_note(restored)
+        before = content()
+        corrected = {**rows("two"), 1: "two 1, corrected"}
+
+        for questions in (rows("two"), corrected):
+            for gid in (None, "0"):
+                publish("S1", questions, gid=gid)
+            sync()
+
+        changed = {i: text for i, text in content().items() if text != before[i]}
+        assert [*changed.values()] == [("Ana_1", "two 1, corrected", 7)]
+        assert restored.id not in changed
+
+    @pytest.mark.parametrize("name", ["A", "B", "C"])
+    def test_only_a_few_notes_of_a_unit_are_left(
+        self, col, use, add_deck, two_units, content, asked, name
+    ):
+        """
+        The user has moved them to a deck of their own, and deleted the others. Its rows are
+        back. That does not mean that the notes of the other unit have only been corrected.
+        Computer C only knows that one.
+        """
+        publish_tab = two_units(None, None)
+        use(name)
+        if name == "C":
+            add_deck(publish_tab("two")[None])
+        assert sync() == {"unchanged": 12}
+        gone = [("one", i) for i in range(1, 10)] + [("two", i) for i in range(10, 13)]
+        for text, number in gone:
+            col.remove_notes(col.find_notes(f'"QUESTION:{text} {number}"'))
+        col.set_deck(col.find_cards("QUESTION:one*"), col.decks.id("Mine"))
+        col.decks.remove([col.decks.id(FIRST)])
+        before = content()
+        assert len(before) == 12
+        asked.clear()
+        asked.reply = False
+
+        publish_tab("one")
+
+        # Regression: they got the questions of the other unit.
+        assert sync() == {}
+        assert [text.partition("\n")[0] for text in asked] == ["Replace Questions?"]
+        assert content() == before
 
     def test_the_other_computer_has_changed_the_deck(
         self, col, use, publish, add_deck, delete_deck, path

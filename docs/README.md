@@ -301,7 +301,10 @@ history:
   If the tab has the same rows as the one in front, but the notes have other questions, only
   the user knows whether it is the same tab, and the window tells them what to do
   (`decks.deck_with_other_questions()`). If there is no reply for one of the two tabs, only the
-  questions tell, and the window says so.
+  questions tell, and the window says so. If the rows of the former deck are back before the
+  first sync of the new one, the sync cannot tell either that it is the same tab. Then it
+  creates new notes, and says that another deck has the same ones
+  (`NoteSync._report_copies()`).
 - **All computers use the same tab.** One of them may go on with a copy of the tab, while the
   link on another one names none. If that one still used the first tab, it would delete the
   notes for new rows of the copy. So if the link here names no tab, a sync uses the one that the
@@ -316,8 +319,10 @@ history:
 - **A name is no proof.** A deck or note type with the right name that is neither registered
   nor marked is only taken over if its notes come from the spreadsheet: at least half of them
   must have an ID and a question that are in it (`RemoteDeck.is_source_of()`). This is judged
-  for each student. Notes that seem to come from another spreadsheet stay as they are, the
-  rows get notes of their own, and the user is told.
+  for each student. The notes that the user kept when their rows were gone (see below) only
+  tell what was in it before. So first the others are judged, and then all together. Notes that
+  seem to come from another spreadsheet stay as they are, the rows get notes of their own, and
+  the user is told.
 - **What version 3.0.3 registered is no proof, either.** After every sync, it registered the
   note types of all cards directly in the local deck. But the add-on only puts cards into
   subdecks, five levels below, so these are cards that the user moved there, maybe from the
@@ -333,13 +338,16 @@ history:
   a failed download.
 - **The review history belongs to the question.** So the add-on asks before that of many notes
   ends up with other ones, and if the answer is "no", nothing in the deck changes
-  (`NoteSync._may_replace()`). There are three cases:
+  (`NoteSync._may_replace()`). There are four cases:
   - At least 3 questions only have other IDs now (`RemoteDeck.renumbered()`): the user has
     numbered the rows again, for example after they inserted one in the middle. This includes
     rows that are not synchronized any more, or are for another student now. Their notes stay
     in Anki, but a new row that has their former ID would change them. If no row does that, and
     the student gets no new note for one of the questions, nobody is asked: then the user may
     only have deleted rows whose questions are also in a draft.
+  - At least 3 notes would get the question of another note that is in a deck of the user's own
+    (`NoteSync._of_other_notes()`). The rows may be those of an earlier unit of a course: the
+    user has kept its notes, or a restored backup has brought them back.
   - Of at least 10 questions, almost none is still there: fewer than a tenth, or only one,
     because all tabs may begin with the same example. And most rows that have a note have
     another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the first one
@@ -355,7 +363,8 @@ history:
   `sheets2anki::kept` (see below) never do. And if notes are where the add-on puts them, but in
   another deck, another computer may have made them for another tab, with note types of its
   own. So they do not vouch for the notes in this deck, unless it has some with these, too:
-  then the user has only moved a subdeck.
+  then the user has only moved a subdeck. Notes that are only known by their questions do not
+  vouch for the others either (`NoteSync._witnesses()`): they may be those of an earlier unit.
 - If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes and more
   than 2, the add-on asks first (`note_sync.is_mass_deletion()`). Those that the user moved to
   other decks do not count for this. After a "no", it asks before every deletion in this deck
@@ -559,7 +568,8 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
 - The restore cannot know which of two such decks is right. The backup may be from a computer
   that was ahead, or the user may put the former rows back. So the present one stays connected
   at first, but a sync goes on with the other one if more of the rows are from there, and fewer
-  than half of the present one's questions are left (`decks._go_on_with_fitting_deck()`).
+  than half of the present one's questions are left (`decks._go_on_with_fitting_deck()`), not
+  counting the notes that the user kept when their rows were gone.
   Nothing has to be asked, because the notes keep their questions, also if the user has moved
   one of these decks into the other one, or all cards to one of them. If the present one was
   deleted, or if the rows are in another tab or a copy of the spreadsheet, they lead to the

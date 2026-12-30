@@ -323,8 +323,10 @@ class TestSource:
         of_the_other = [(f"Ana_{200 + i}", f"other {i}") for i in range(20)]
 
         assert sheet.is_rather_source_of(of_the_other, iter(notes)) == expected
-        # If there is nothing in the present one, there is nothing to compare.
-        assert not sheet.is_rather_source_of(of_the_other, [("by hand", "x")])
+        # If nothing in the present one comes from a row, any row of the other one counts.
+        assert sheet.is_rather_source_of(of_the_other, [("by hand", "x")]) == (
+            others > 0
+        )
 
     @pytest.mark.parametrize(("count", "expected"), [(3, False), (4, True)])
     def test_whether_a_small_deck_is_another_tab(self, remote_deck, count, expected):

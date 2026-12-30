@@ -28,8 +28,9 @@ def ana(students):
     students("Ana")
 
 
-def rows(text, count=5):
-    return [(str(n), f"{text} {n}", "a", "true", "Ana") for n in range(count)]
+def rows(text, count=5, first=0):
+    numbers = range(first, first + count)
+    return [(str(n), f"{text} {n}", "a", "true", "Ana") for n in numbers]
 
 
 def deck_name(col, deck):
@@ -993,6 +994,51 @@ class TestNewComputer:
         after = {note_id: note[:2] for note_id, note in self.notes(col).items()}
         assert after == before
 
+    @pytest.mark.parametrize("name", ["Sheets2Anki::Biology", "Mine"])
+    @pytest.mark.parametrize("is_back", [False, True])
+    def test_most_notes_are_of_rows_that_were_gone(
+        self, col, use, forget_settings, name, is_back
+    ):
+        """
+        The user has kept them. So they do not tell whose the deck is, unless the rows are
+        back, and those of the others gone.
+        """
+        first, second = rows("first", 10, 50), rows("second")
+        deck = use("S1", None, first)
+        stats = deck.sync(*second, confirm_replacement=lambda *_: True)
+        assert counts(stats) == {"created": 5}
+        col.decks.rename(deck_id := deck.deck_id, name)
+        before = self.notes(col)
+        forget_settings()
+
+        # Regression: it got another deck, and all notes were made again.
+        deck = use("S1", None, first if is_back else second)
+
+        assert deck.deck_id == deck_id
+        # If the rows of the others are gone now, they may be, too.
+        after = self.notes(col)
+        assert after.items() <= before.items()
+        assert len(after) >= (10 if is_back else 15)
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    def test_a_copy_of_a_spreadsheet_without_its_former_rows(
+        self, col, use, forget_settings, order
+    ):
+        """The user has kept the notes of these rows, which the copy never had."""
+        contents = [rows("question", 10), rows("question", 8)]
+        first = use("S0", None, rows("old", 20, 50))
+        stats = first.sync(*contents[0], confirm_replacement=lambda *_: True)
+        assert counts(stats) == {"created": 10}
+        expected = [first.deck_id, use("S1", None, contents[1]).deck_id]
+        before = self.notes(col)
+        forget_settings()
+
+        # Regression: the deck of the copy seemed to fit the original better.
+        found = {n: use(f"S{n}", None, contents[n]).deck_id for n in order}
+
+        assert [found[0], found[1]] == expected
+        assert self.notes(col) == before
+
     @pytest.mark.parametrize("student", ["Ana & Bia", "A: 1/2", "x::y", "É?"])
     def test_a_name_that_is_no_level_of_a_deck(
         self, col, students, use, forget_settings, student
@@ -1276,9 +1322,11 @@ class TestLocalDeck:
         collection came from there, so its deck here does not exist any more.
         """
 
-        def prepare(gid_there, gid, title="Biology 2027"):
+        def prepare(gid_there, gid, title="Biology 2027", older=()):
             there = connect("S1", gid=gid_there)
-            there.sync(ROW)
+            if older:
+                there.sync(*older)
+            there.sync(ROW, confirm_replacement=lambda *_: True)
             deck_id = there.deck_id
             cm.forget_deck(cm.disconnect_deck(there.url))
             url = there.url.partition("#")[0] + (f"#gid={gid}" if gid else "")
@@ -1288,6 +1336,19 @@ class TestLocalDeck:
             return deck_id
 
         return prepare
+
+    @pytest.mark.parametrize("gids", [(None, None), (None, "0"), ("0", None)])
+    def test_most_notes_in_it_are_of_rows_that_were_gone(
+        self, col, came_later, remote_deck, gids
+    ):
+        """The user has kept them, so they do not tell whose the deck is."""
+        deck_id = came_later(*gids, older=rows("old", first=50))
+        assert len(col.find_notes(f"tag:{cols.KEPT_TAG}")) == 5
+
+        # Regression: if only one of the links named the tab, all notes were made again.
+        found_id, *_ = ensure_local_deck(col, "S1", remote_deck(ROW))
+
+        assert found_id == deck_id
 
     @pytest.mark.parametrize("gids", [(None, None), (None, "0"), ("0", None)])
     @pytest.mark.parametrize("title", ["Biology", "Biology 2027"])

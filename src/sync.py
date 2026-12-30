@@ -49,6 +49,7 @@ from .decks import own_area
 from .image_processor import ImageProcessorError
 from .image_processor import process_images
 from .note_sync import OTHER_IDS
+from .note_sync import OTHER_NOTES
 from .note_sync import OTHER_QUESTIONS
 from .note_sync import OTHER_ROWS
 from .note_sync import NoteSync
@@ -117,6 +118,17 @@ _REPLACEMENTS = {
         "If they are new questions, keep the notes. Give the new rows IDs that no row had "
         "before, and synchronize again.\n\n"
         + _ANOTHER_TAB.format("keep the notes, too"),
+        "REPLACE QUESTIONS",
+        "KEEP NOTES",
+    ),
+    OTHER_NOTES: _Question(
+        "Replace Questions?",
+        "{count} notes in '{deck}' have other questions in the spreadsheet now. But you "
+        "already have notes with these, in another deck.\n\nReplace the questions anyway? "
+        "The notes keep the review history of the old ones.",
+        "Perhaps the rows of an earlier unit are back. To go on with its notes, keep those in "
+        "this deck, and move them to a deck of your own, too. Then synchronize again.\n\n"
+        "If you do not need the notes in the other deck, delete them there.",
         "REPLACE QUESTIONS",
         "KEEP NOTES",
     ),

@@ -221,6 +221,63 @@ class TestSpreadsheetsWithTheSameTitle:
         assert counts(stats) == {"unchanged": 5}
         assert not stats.warnings
 
+    def test_moved_notes_with_the_same_note_type(
+        self, col, connect, students, use_note_type
+    ):
+        """Both are connected, and nothing tells whose the note is that the user moved."""
+        students("Ana")
+        first, second = connect("S1"), connect("S2")
+        first.sync(*self.OLD)
+        second.sync(*self.OLD[:2])
+        note_type = first.notes()["Ana_0"].mid
+        use_note_type(note_type, *second.notes().values())
+        name = "Sheets2Anki - Biology - Ana - Basic"
+        for deck in (first, second):
+            deck.as_in_303(note_types={str(note_type): name})
+        moved = second.notes()["Ana_0"]
+        col.set_deck(moved.card_ids(), col.decks.id("Mine"))
+
+        stats = second.sync(*self.OLD)
+
+        assert counts(stats) == {"created": 3, "unchanged": 1}
+        # Regression: nobody said so. The first one has the others, so there is no doubt.
+        [warning] = stats.warnings
+        assert "1 note(s) were created, although another deck has one" in warning
+        assert "question: Ana_0." in warning
+        assert not second.sync(*self.OLD).warnings
+
+    @pytest.mark.parametrize("known_from", ["settings", "marks"])
+    def test_a_moved_note_of_the_original(self, col, connect, students, known_from):
+        """The second spreadsheet is a copy. There is no doubt whose the note is."""
+        students("Ana")
+        first = connect("S1")
+        first.sync(*self.OLD)
+        col.set_deck(first.notes()["Ana_0"].card_ids(), col.decks.id("Mine"))
+        if known_from == "settings":
+            without_marks(col)
+        else:
+            config_manager.forget_deck(config_manager.disconnect_deck(first.url))
+
+        stats = connect("S2").sync(*self.OLD)
+
+        assert counts(stats) == {"created": 4}
+        assert not stats.warnings
+
+    def test_a_moved_note_of_another_tab(self, col, connect, students, remote_deck):
+        """The other one is a copy. Both links name their tab, so there is no doubt."""
+        students("Ana")
+        first = connect("S1", gid="1")
+        first.sync(*self.OLD)
+        col.set_deck(first.notes()["Ana_0"].card_ids(), col.decks.id("Mine"))
+        config_manager.disconnect_deck(first.url)
+        rows, others = self.OLD[:3], {"S1#1": remote_deck(*self.OLD)}
+        second = connect("S1", gid="2", content=remote_deck(*rows), other_tabs=others)
+
+        stats = second.sync(*rows)
+
+        assert counts(stats) == {"created": 3}
+        assert not stats.warnings
+
     @pytest.mark.parametrize("are_settings_lost", [False, True])
     def test_a_copy_of_the_spreadsheet(self, col, connect, students, are_settings_lost):
         """Both have a deck, and the first one has a student more until now."""
@@ -597,10 +654,29 @@ class TestTheDeckOfLastYear:
 
     def test_a_row_with_the_same_question(self, this_year, unchanged):
         """The new spreadsheet may be a copy of the old one."""
-        stats = this_year.sync(*self.NEW, self.OLD[3])
+        rows = (*self.NEW, self.OLD[3])
+
+        stats = this_year.sync(*rows)
 
         assert counts(stats) == {"unchanged": 3, "created": 1}
         assert "Ana_4" in this_year.notes()
+        # Regression: nobody said so.
+        [warning] = stats.warnings
+        assert "1 note(s) were created, although another deck has one" in warning
+        assert "question: Ana_4. These may belong to another" in warning
+        assert not this_year.sync(*rows).warnings
+
+    def test_a_deleted_note(self, col, last_year, this_year):
+        """The settings know it as one that may be of another spreadsheet."""
+        this_year.sync(*self.NEW)
+        deleted = last_year["Ana_4"].id
+        assert deleted in config_manager.unclear_notes(this_year.info)
+        col.remove_notes([deleted])
+
+        stats = this_year.sync(*self.NEW, self.OLD[3])
+
+        assert counts(stats) == {"unchanged": 3, "created": 1}
+        assert not stats.warnings
 
     def test_a_changed_row(self, this_year, unchanged):
         # Regression: the note with more reviews was the one that got the text.

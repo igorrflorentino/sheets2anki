@@ -42,16 +42,30 @@ def publish(web):
 
 
 @pytest.fixture
-def replace(col, publish, add_deck, students, study_new, folder, tmp_path):
+def replace(col, publish, add_deck, students, study_new, dialogs, folder, tmp_path):
     """
     Creates a backup, and goes on with the rows of another unit. Nothing in Anki tells that
     both have been in the same tab.
     """
 
-    def go_on(first, second, gid=None, by_hand=False, other_link=False, **options):
+    def go_on(
+        first, second, gid=None, by_hand=False, other_link=False, kept=None, **options
+    ):
+        """
+        Args:
+            kept: Questions of still older rows. The user has refused to delete their notes.
+        """
         students("Ana", "Bia")
         cm.set_auto_backup_config(enabled=False)
-        add_deck(link := publish(first, gid, **options))
+        if kept:
+            add_deck(publish(kept, gid, **options))
+            assert sync() == {"created": len(kept)}
+            study_new(20)
+            if not gid:
+                dialogs.answer(True)  # It is the right tab.
+        link = publish(first, gid, **options)
+        if not kept:
+            add_deck(link)
         assert sync() == {"created": len(first)}
         study_new(30)
         bs.create_backup(tmp_path / "b.zip", with_deck=True)
@@ -141,6 +155,29 @@ def test_the_former_rows_are_back(publish, restore, intervals, by_hand, gid, cou
         assert intervals() == expected
 
 
+@pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize("gid", [None, "0"])
+@pytest.mark.parametrize("count", [13, 30])
+def test_notes_that_the_user_has_kept(publish, restore, intervals, by_hand, gid, count):
+    """
+    Their rows were gone before the backup already. So they tell nothing about what is in the
+    spreadsheet now, although there are more of them than of the others.
+    """
+    kept = {100 + n: text for n, text in rows("unit 0", count).items()}
+    first, second = rows("unit 1"), rows("unit 2")
+    restore(first, second, gid=gid, by_hand=by_hand, kept=kept)
+    expected = history(first, second) | dict.fromkeys(kept.values(), 20)
+
+    for questions, name in ((first, FIRST), (second, SECOND), (first, FIRST)):
+        for corrected in ({n: f"corrected {n}" for n in range(1, 6)}, {}):
+            publish(questions | corrected)
+            # Regression: it did not go on with the other deck, but asked whether the notes
+            # should get these questions.
+            assert sync() == {"updated": 5, "unchanged": 7}
+        assert connected_deck() == name
+        assert intervals() == expected
+
+
 def test_the_marks_of_the_other_deck(col, restore, remote_deck):
     """
     They would tell other computers to go on with that one. A note type without a note does
@@ -181,6 +218,54 @@ def test_the_backup_has_the_other_kind_of_link(
         assert intervals() == history(first, second)
 
 
+@pytest.mark.parametrize("gid", [None, "0"])
+def test_a_new_connection(publish, restore, add_deck, intervals, gid):
+    """
+    The rows have changed since then, but nothing was synchronized yet. The window could not
+    know which deck they would belong to.
+    """
+    first, second = rows("unit 1"), rows("unit 2")
+    restore(first, second, gid=gid)
+    link = publish(second, gid)
+    deck_manager._disconnect(link, delete_local_data=True)
+    assert add_deck(link) != FIRST
+
+    publish(first)
+
+    # Regression: all notes were created again.
+    assert sync() == {"unchanged": 12}
+    assert connected_deck() == FIRST
+    assert intervals() == dict.fromkeys(first.values(), 30)
+
+
+def test_the_rows_are_back_before_the_first_synchronization(
+    publish, add_deck, students, study_new, intervals
+):
+    """
+    The user has connected the spreadsheet with the other kind of link while there were
+    other rows. So this looked like another tab.
+    """
+    students("Ana")
+    cm.set_auto_backup_config(enabled=False)
+    link = publish(rows("unit 1"))
+    add_deck(link)
+    assert sync() == {"created": 12}
+    study_new(30)
+    deck_manager._disconnect(link, delete_local_data=False)
+    assert add_deck(publish(rows("unit 2"), "0")) == SECOND
+    publish(rows("unit 1") | {13: "new"})
+
+    [result] = syncDecks().deck_results
+
+    assert result.stats.created == 13
+    # Regression: nobody said so.
+    [warning] = result.stats.warnings
+    assert "12 note(s) were created, although another deck has one" in warning
+    assert "These may belong to another spreadsheet or tab" in warning
+    assert sorted(intervals(FIRST).values()) == [30] * 12
+    assert sync() == {"unchanged": 13}
+
+
 @pytest.mark.parametrize("by_hand", [False, True])
 @pytest.mark.parametrize("gid", [None, "0"])
 def test_another_restore(publish, restore, add_deck, intervals, tmp_path, by_hand, gid):
@@ -203,6 +288,33 @@ def test_another_restore(publish, restore, add_deck, intervals, tmp_path, by_han
     # so they were gone, and nobody said so.
     assert (restored.kept_cards, restored.deleted_cards) == (9, 0)
     assert intervals() == history(first, second)
+
+
+@pytest.mark.parametrize(("gid", "count"), [(None, 3), (None, 9), ("0", 10)])
+def test_only_the_last_notes_of_a_unit_are_left(
+    col, publish, restore, intervals, move_all, dialogs, gid, count
+):
+    """
+    The user has moved them to a deck of their own, and deleted the others. Its rows are back
+    in the spreadsheet. That does not mean that the notes of the present unit have only been
+    corrected.
+    """
+    first, second = rows("unit 1", count + 4), rows("unit 2", count)
+    restore(first, second, gid=gid)
+    left = {number: text for number, text in first.items() if number > count}
+    move_all(left.values(), "Mine")
+    col.decks.remove([col.decks.id(FIRST)])
+    expected = history(left, second)
+    assert intervals() == expected
+
+    publish(first)
+    dialogs.answer(False)
+
+    # Regression: they got the questions of the other unit, and nobody asked.
+    assert sync() == {}
+    assert "Replace Questions?" in dialogs.text
+    assert connected_deck() == SECOND
+    assert intervals() == expected
 
 
 @pytest.mark.parametrize("by_hand", [False, True])

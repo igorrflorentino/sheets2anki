@@ -356,7 +356,7 @@ def _can_adopt(
     if ours != in_deck and not is_original:
         return False
     notes.intersection_update(anki_ops.note_ids_of_types(col, ours))
-    return remote_deck.is_source_of(_questions_of(col, notes.difference(ignored)))
+    return _is_source_of(col, remote_deck, notes.difference(ignored))
 
 
 def _made_for(
@@ -379,6 +379,25 @@ def _made_for(
 def _questions_of(col: Any, note_ids: Iterable[int]) -> list[tuple[str, ...]]:
     """Returns the ID and the question of notes."""
     return [*anki_ops.field_values(col, note_ids, cols.identifier, cols.question)]
+
+
+def _without_kept(col: Any, note_ids: set[int]) -> set[int]:
+    """
+    Leaves out the notes that the user kept when their rows were gone. They do not tell what
+    is in a spreadsheet now.
+    """
+    return note_ids.difference(col.find_notes(f'"tag:{cols.KEPT_TAG}"'))
+
+
+def _is_source_of(col: Any, remote_deck: RemoteDeck, note_ids: set[int]) -> bool:
+    """
+    Checks whether the notes in a deck come from a spreadsheet: first those that tell what
+    was in it last, then all.
+    """
+    return any(
+        remote_deck.is_source_of(_questions_of(col, notes))
+        for notes in (_without_kept(col, note_ids), note_ids)
+    )
 
 
 def _choose_local_deck(
@@ -473,7 +492,7 @@ def _best_fitting(
     the spreadsheet better. Then one is that of a copy of it. If the IDs are others, the
     user has only moved some of the notes to another deck.
     """
-    of_types = {*anki_ops.note_ids_of_types(col, note_type_ids)}
+    of_types = _without_kept(col, {*anki_ops.note_ids_of_types(col, note_type_ids)})
     contents = []
     for deck in decks:
         tree = anki_ops.deck_tree_ids(col, deck["id"])
@@ -628,8 +647,8 @@ def _evidence(
     latest = notes.intersection(
         anki_ops.note_ids_in_decks(col, own_area(col, deck_key))
     )
-    latest.difference_update(col.find_notes(f'"tag:{cols.KEPT_TAG}"'))
-    return [_questions_of(col, note_ids) for note_ids in (latest, notes) if note_ids]
+    found = (_without_kept(col, latest), notes)
+    return [_questions_of(col, note_ids) for note_ids in found if note_ids]
 
 
 def _may_be_from(
@@ -1025,9 +1044,14 @@ def _go_on_with_fitting_deck(col: Any, deck_key: str, remote_deck: RemoteDeck) -
         fitting, others = local_deck(col, before), _notes_of(col, before)
     else:
         fitting, others = _deck_next_to(col, deck_key, info, remote_deck)
-    if not fitting or not (evidence := _evidence(col, deck_key, info)):
+    if not fitting:
         return False
-    if not remote_deck.is_rather_source_of(_questions_of(col, others), evidence[0]):
+    evidence = _evidence(col, deck_key, info)
+    # Without any notes, ``connect_deck`` has just decided whether it is the same tab.
+    if same_tab and not evidence:
+        return False
+    present = evidence[0] if evidence else []
+    if not remote_deck.is_rather_source_of(_questions_of(col, others), present):
         return False
     add_debug_msg(f"{deck_key} goes on with another deck: '{fitting['name']}'")
     _set_aside(col, deck_key)
@@ -1072,7 +1096,7 @@ def _deck_next_to(
         is_another = notes.isdisjoint(own_notes)
         return (
             (is_another or _is_original_name(deck["name"], title))
-            and remote_deck.is_source_of(_questions_of(col, notes))
+            and _is_source_of(col, remote_deck, notes)
             and _can_adopt(col, deck, deck_key, title, remote_deck, ignored=present)
         )
 
