@@ -19,6 +19,7 @@ from .config_manager import decks_by_tab
 from .config_manager import foreign_notes
 from .config_manager import local_deck_candidates
 from .config_manager import remove_local_decks
+from .config_manager import set_local_deck
 from .config_manager import spreadsheet_of
 from .config_manager import tab_in_use
 from .config_manager import tab_key
@@ -225,6 +226,32 @@ def _without_what_others_have(
     unclear = info["unclear_notes"].items()
     examined = {i: notes for i, notes in unclear if i not in shared}
     return {**info, "note_types": types, "unclear_notes": examined}
+
+
+def go_back_to_deck(
+    current: dict[str, Any], stored: dict[str, Any], tab: str, decks: set[int]
+) -> None:
+    """
+    Lets a tab in the present settings have the local deck again that it has in a backup.
+
+    Args:
+        current: The present settings, after ``learn_decks``. If they do not know that deck,
+            it does not exist any more, or belongs to another tab now.
+        decks: The other local decks of the tab, which it forgets. The backup may have them
+            as those of the same tab under another link: a synchronization goes on with
+            these, too.
+    """
+    now, then = decks_by_tab(current), decks_by_tab(stored)
+    info, its = now[tab], then[tab]
+    others = {key: other for key, other in then.items() if key != tab}
+    info.update(_without_what_others_have(info, others.values()))
+    remove_local_decks(info, decks)
+    if its["local_deck_id"] in local_deck_candidates(info):
+        set_local_deck(info, its["local_deck_id"], its["local_deck_name"])
+    for key, other in others.items():
+        if not decks.isdisjoint(local_deck_candidates(other)):
+            present = (value for name, value in now.items() if name != key)
+            add_knowledge(now[key], _without_what_others_have(other, present))
 
 
 def settings_to_restore(

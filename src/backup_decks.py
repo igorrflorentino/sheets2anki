@@ -29,6 +29,7 @@ from .backup_import import Twin
 from .backup_import import generate_missing_cards
 from .backup_import import give_new_guids
 from .backup_import import import_next_to
+from .backup_settings import go_back_to_deck
 from .backup_settings import settings_to_restore
 from .backup_settings import unite_tabs
 from .backup_settings import with_other_tab
@@ -51,6 +52,7 @@ from .decks import existing_local_decks
 from .decks import local_deck
 from .decks import local_deck_ids
 from .decks import relink_local_decks
+from .decks import set_notes_aside
 from .later_notes import LaterNotes
 from .note_sync import is_managed_tag
 from .note_type_marks import Mark
@@ -525,9 +527,9 @@ class _Plan:
     later_notes: dict[str, int]
     # The content of tabs that may be the same as one in the backup: ``{(old, new): …}``
     look_alikes: dict[tuple[str, str], set[tuple[str, str]]]
-    # The rows of tabs that have another local deck than in the backup, with the guids of
-    # their notes: ``{tab: {(key, question): {guid, …}}}``
-    rows_in_other_decks: dict[str, dict[tuple[str, str], set[str]]]
+    # The present decks of tabs that had another one when the backup was made
+    other_decks_in_use: dict[str, set[int]]
+    aside: dict[str, set[int]]  # see ``_Kept``
 
 
 @dataclass(frozen=True)
@@ -540,8 +542,11 @@ class _Kept:
     notes: set[int] = field(default_factory=set)
     # The tabs of which it has no notes, but those of another one in their local decks
     tabs: set[str] = field(default_factory=set)
-    # Those of them that it knows, but with other notes
+    # Those that it knows, but with other notes than those in their present decks
     separate: set[str] = field(default_factory=set)
+    # The present decks of those of them that get the one back that they had then. All else
+    # that is in these decks stays there.
+    aside: dict[str, set[int]] = field(default_factory=dict)
 
     def learn(self, more: "_Kept") -> bool:
         """Adds what else there is, and returns whether anything of it is new."""
@@ -554,6 +559,7 @@ class _Kept:
         self.notes.update(more.notes)
         self.tabs.update(more.tabs)
         self.separate.update(more.separate)
+        self.aside.update(more.aside)
         return any(news)
 
 
@@ -579,9 +585,21 @@ class _SameTab(Exception):
 class _OtherNotes(Exception):
     """The notes of some tabs in the backup have nothing in common with the present ones."""
 
-    def __init__(self, tabs: list[str]) -> None:
+    def __init__(self, plan: _Plan, tabs: list[str]) -> None:
         super().__init__(tabs)
+        self.plan = plan
         self.tabs = tabs
+
+
+class _OtherDeck(_OtherNotes):
+    """
+    The same, but the local deck that the tabs had then is still here, or the backup has the
+    present one, too.
+    """
+
+    def __init__(self, plan: _Plan, tabs: list[str], guids: set[str]) -> None:
+        super().__init__(plan, tabs)
+        self.guids = guids  # of all notes in the backup
 
 
 def _prefixes(*settings: dict[str, Any]) -> tuple[str, ...]:
@@ -634,22 +652,26 @@ def _look_alikes(
     }
 
 
-def _rows_in_other_decks(
-    local_decks: dict[str, list[int]], cards: dict[int, _Card], stored: dict[str, Any]
-) -> dict[str, dict[tuple[str, str], set[str]]]:
+def _other_decks_in_use(
+    col: Any, local_decks: dict[str, list[int]], stored: dict[str, Any]
+) -> dict[str, set[int]]:
     """
-    Returns the rows of tabs that have another local deck than in the backup, without those
-    that the user kept when they were gone. See ``_Plan``.
+    Returns the present decks of tabs that had another one when the backup was made, with
+    their subdecks. See ``_Plan``.
+
+    That one may still be there: a synchronization goes on with another deck if that has the
+    questions in the spreadsheet (see ``decks.ensure_local_deck``).
     """
-    then = decks_by_tab(stored)
-    found: dict[str, dict[tuple[str, str], set[str]]] = {
-        tab: defaultdict(set)
-        for tab, deck_ids in local_decks.items()
-        if then[tab]["local_deck_id"] not in deck_ids
-    }
-    for card in cards.values():
-        if card.certain_tab in found and card.is_at_home and not card.is_kept:
-            found[card.certain_tab][card.row].add(card.guid)
+    then, owners = decks_by_tab(stored), deck_owners(col, in_use=True)
+    found = {}
+    for tab, deck_ids in local_decks.items():
+        former = then[tab]["local_deck_id"]
+        if former not in deck_ids[:1]:
+            found[tab] = {deck_id for deck_id, owner in owners.items() if owner == tab}
+            # The user may have moved one of both into the other one.
+            below = anki_ops.deck_tree_ids(col, former)
+            if not {*deck_ids[:1]} & {*below}:
+                found[tab].difference_update(below)
     return found
 
 
@@ -776,6 +798,7 @@ def _plan(
 ) -> _Plan:
     tabs = decks_by_tab(stored).keys() - kept.tabs
     decks = _take_decks_away(col, stored, kept.tabs) | _decks_of(col, tabs)
+    decks.update(*kept.aside.values())
     present = get_meta()
     now = decks_by_tab(present)
 
@@ -817,7 +840,8 @@ def _plan(
         prefixes=prefixes,
         later_notes=_notes_of_other_tabs(cards, tabs, now),
         look_alikes=_look_alikes(col, local_decks, cards, stored),
-        rows_in_other_decks=_rows_in_other_decks(local_decks, cards, stored),
+        other_decks_in_use=_other_decks_in_use(col, local_decks, stored),
+        aside=kept.aside,
     )
 
 
@@ -844,7 +868,7 @@ def _replace_everything(
     Raises:
         _NotInBackup: There is more that has to be kept.
         ImportFailed: It may work without merging the note types.
-        _SameTab, _OtherNotes: It has to start again with other settings.
+        _SameTab, _OtherNotes, _OtherDeck: It has to start again with other settings.
     """
     give_new_guids(col, kept.notes)
     replaced = _notes_of(col, plan.cards)
@@ -866,9 +890,9 @@ def _replace_everything(
     # Those without cards in the backup are not in the package, so it told nothing of them.
     unknown = [d for d in before if others.issuperset(_cards_below(col, int(d["id"])))]
     _put_options_back(col, [*plan.other_decks, *unknown])
-    _compare_with_backup(col, plan, found)
-
     stored = _with_added_note_types(col, plan.stored)
+    _compare_with_backup(col, plan, stored, found, imported.notes)
+
     returned = _by_note_type(col, imported.restored)
     remove_later_marks(col, map(int, returned), marks)
     then = decks_by_tab(stored)
@@ -882,6 +906,7 @@ def _replace_everything(
     _remove_empty_decks(col, plan, new_decks)
     _register_restored_notes(col, plan, others)
     _find_foreign_notes(col, plan, stored, others)
+    _set_aside(col, plan, stored, imported.notes)
     deleted = _check_what_is_missing(col, plan, others, imported, marks, kept)
     generate_missing_cards(col, imported)
     anki_ops.force_one_way_sync_if_restored(col)
@@ -890,24 +915,33 @@ def _replace_everything(
     return deleted
 
 
-def _compare_with_backup(col: Any, plan: _Plan, found: dict[str, int]) -> None:
+def _compare_with_backup(
+    col: Any,
+    plan: _Plan,
+    stored: dict[str, Any],
+    found: dict[str, int],
+    in_package: set[int],
+) -> None:
     """
     Compares the notes in the restored decks with those of the same spreadsheets that were
     there before. A link that names no tab may have led to another one then. And the user may
     have replaced the rows of a tab.
 
     Args:
+        stored: See ``_with_added_note_types``.
         found: The restored local decks, by tab.
+        in_package: The notes in the package.
 
     Raises:
         _SameTab: Some of the ``look_alikes`` have at least half of the notes. There is at
             most one pair for each spreadsheet.
-        _OtherNotes: Some tabs have almost none of these notes and questions any more.
+        _OtherDeck: Some tabs have to go back to the local deck that they had then.
+        _OtherNotes: Some have almost none of these notes and questions any more.
     """
 
     def restored(tab: str) -> set[int]:
         tree = anki_ops.deck_tree_ids(col, found[tab])
-        return {*anki_ops.note_ids_in_decks(col, tree)}
+        return in_package.intersection(anki_ops.note_ids_in_decks(col, tree))
 
     # Every attempt imports the whole package again, so none must stop at the first one.
     pairs: dict[str, tuple[str, str]] = {}
@@ -919,38 +953,84 @@ def _compare_with_backup(col: Any, plan: _Plan, found: dict[str, int]) -> None:
     if pairs:
         raise _SameTab([*pairs.values()])
     all_guids = dict(col.db.all("select id, guid from notes"))
-    others = []
-    for tab, now in plan.rows_in_other_decks.items():
-        note_ids = restored(tab)
-        guids = {all_guids[note_id] for note_id in note_ids}
-        if _has_other_notes(now, _contents(col, note_ids), guids):
+    in_backup = {all_guids[note_id] for note_id in in_package}
+    decks_then = decks_by_tab(stored)
+    going_back, others = [], []
+    for tab, decks in plan.other_decks_in_use.items():
+        cards, notes = _certain_cards(plan, tab, decks), restored(tab)
+        then_info = decks_then[tab]
+        guids = {all_guids[note_id] for note_id in notes}
+        is_here = then_info["local_deck_id"] in plan.local_decks[tab]
+        is_other = _has_other_notes(cards, _contents(col, notes), guids, is_here)
+        # Then it was next to the local deck, too.
+        was_there = _are_among(cards, in_backup - guids, plan.created)
+        # Without any note of the tab, it may have been the deck of another spreadsheet.
+        is_own = bool(_certain_notes(then_info, _by_note_type(col, notes)))
+        if was_there or (is_here and is_own and is_other):
+            going_back.append(tab)
+        elif is_other and not is_here:
             others.append(tab)
+    if going_back:
+        raise _OtherDeck(plan, going_back, in_backup)
     if others:
-        raise _OtherNotes(others)
+        raise _OtherNotes(plan, others)
+
+
+def _certain_cards(plan: _Plan, tab: str, decks: set[int]) -> list[_Card]:
+    """
+    Returns the cards of a tab in some of its decks, without those that the user kept when
+    their rows were gone.
+    """
+    return [
+        card
+        for card in plan.known.values()
+        if card.deck_id in decks
+        and card.certain_tab == tab
+        and card.is_at_home
+        and not card.is_kept
+    ]
+
+
+def _are_among(cards: list[_Card], guids: set[str], created: float | None) -> bool:
+    """
+    Checks whether these are the guids of most notes, as far as they are older than the
+    backup.
+    """
+    older = {
+        card.guid for card in cards if created is None or card.note_id <= created * 1000
+    }
+    return bool(older) and 2 * len(older & guids) >= len(older)
 
 
 def _has_other_notes(
-    now: dict[tuple[str, str], set[str]], then: set[tuple[str, str]], guids: set[str]
+    cards: list[_Card], then: set[tuple[str, str]], guids: set[str], is_here: bool
 ) -> bool:
     """
     Checks whether almost none of the questions in a deck is in the backup, too. That of a
     row may look a bit different now.
 
     Another computer has decks with other ids. If the user takes a backup from there, the
-    notes may be the same ones, although their rows were replaced.
+    notes may be the same ones, although their rows were replaced. But if the deck in the
+    backup is here, too, both are only about the same rows if they share most questions.
 
     Args:
-        now: See ``_Plan.rows_in_other_decks``.
+        cards: Those in the deck.
         then: The rows in the backup.
         guids: Those of the notes in the backup.
+        is_here: The deck that has them in the backup still exists.
     """
     before, plain = {text for _, text in then}, {(i, _plain(text)) for i, text in then}
     same = {
-        text
-        for (key, text), having in now.items()
-        if text in before or (key, _plain(text)) in plain or having & guids
+        card.question
+        for card in cards
+        if card.question in before
+        or (card.origin.key, _plain(card.question)) in plain
+        or card.guid in guids
     }
-    fewer = min(len({text for _, text in now}), len(before))
+    questions = {card.question for card in cards}
+    if is_here and questions:
+        return 2 * len(same) < max(len(questions), len(before))
+    fewer = min(len(questions), len(before))
     return fewer >= FEW_NOTES and is_almost_none(len(same), fewer)
 
 
@@ -1013,6 +1093,18 @@ def _by_note_type(col: Any, note_ids: Container[int]) -> dict[str, set[int]]:
     return found
 
 
+def _certain_notes(deck_info: dict[str, Any], notes: dict[str, set[int]]) -> set[int]:
+    """
+    Returns those of some notes that the backup has as those of a tab.
+
+    Args:
+        deck_info: Its entry in the settings of the backup.
+        notes: They are in the package. The keys are the ids of their note types.
+    """
+    certain = set().union(*(notes[i] for i in deck_info["note_types"]))
+    return certain - unclear_notes(deck_info)
+
+
 def _settle_notes(stored: dict[str, Any], returned: dict[str, set[int]]) -> None:
     """
     Makes notes certain that the backup has as those of a tab. What the present settings
@@ -1026,8 +1118,7 @@ def _settle_notes(stored: dict[str, Any], returned: dict[str, set[int]]) -> None
     meta, then = get_meta(), decks_by_tab(stored)
     for tab, info in decks_by_tab(meta).items():
         if tab in then:
-            certain = set().union(*(returned[i] for i in then[tab]["note_types"]))
-            certain -= unclear_notes(then[tab])
+            certain = _certain_notes(then[tab], returned)
             info["unclear_notes"] = {
                 i: [note_id for note_id in note_ids if note_id not in certain]
                 for i, note_ids in info["unclear_notes"].items()
@@ -1122,6 +1213,38 @@ def _find_foreign_notes(
         if tab in tabs and not _are_from(plan, tab, {card.row for card in cards}):
             unknown = (c for c in cards if (tab, c.guid, c.row) not in known)
             add_foreign_notes(tabs[tab], (card.note_id for card in unknown))
+    save_meta(meta)
+
+
+def _set_aside(
+    col: Any, plan: _Plan, stored: dict[str, Any], in_package: set[int]
+) -> None:
+    """
+    Lets tabs that have their former deck again forget the notes that they had right before,
+    so that the next synchronization can go on with these (see ``decks.set_notes_aside``).
+
+    Args:
+        stored: See ``_with_added_note_types``.
+        in_package: The notes in the package.
+    """
+    if not plan.aside:
+        return
+    meta, now = get_meta(), _cards_by_id(col, plan.prefixes).values()
+    in_backup = _by_note_type(col, in_package)
+    for tab, decks in plan.aside.items():
+        guids = {
+            card.guid
+            for card in plan.known.values()
+            if card.certain_tab == tab or card.deck_id in decks
+        }
+        # The deck may be that of another tab again.
+        notes = {
+            card.note_id
+            for card in now
+            if card.guid in guids and card.origin.tab == tab
+        }
+        notes -= _certain_notes(decks_by_tab(stored)[tab], in_backup)
+        set_notes_aside(col, decks_by_tab(meta)[tab], notes)
     save_meta(meta)
 
 
@@ -1519,6 +1642,16 @@ class Replaced(NamedTuple):
     separate: frozenset[str]
 
 
+@dataclass
+class _Start:
+    """What a restore starts with. An attempt may tell that it has to be something else."""
+
+    present: dict[str, Any]  # the settings
+    stored: dict[str, Any]  # those in the backup
+    marks: dict[str, Mark]  # see ``replace_decks``
+    kept: _Kept = field(default_factory=_Kept)
+
+
 def replace_decks(
     col: Any,
     stored: dict[str, Any],
@@ -1526,7 +1659,6 @@ def replace_decks(
     marks: dict[str, Mark],
     created: float | None,
     package: str,
-    start: _Kept | None = None,
 ) -> Replaced:
     """
     Replaces decks and settings. If something is raised, the decks are as before.
@@ -1544,52 +1676,100 @@ def replace_decks(
             the tabs of today, too.
         created: When the backup was made.
         package: Path of the Anki package in the backup.
-        start: What stays in any case, if another attempt has told it already.
     """
-    present = get_meta()
-    start = start or _Kept()
-    kept = copy.deepcopy(start)
+    start = _Start(get_meta(), stored, marks)
+    while True:
+        try:
+            return _replace_from(col, start, known_tabs, created, package)
+        except _SameTab as e:
+            _unite(start, e.pairs)
+        except _OtherDeck as e:
+            _go_back(start, e)
+        except _OtherNotes as e:
+            _keep_apart(start, e)
+
+
+def _replace_from(
+    col: Any,
+    start: _Start,
+    known_tabs: Container[str],
+    created: float | None,
+    package: str,
+) -> Replaced:
+    """
+    Replaces decks and settings, see ``replace_decks``.
+
+    Raises:
+        _SameTab, _OtherDeck, _OtherNotes: It has to start with something else.
+    """
+    kept = copy.deepcopy(start.kept)
     merge = True
-    try:
-        while True:
-            restore_meta(present)  # The last attempt may have changed them.
-            plan = _plan(col, stored, created, kept)
-            try:
-                change = partial(
-                    _replace_everything,
-                    col,
-                    plan,
-                    known_tabs,
-                    marks,
-                    package,
-                    kept,
-                    merge,
-                )
-                deleted = anki_ops.in_transaction(col, change)
-                return Replaced(len(kept.cards), deleted, frozenset(kept.tabs))
-            except _NotInBackup as e:
-                if not kept.learn(e.found):
-                    raise
-            except ImportFailed:
-                if not merge:
-                    raise
-                merge = False
-    except _SameTab as e:
-        for old, new in e.pairs:
-            unite_tabs(present, old, new)
-            stored = with_other_tab(stored, old, new)
-        marks = with_other_tabs(marks, dict(e.pairs))
-        restore_meta(present)
-        return replace_decks(col, stored, known_tabs, marks, created, package, start)
-    except _OtherNotes as e:
-        for tab in e.tabs:
-            marks = _without_marks_of(marks, plan, stored, tab)
-            stored = without_notes(stored, tab)
-        restore_meta(present)
-        cards = {
+    while True:
+        restore_meta(start.present)  # The last attempt may have changed them.
+        plan = _plan(col, start.stored, created, kept)
+        change = partial(
+            _replace_everything,
+            col,
+            plan,
+            known_tabs,
+            start.marks,
+            package,
+            kept,
+            merge,
+        )
+        try:
+            deleted = anki_ops.in_transaction(col, change)
+        except _NotInBackup as e:
+            if not kept.learn(e.found):
+                raise
+        except ImportFailed:
+            if not merge:
+                raise
+            merge = False
+        else:
+            stayed = {plan.known[i].deck_id for i in kept.cards & plan.known.keys()}
+            aside = {tab for tab, decks in kept.aside.items() if decks & stayed}
+            return Replaced(len(kept.cards), deleted, frozenset(kept.tabs | aside))
+
+
+def _unite(start: _Start, pairs: list[tuple[str, str]]) -> None:
+    """Makes one of two tabs, wherever a restore starts with both."""
+    for old, new in pairs:
+        unite_tabs(start.present, old, new)
+        start.stored = with_other_tab(start.stored, old, new)
+    start.marks = with_other_tabs(start.marks, dict(pairs))
+
+
+def _go_back(start: _Start, found: _OtherDeck) -> None:
+    """
+    Lets tabs have the local deck again that they had when the backup was made, as a
+    synchronization goes on with another one (see ``decks.ensure_local_deck``). What the
+    backup does not have of the present one stays there.
+    """
+    plan = found.plan
+    for tab in found.tabs:
+        decks = plan.other_decks_in_use[tab]
+        former = decks_by_tab(plan.stored)[tab]["local_deck_id"]
+        others = {*plan.local_decks[tab]} - {former}
+        go_back_to_deck(start.present, start.stored, tab, others)
+        since = {
             card_id
-            for card_id, card in plan.known.items()
-            if card_id in plan.cards and card.certain_tab in e.tabs
+            for card_id in plan.cards & plan.known.keys()
+            if plan.known[card_id].deck_id in decks
+            and plan.known[card_id].guid not in found.guids
         }
-        start.learn(_Kept(cards, tabs={*e.tabs}, separate={*e.tabs}))
-        return replace_decks(col, stored, known_tabs, marks, created, package, start)
+        start.kept.learn(_Kept(since, separate={tab}, aside={tab: decks}))
+
+
+def _keep_apart(start: _Start, found: _OtherNotes) -> None:
+    """Lets tabs keep their present deck next to the one in the backup."""
+    plan, tabs = found.plan, {*found.tabs}
+    for tab in tabs:
+        start.marks = _without_marks_of(start.marks, plan, start.stored, tab)
+        start.stored = without_notes(start.stored, tab)
+    cards = {
+        card_id
+        for card_id in plan.cards & plan.known.keys()
+        if plan.known[card_id].certain_tab in tabs
+    }
+    start.kept.learn(_Kept(cards, tabs=tabs, separate=tabs))

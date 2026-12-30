@@ -1119,16 +1119,23 @@ def _set_aside(col: Any, deck_key: str) -> None:
     the spreadsheet only goes on with them once their rows are back.
     """
     info = get_remote_decks()[deck_key]
-    notes = _notes_of(col, info)
-    for note_type_id in note_types_of_deck(col, info):
-        of_type = anki_ops.note_ids_of_types(col, [note_type_id])
-        if of_type and notes.issuperset(of_type):
-            remove_mark(col, note_type_id)
-    add_foreign_notes(info, notes)
+    set_notes_aside(col, info, _notes_of(col, info))
     # Other profiles have decks of their own.
     remove_local_decks(info, {int(d["id"]) for d in existing_local_decks(col, info)})
     changed = ("local_deck_id", "other_deck_ids", "unclear_notes")
     update_deck_info(deck_key, **{name: info[name] for name in changed})
+
+
+def set_notes_aside(col: Any, deck_info: dict[str, Any], notes: set[int]) -> None:
+    """
+    Makes notes foreign for a tab that has another local deck now than the one they are in.
+    The marks of their note types tell other computers.
+    """
+    for note_type_id in note_types_of_deck(col, deck_info):
+        of_type = anki_ops.note_ids_of_types(col, [note_type_id])
+        if of_type and notes.issuperset(of_type):
+            remove_mark(col, note_type_id)
+    add_foreign_notes(deck_info, notes)
 
 
 def _same_tab_with_other_link(

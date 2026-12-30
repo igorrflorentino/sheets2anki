@@ -44,11 +44,13 @@ def made_card(
     tags=(),
     row=1,
     number=0,
+    deck_id=0,
+    student="Ana",
 ):
     """A card the add-on made from a row, as a restore sees it."""
-    note = {"ID": f"Ana_{row}", "QUESTION": question, **dict(texts)}
+    note = {"ID": f"{student}_{row}", "QUESTION": question, **dict(texts)}
     return backup_decks._Card(
-        origin=backup_decks._Origin(tab, f"Ana_{row}", number),
+        origin=backup_decks._Origin(tab, f"{student}_{row}", number),
         question=question,
         fields=list(note),
         values="\x1f".join(note.values()),
@@ -59,7 +61,7 @@ def made_card(
         is_at_home=is_at_home,
         is_foreign=is_foreign,
         note_type_id=0,
-        deck_id=0,
+        deck_id=deck_id,
     )
 
 
@@ -300,12 +302,34 @@ class TestPlanning:
         # Versions differ in how they write clozes and spaces.
         content = {(f"Ana_{n}", f"Q{n}x") for n in present}
         alike = {("SHEET1#", "SHEET1#0"): content}
-        plan = types.SimpleNamespace(look_alikes=alike, rows_in_other_decks={})
-        found = {"SHEET1#": deck.deck_id}
+        plan = types.SimpleNamespace(look_alikes=alike, other_decks_in_use={})
+        found, in_package = {"SHEET1#": deck.deck_id}, {*col.find_notes("")}
 
         expected = pytest.raises(backup_decks._SameTab)
         with expected if is_same else contextlib.nullcontext():
-            backup_decks._compare_with_backup(col, plan, found)
+            backup_decks._compare_with_backup(
+                col, plan, cm.complete_meta({}), found, in_package
+            )
+
+    def test_only_the_notes_in_the_backup_tell_it(self, col, connect, students):
+        """Two others have stayed in the deck. They have the present questions."""
+        students("Ana")
+        deck = connect()
+        deck.sync(*((n, f"Q{n}", "", "true", "Ana") for n in "1234"))
+        content = {(f"Ana_{n}", f"Q{n}") for n in "12"}
+        plan = types.SimpleNamespace(
+            look_alikes={("SHEET1#", "SHEET1#0"): content}, other_decks_in_use={}
+        )
+        notes = deck.notes()
+        arguments = col, plan, cm.complete_meta({}), {"SHEET1#": deck.deck_id}
+
+        backup_decks._compare_with_backup(
+            *arguments, {notes["Ana_3"].id, notes["Ana_4"].id}
+        )
+        with pytest.raises(backup_decks._SameTab):
+            backup_decks._compare_with_backup(
+                *arguments, {notes["Ana_1"].id, notes["Ana_4"].id}
+            )
 
     @pytest.mark.parametrize(
         ("present", "in_both", "restored", "are_others"),
@@ -333,23 +357,51 @@ class TestPlanning:
         students = ("Ana", "Bia")
         then = {(f"{name}_{n}", f"q{n}") for name in students for n in range(restored)}
         questions = [f"{'q' if n < in_both else 'new '}{n}" for n in range(present)]
-        now = {
-            (f"{name}_{n + 1}", text): {f"guid of {name} {n}"}
+        now = [
+            made_card("S1#", text, row=n, student=name)
             for name in students
-            for n, text in enumerate(questions)
-        }
+            for n, text in enumerate(questions, 1)
+        ]
 
-        assert backup_decks._has_other_notes(now, then, {"guid"}) == are_others
+        assert backup_decks._has_other_notes(now, then, {"guid"}, False) == are_others
 
     @pytest.mark.parametrize(("in_both", "are_others"), [(1, True), (2, False)])
     def test_whether_a_tab_has_other_notes_now(self, in_both, are_others):
         """All questions are others. But if a backup is from another computer, the user may
         have replaced those of the same notes there."""
         then = {(f"Ana_{n}", f"q{n}") for n in range(11)}
-        now = {(f"Ana_{n}", f"new {n}"): {f"guid {n}", f"copy {n}"} for n in range(11)}
+        now = [made_card("S1#", f"new {n}", note_id=n, row=n) for n in range(11)]
+        now += [card._replace(guid=f"copy of {card.guid}") for card in now]
         guids = {"guid of another note", *(f"guid {n}" for n in range(in_both))}
 
-        assert backup_decks._has_other_notes(now, then, guids) == are_others
+        assert backup_decks._has_other_notes(now, then, guids, False) == are_others
+
+    @pytest.mark.parametrize(
+        ("present", "in_both", "restored", "are_others"),
+        [
+            (12, 5, 12, True),
+            (12, 6, 12, False),
+            (5, 5, 11, True),
+            (6, 6, 12, False),
+            (11, 5, 5, True),
+            (1, 0, 1, True),
+            (1, 1, 1, False),
+            (2, 0, 0, True),
+            (0, 0, 2, False),
+        ],
+    )
+    def test_the_deck_in_the_backup_is_here_too(
+        self, present, in_both, restored, are_others
+    ):
+        """
+        So both may stay as they are. Units that share some questions must not get into one
+        deck. But two computers may have created the same notes.
+        """
+        then = {(f"Ana_{n}", f"q{n}") for n in range(restored)}
+        questions = [f"{'q' if n < in_both else 'new '}{n}" for n in range(present)]
+        now = [made_card("S1#", text, row=n) for n, text in enumerate(questions)]
+
+        assert backup_decks._has_other_notes(now, then, set(), True) == are_others
 
     @pytest.mark.parametrize(
         ("before", "after", "are_others"),
@@ -385,40 +437,155 @@ class TestPlanning:
     def test_questions_that_look_different(self, before, after, are_others):
         """No row has exactly the same question. Some are the same nevertheless."""
         then = {(f"Ana_{n}", comparable(before.format(n))) for n in range(20)}
-        now = {(f"Ana_{n}", comparable(after.format(n))): {"guid"} for n in range(20)}
-        renumbered = {(f"Bia_{n}", text): {"guid"} for n, (_, text) in enumerate(now)}
+        now, renumbered = (
+            [
+                made_card("S1#", comparable(after.format(n)), row=n, student=student)
+                for n in range(20)
+            ]
+            for student in ("Ana", "Bia")
+        )
 
-        assert backup_decks._has_other_notes(now, then, set()) == are_others
-        assert backup_decks._has_other_notes(renumbered, then, set())
+        assert backup_decks._has_other_notes(now, then, set(), False) == are_others
+        assert backup_decks._has_other_notes(renumbered, then, set(), False)
 
     def test_questions_with_nothing_but_signs(self):
         first, second = (
-            {(f"Ana_{n}", symbol): {"guid"} for n, symbol in enumerate(symbols)}
+            [made_card("S1#", symbol, row=n) for n, symbol in enumerate(symbols)]
             for symbols in (("+", "-", ".", "?"), ("<", "%", "...", "??"))
         )
+        then = {card.row for card in first}
 
-        assert backup_decks._has_other_notes(second, {*first}, set())
-        assert not backup_decks._has_other_notes(first, {*first}, set())
+        assert backup_decks._has_other_notes(second, then, set(), False)
+        assert not backup_decks._has_other_notes(first, then, set(), False)
 
-    def test_which_questions_are_compared(self):
-        """If the local deck is the same, a restore takes its notes back in any case."""
-        entries = {"S1#": {"local_deck_id": 1}, "S2#": {"local_deck_id": 2}}
-        stored = cm.complete_meta({"decks": {}, "disconnected_decks": entries})
+    def test_which_cards_are_compared(self):
+        """Those that tell which rows the tab has now."""
         cards = [
-            made_card("S1#", "a", note_id=1),
-            made_card("S1#", "a", note_id=2),
-            made_card("S1#", "kept", tags=[KEPT_TAG]),
-            made_card("S1#", "elsewhere", is_at_home=False),
-            made_card("S1#", "perhaps", is_certain=False),
-            made_card("S2#", "b"),
-            made_card(None, "c"),
+            made_card("S1#", "a", deck_id=5),
+            made_card("S1#", "b", deck_id=6),
+            made_card("S1#", "kept", tags=[KEPT_TAG], deck_id=5),
+            made_card("S1#", "with another note type", is_at_home=False, deck_id=5),
+            made_card("S1#", "perhaps", is_certain=False, deck_id=5),
+            made_card("S1#", "in another deck", deck_id=7),
+            made_card("S2#", "of another one", deck_id=5),
+            made_card(None, "unknown", deck_id=5),
         ]
+        plan = types.SimpleNamespace(known=dict(enumerate(cards)))
 
-        found = backup_decks._rows_in_other_decks(
-            {"S1#": [5], "S2#": [6, 2]}, dict(enumerate(cards)), stored
+        assert backup_decks._certain_cards(plan, "S1#", {5, 6}) == cards[:2]
+        assert backup_decks._certain_cards(plan, "S1#", set()) == []
+
+    def test_going_back_to_the_former_deck(self):
+        """What the backup does not have of the present one stays there."""
+        cards = [
+            made_card("S1#", "in the backup", note_id=1, deck_id=20),
+            made_card("S1#", "new", note_id=2, deck_id=20),
+            made_card("S1#", "new in a subdeck", note_id=3, deck_id=21),
+            made_card("S1#", "new in the former one", note_id=4, deck_id=10),
+            made_card("S2#", "new", note_id=5, deck_id=30),
+            made_card("S1#", "is not replaced", note_id=6, deck_id=20),
+        ]
+        former = {"local_deck_id": 10, "local_deck_name": "Former"}
+        stored = cm.complete_meta({"decks": {"S1": former}})
+        now = {"local_deck_id": 20, "other_deck_ids": [10]}
+        present = cm.complete_meta({"decks": {"S1": now}})
+        plan = types.SimpleNamespace(
+            stored=stored,
+            known=dict(enumerate(cards, 1)),
+            cards={1, 2, 3, 4, 5},
+            local_decks={"S1#": [20, 10]},
+            other_decks_in_use={"S1#": {20, 21}},
+        )
+        start = backup_decks._Start(present, stored, {})
+
+        found = backup_decks._OtherDeck(plan, ["S1#"], {"guid 1"})
+        backup_decks._go_back(start, found)
+
+        assert start.kept == backup_decks._Kept(
+            {2, 3}, separate={"S1#"}, aside={"S1#": {20, 21}}
+        )
+        info = present["decks"]["S1"]
+        assert (info["local_deck_id"], info["other_deck_ids"]) == (10, [])
+
+    def test_which_notes_are_set_aside(self, col, connect, students):
+        """
+        Those of the tab, wherever they are, and all in its present deck. But if the backup
+        has a note as one of the tab, that is right.
+        """
+        students("Ana")
+        deck = connect("S1")
+        deck.sync(*((n, f"Q{n}", "", "true", "Ana") for n in "12345"))
+        ids = {key: note.id for key, note in deck.notes().items()}
+        made = backup_decks._cards_by_id(col, ("ana_",)).values()
+        cards = {card.origin.key: card for card in made}
+        [home] = {card.deck_id for card in cards.values()}
+        before = [
+            cards["Ana_1"],
+            cards["Ana_2"]._replace(deck_id=7),
+            cards["Ana_3"]._replace(is_certain=False),
+            cards["Ana_4"]._replace(is_certain=False, deck_id=7),
+            cards["Ana_5"],
+        ]
+        plan = types.SimpleNamespace(
+            aside={"S1#": {home}}, prefixes=("ana_",), known=dict(enumerate(before))
         )
 
-        assert found == {"S1#": {cards[0].row: {"guid 1", "guid 2"}}}
+        backup_decks._set_aside(col, plan, cm.get_meta(), {ids["Ana_5"]})
+
+        foreign = {ids[key] for key in ("Ana_1", "Ana_2", "Ana_3")}
+        assert cm.foreign_notes(deck.info) == foreign
+
+    @pytest.mark.parametrize(
+        ("then", "moved", "expected"),
+        [
+            ("present", "", None),
+            # Regression: this one is still there, but a synchronization has gone on with
+            # another one since. A restore put both units into that.
+            ("former", "", {"present", "present::Ana"}),
+            ("gone", "", {"present", "present::Ana"}),
+            # The user has moved one of them into the other one.
+            ("former", "former", {"present", "present::Ana"}),
+            ("former", "present", {"former::present", "former::present::Ana"}),
+        ],
+    )
+    def test_the_tab_has_another_deck_now(self, col, connect, then, moved, expected):
+        ids = {name: int(col.decks.id(name)) for name in ("present", "former")}
+        ids["gone"] = 1234
+        for name in ids.keys() - {"gone"}:
+            col.decks.id(f"{name}::Ana")
+        deck = connect("S1")
+        cm.set_local_deck(info := deck.info, ids["present"], "present")
+        info["other_deck_ids"] = [ids["former"]]
+        cm.update_deck_info(deck.key, **info)
+        if moved:
+            [other] = {"present", "former"} - {moved}
+            col.decks.rename(col.decks.get(ids[moved]), f"{other}::{moved}")
+        entry = {"local_deck_id": ids[then], "local_deck_name": then}
+        stored = cm.complete_meta({"decks": {"S1": entry}})
+        local_decks = {"S1#": [ids["present"], ids["former"]]}
+
+        found = backup_decks._other_decks_in_use(col, local_decks, stored)
+
+        names = {tab: {*map(col.decks.name, decks)} for tab, decks in found.items()}
+        assert names == ({"S1#": expected} if expected else {})
+
+    @pytest.mark.parametrize(
+        ("before", "in_both", "since", "are_most"),
+        [(4, 2, 9, True), (4, 1, 9, False), (1, 1, 0, True), (0, 0, 9, False)],
+    )
+    def test_whether_the_backup_has_the_notes(self, before, in_both, since, are_most):
+        """It cannot have those that were created after it."""
+        created = 1000
+        cards = [
+            made_card("S1#", note_id=created * 1000 + n)
+            for n in range(1 - before, since + 1)
+        ]
+        guids = {card.guid for card in cards[:in_both]} | {"another"}
+
+        assert backup_decks._are_among(cards, guids, created) == are_most
+        # Older versions did not say when they made a backup.
+        same = 2 * in_both >= before + since
+        assert backup_decks._are_among(cards, guids, None) == same
 
     def test_what_tells_the_cards_of_a_note_apart(self, col, deck):
         """It must not depend on the order that the user has given the card types."""

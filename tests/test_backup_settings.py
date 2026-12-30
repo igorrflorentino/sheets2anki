@@ -7,6 +7,7 @@ import pytest
 
 from src import config_manager as cm
 from src.backup_settings import changed_tabs
+from src.backup_settings import go_back_to_deck
 from src.backup_settings import learn_decks
 from src.backup_settings import settings_to_restore
 from src.backup_settings import tell_tabs_apart
@@ -341,6 +342,51 @@ class TestLearning:
 
         assert known(meta)["S1#"] == (10, [], ["1", "2"])
         assert meta["disconnected_decks"]["S1#"]["unclear_notes"] == {"2": []}
+
+
+class TestGoingBackToADeck:
+    """The spreadsheet has the deck 20 now, but it had 10 when the backup was made."""
+
+    def test_the_former_one(self):
+        stored = settings({"S1": entry(10, 1, local_deck_name="Sheets2Anki::Former")})
+        current = settings({"S1": entry(20, 1, 2, others=(10,))})
+
+        go_back_to_deck(current, stored, "S1#", {20})
+
+        assert known(current) == {"S1": (10, [], ["1", "2"])}
+        assert current["decks"]["S1"]["local_deck_name"] == "Sheets2Anki::Former"
+
+    def test_another_spreadsheet_has_it_now(self):
+        stored = settings({"S1": entry(10, 1)})
+        current = settings({"S1": entry(20, 1), "S2": entry(10, 2)})
+
+        go_back_to_deck(current, stored, "S1#", {20})
+
+        assert known(current) == {"S1": (None, [], ["1"]), "S2": (10, [], ["2"])}
+
+    def test_it_had_the_present_one_with_another_link(self):
+        """A synchronization has made one tab of both since. The deck 30 is another one's."""
+        other = entry(20, 2, others=(30,), gid="0")
+        stored = settings({"S1": entry(10, 1)}, {"S1#0": other})
+        now = {"S1": entry(20, 1, 2, others=(10,)), "S2": entry(30, 3)}
+        current = settings(now, {"S1#0": entry(gid="0")})
+
+        go_back_to_deck(current, stored, "S1#", {20})
+
+        assert known(current) == {
+            "S1": (10, [], ["1"]),
+            "S1#0": (None, [20], ["2"]),
+            "S2": (30, [], ["3"]),
+        }
+
+    def test_what_another_spreadsheet_had(self):
+        """It does not get that back if it belongs to others now (see ``LaterNotes``)."""
+        stored = settings({"S1": entry(10, 1), "S2": entry(30, 3)})
+        current = settings({"S1": entry(20, 1, others=(10,)), "S2": entry()})
+
+        go_back_to_deck(current, stored, "S1#", {20})
+
+        assert known(current) == {"S1": (10, [], ["1"]), "S2": (None, [], [])}
 
 
 class TestDecks:

@@ -8,6 +8,7 @@ import pytest
 from anki.collection import Collection
 
 from src import anki_ops
+from src import backup_decks
 from src import backup_system as bs
 from src import config_manager as cm
 from src import deck_manager
@@ -94,6 +95,7 @@ def restore(replace, tmp_path):
         restored = bs.restore_backup(tmp_path / "b.zip")
         assert restored.separate_decks == ("Biology",)
         assert connected_deck() == SECOND
+        return restored
 
     return put_back
 
@@ -112,6 +114,15 @@ def move_all(col):
 def connected_deck(deck_key="S1"):
     """Returns the name of the deck that a spreadsheet goes on with."""
     return cm.get_remote_decks()[deck_key]["local_deck_name"]
+
+
+def places(col):
+    """Returns the interval and the deck of each question."""
+    return {
+        note["QUESTION"]: (card.ivl, col.decks.name(card.did))
+        for note in map(col.get_note, col.find_notes(""))
+        for card in note.cards()
+    }
 
 
 def history(first, second):
@@ -288,6 +299,287 @@ def test_another_restore(publish, restore, add_deck, intervals, tmp_path, by_han
     # so they were gone, and nobody said so.
     assert (restored.kept_cards, restored.deleted_cards) == (9, 0)
     assert intervals() == history(first, second)
+
+
+def test_another_spreadsheet(col, web, publish, add_deck, students, tmp_path):
+    """Its deck is restored as always: the next synchronization creates its new note again."""
+    students("Ana")
+    cm.set_auto_backup_config(enabled=False)
+    add_deck(publish(rows("unit 1")))
+    add_deck(tabs.publish(web, "S2", rows("other", 3), title="Physics"))
+    assert sync() == {"created": 15}
+    bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    anki_ops.remove_decks(col, own_area(col, "S1"))
+    publish(rows("unit 2"))
+    tabs.publish(web, "S2", rows("other", 4), title="Physics")
+    assert sync() == {"created": 12 + 1, "unchanged": 3}
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    assert restored.separate_decks == ("Biology",)
+    assert (restored.kept_cards, restored.deleted_cards) == (12, 1)
+    assert sync() == {"created": 1, "unchanged": 12 + 3}
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize("gid", [None, "0"])
+@pytest.mark.parametrize("add_again", [False, True])
+@pytest.mark.parametrize("common", [0, 5])
+def test_the_user_takes_the_restore_back(
+    publish, restore, add_deck, intervals, by_hand, gid, add_again, common
+):
+    """
+    The rows of the first unit are back, maybe with some of the second one. So the
+    spreadsheet has gone on with the restored deck. The safety backup has the other one.
+    """
+    first, second = rows("unit 1", 16), rows("unit 2")
+    restored = restore(first, second, gid=gid, by_hand=by_hand)
+    link = publish(first, gid)
+    if add_again:
+        add_deck(link)
+    assert sync() == {"unchanged": 16}
+    assert connected_deck() == FIRST
+    repeated = {n: second[n - 20] for n in range(21, 21 + common)}
+    if common:
+        publish(first | repeated)
+        assert sync() == {"created": common, "unchanged": 16}
+    expected = history(first, {}) | dict.fromkeys(repeated.values(), 0)
+
+    again = bs.restore_backup(restored.safety_backup)
+
+    # Regression: the notes in the backup got into this deck, too, and nobody said so. Then
+    # the next synchronization deleted those of the first unit with other IDs.
+    assert again.separate_decks == ("Biology",)
+    assert (again.kept_cards, again.deleted_cards) == (16 + common, 0)
+    # The deck of the second unit had this name when the backup was made.
+    assert connected_deck() == FIRST
+    decks = {FIRST: history({}, second), SECOND: expected}
+    assert {name: intervals(name) for name in decks} == decks
+    for questions, name in (
+        (second, FIRST),
+        (first | repeated, SECOND),
+        (second, FIRST),
+    ):
+        publish(questions)
+        assert sync() == {"unchanged": len(questions)}
+        assert connected_deck() == name
+        assert {name: intervals(name) for name in decks} == decks
+
+
+class TestGoingBack:
+    """
+    The rows of the first unit are back, so a synchronization has gone on with the restored
+    deck. The user restores the backup that it made right before that.
+    """
+
+    @staticmethod
+    def settings(col):
+        """Returns what the settings tell about the notes of each tab."""
+        found = {}
+        for tab, info in cm.decks_by_tab(cm.get_meta()).items():
+            foreign = cm.foreign_notes(info)
+            questions = {col.get_note(i)["QUESTION"] for i in foreign}
+            found[tab] = info["local_deck_name"], questions, {*info["note_types"]}
+        return found
+
+    @pytest.fixture
+    def backup(self, col, publish, replace, tmp_path):
+        """
+        Creates it, and goes on with the other deck.
+
+        Returns:
+            Its path, the rows of both units, and what it has.
+        """
+
+        def create(**options):
+            first, second = rows("unit 1", 16), rows("unit 2")
+            replace(first, second, **options)
+            bs.restore_backup(tmp_path / "b.zip")
+            is_second = connected_deck() == SECOND
+            publish(first if is_second else second)
+            bs.create_backup(tmp_path / "auto.zip", with_deck=True)
+            before = places(col), self.settings(col)
+            assert sync() == {"unchanged": 16 if is_second else 12}
+            assert connected_deck() == (FIRST if is_second else SECOND)
+            col.db.execute("update cards set ivl = 99")
+            return tmp_path / "auto.zip", first, second, before
+
+        return create
+
+    @pytest.fixture
+    def check(self, col, publish, dialogs):
+        """Puts the rows of both units into the tab in turns. Everything stays where it is."""
+
+        def go_on(first, second):
+            before, count = places(col), len(dialogs.texts)
+            for questions, name in ((first, FIRST), (second, SECOND), (first, FIRST)):
+                publish(questions)
+                # Regression: if the units had both kinds of links, four were deleted.
+                assert sync() == {"unchanged": len(questions)}
+                assert connected_deck() == name
+                assert places(col) == before
+            assert not any("Replace Questions?" in t for t in dialogs.texts[count:])
+
+        return go_on
+
+    @pytest.mark.parametrize("by_hand", [False, True])
+    @pytest.mark.parametrize(
+        ("deck", "name"),
+        [
+            (FIRST, FIRST),
+            # The user has changed the decks since, or deleted one.
+            (FIRST, "Sheets2Anki::Mine"),
+            (FIRST, "Mine"),
+            (FIRST, f"{SECOND}::Mine"),
+            (FIRST, None),
+            (SECOND, "Sheets2Anki::Mine"),
+            (SECOND, "Mine"),
+            (SECOND, f"{FIRST}::Mine"),
+            (SECOND, None),
+        ],
+    )
+    def test_everything_is_as_it_was(self, col, backup, check, by_hand, deck, name):
+        path, first, second, (before, settings) = backup(by_hand=by_hand)
+        deck_id = col.decks.id(deck)
+        if name:
+            col.decks.rename(deck_id, name)
+        else:
+            anki_ops.remove_decks(col, anki_ops.deck_tree_ids(col, deck_id))
+
+        restored = bs.restore_backup(path)
+
+        # Regression: if the second deck was gone, the notes of the first unit stayed as they
+        # were now, and got a third one.
+        assert places(col) == before
+        assert self.settings(col) == settings
+        assert restored.separate_decks == ()
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        check(first, second)
+
+    @pytest.mark.parametrize("gid", [None, "0"])
+    def test_both_kinds_of_links(self, col, backup, check, gid):
+        """
+        The units had different ones. So the settings had two tabs, and the restore has
+        connected that of the first unit again. The next synchronization has made one of them.
+        """
+        path, first, second, before = backup(gid=gid, other_link=True)
+        assert (len(before[1]), len(self.settings(col))) == (2, 1)
+        ids = {name: col.decks.id(name) for name in (FIRST, SECOND)}
+
+        restored = bs.restore_backup(path)
+
+        assert (places(col), self.settings(col)) == before
+        assert {name: col.decks.id(name) for name in ids} == ids
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        check(first, second)
+
+    @pytest.mark.parametrize("gid", [None, "0"])
+    @pytest.mark.parametrize("by_hand", [False, True])
+    def test_new_rows_stay(self, col, publish, backup, check, gid, by_hand):
+        """The spreadsheet goes on with the other deck, so it would not create them again."""
+        path, first, second, (before, _) = backup(gid=gid, by_hand=by_hand)
+        first |= {20: "unit 1 new", 21: "unit 1 newer"}
+        publish(first)
+        assert sync() == {"created": 2, "unchanged": 16}
+
+        restored = bs.restore_backup(path)
+
+        after = places(col)
+        # Regression: they were gone.
+        new = {text: after.pop(text) for text in ("unit 1 new", "unit 1 newer")}
+        assert after == before
+        assert {deck.partition("::Ana::")[0] for _, deck in new.values()} == {FIRST}
+        assert (restored.kept_cards, restored.deleted_cards) == (2, 0)
+        assert restored.separate_decks == ("Biology",)
+        check(first, second)
+
+    @pytest.mark.parametrize("deck", [None, "Mine"])
+    @pytest.mark.parametrize("by_hand", [False, True])
+    @pytest.mark.parametrize("text", ["{} new", "{} {{{{c1::new}}}}"])
+    def test_both_units_get_new_rows(
+        self, col, publish, backup, check, text, by_hand, deck
+    ):
+        """
+        Those of the first one were there before the restore, perhaps with a note type that
+        the backup does not have. The user may have moved their cards. The rows of the
+        second one have the same IDs.
+        """
+        path, first, second, _ = backup(by_hand=by_hand)
+        first |= {20: text.format("unit 1"), 21: text.format("another 1")}
+        publish(first)
+        assert sync() == {"created": 2, "unchanged": 16}
+        if deck:
+            for number in (20, 21):
+                [note_id] = col.find_notes(f"ID:Ana_{number}")
+                col.set_deck(col.card_ids_of_note(note_id), col.decks.id(deck))
+        bs.restore_backup(path)
+        before = places(col)
+
+        second |= {20: text.format("unit 2"), 21: text.format("another 2")}
+        publish(second)
+
+        assert sync() == {"created": 2, "unchanged": 12}
+        after = places(col)
+        new = {after.pop(second[number])[1] for number in (20, 21)}
+        assert {name.partition("::Ana::")[0] for name in new} == {SECOND}
+        assert after == before
+        check(first, second)
+
+    def test_new_rows_of_another_spreadsheet(self, col, web, publish, backup, add_deck):
+        """The next synchronization creates them again, as after every restore."""
+        path, _, second, _ = backup()
+        others = rows("other", 3)
+        add_deck(tabs.publish(web, "S2", others, title="Physics"))
+        assert sync() == {"created": 3, "unchanged": 16}
+        publish(second)
+        bs.create_backup(path, with_deck=True)
+        before = places(col)
+        tabs.publish(web, "S2", others | {4: "other 4"}, title="Physics")
+        assert sync() == {"created": 1, "unchanged": 12 + 3}
+        assert connected_deck() == SECOND
+
+        restored = bs.restore_backup(path)
+
+        assert connected_deck() == FIRST
+        assert places(col) == before
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 1)
+        assert sync() == {"created": 1, "unchanged": 12 + 3}
+
+    @pytest.mark.parametrize("by_hand", [False, True])
+    def test_moved_notes_stay_where_they_are(
+        self, col, backup, move_all, check, by_hand
+    ):
+        """The user has moved some of both units since. They are as they are now."""
+        path, first, second, (before, _) = backup(by_hand=by_hand)
+        moved = {*first.values()}.union(second.values())
+        moved = {text for text in moved if text.endswith(("4", "7"))}
+        assert len(moved) == 5
+        move_all(moved, "Mine")
+
+        restored = bs.restore_backup(path)
+
+        assert places(col) == before | dict.fromkeys(moved, (99, "Mine"))
+        assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+        check(first, second)
+
+    def test_a_failure_after_that(self, col, backup, monkeypatch):
+        """It has gone back to the former deck, and set the other one aside."""
+        path, *_ = backup()
+        before = cm.get_meta(), Marks(col).to_save(), places(col)
+        steps, set_aside = [], backup_decks._set_aside
+
+        def fail(col, plan, *args):
+            set_aside(col, plan, *args)
+            steps.append((bool(plan.aside), connected_deck()))
+            raise RuntimeError("something went wrong")
+
+        monkeypatch.setattr(backup_decks, "_set_aside", fail)
+
+        with pytest.raises(RuntimeError, match="something went wrong"):
+            bs.restore_backup(path)
+
+        assert steps == [(True, SECOND)]
+        assert (cm.get_meta(), Marks(col).to_save(), places(col)) == before
 
 
 @pytest.mark.parametrize(("gid", "count"), [(None, 3), (None, 9), ("0", 10)])

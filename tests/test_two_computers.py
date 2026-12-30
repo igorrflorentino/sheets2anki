@@ -809,6 +809,32 @@ class TestARestoredBackup:
             assert sync() == {"unchanged": 12 if name == "A" else 13}
         assert content() == before
 
+    @pytest.mark.parametrize("order", ["AB", "BA"])
+    def test_both_have_created_a_deck(
+        self, col, use, publish, add_deck, content, path, check_in_turns, order
+    ):
+        """
+        The other one did so before AnkiWeb had sent it this one, and for other rows. The
+        backup is from there.
+        """
+        add_deck(publish("S1", rows("one")))
+        assert sync() == {"created": 12}
+        content()
+        without_marks(col)
+        use("B")
+        add_deck(publish("S1", rows("two")))
+        assert sync() == {"created": 12}
+        before = content()
+        backup_system.create_backup(path, with_deck=True)
+        col.db.execute("update cards set reps = 9")
+        use("A")
+
+        assert backup_system.restore_backup(path).separate_decks == ()
+
+        assert content() == before
+        assert in_deck(col, "S1") == {"two"}
+        check_in_turns(lambda text: publish("S1", rows(text)), order)
+
     @pytest.fixture
     def two_units(self, col, use, publish, add_deck, delete_deck, content, path):
         """
@@ -883,6 +909,48 @@ class TestARestoredBackup:
         # restored notes. So it asked whether to replace their questions, although the other
         # notes have these.
         check_in_turns(two_units(gid_a, gid_b, by_hand), order, turns=turns)
+
+    @pytest.mark.parametrize("order", ["AB", "BA"])
+    @pytest.mark.parametrize("went_on", ["A", "B", "BA"])
+    @pytest.mark.parametrize("has_new_row", [False, True])
+    def test_a_backup_from_before_the_other_unit_was_back(
+        self,
+        col,
+        use,
+        two_units,
+        publish,
+        check_in_turns,
+        content,
+        path,
+        order,
+        went_on,
+        has_new_row,
+    ):
+        """
+        Some computers have gone on with the other deck since then. Computer A restores the
+        backup that it made right before that.
+        """
+        publish_tab = two_units(None, None)
+        backup_system.create_backup(path, with_deck=True)
+        before = content()
+        publish_tab("one")
+        if has_new_row:
+            publish("S1", {**rows("one"), 20: "one more"})
+        for name in went_on:
+            use(name)
+            assert sync()["unchanged"] >= 12
+        col.db.execute("update cards set reps = 9")
+        use("A")
+
+        restored = backup_system.restore_backup(path)
+
+        after = content()
+        assert (after.items() >= before.items()) and len(after) == 24 + has_new_row
+        assert restored.kept_cards == has_new_row
+        assert cm.get_remote_decks()["S1"]["local_deck_name"] == SECOND
+        if has_new_row:
+            col.remove_notes(col.find_notes('"QUESTION:one more"'))
+        check_in_turns(publish_tab, order)
 
     def test_one_unit_is_inside_of_the_other(self, col, two_units, check_in_turns):
         """The user has moved its deck there."""
