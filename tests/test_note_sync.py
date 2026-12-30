@@ -1098,6 +1098,47 @@ class TestAmbiguousKeys:
         assert counts(stats) == {}
         assert set(deck.notes()) == {"Ana_B_1"}
 
+    @pytest.mark.parametrize("reverse", ["", "reverse"])
+    def test_another_row_with_the_id_of_a_switched_off_one(
+        self, deck, students, reverse
+    ):
+        """Each student may have rows of their own, with the same numbers."""
+        students("Ana", "Bia", auto_remove_disabled_students=True)
+        rows = [
+            ["1", "for Bia", "a", "true", "Bia", ""],
+            ["1", "for Ana", "a", "true", "Ana", reverse],
+        ]
+        deck.sync(*rows, headers=FULL)
+        before = deck.notes().keys()
+        rows[1][3] = "false"
+
+        # Regression: the notes of Ana were deleted, as if the row had lost their name.
+        stats = deck.sync(*rows, headers=FULL)
+
+        assert counts(stats) == {"unchanged": 1, "errors": 1}
+        assert deck.notes().keys() == before
+        # Whatever else the user changes in the row while it is switched off, they stay.
+        rows[1][5] = ""
+        assert counts(deck.sync(*rows, headers=FULL)) == counts(stats)
+        # Now it has.
+        rows[1][4] = "Bia"
+        assert deck.sync(*rows, headers=FULL).deleted == len(before) - 1
+
+    def test_a_switched_off_version_with_a_reverse_card(self, deck, students):
+        """The present version of the row has none, but the same ID."""
+        students("Ana", auto_remove_disabled_students=True)
+        row = ["1", "q", "a", "true", "Ana"]
+        former, present = [*row, "reverse"], [*row, ""]
+        deck.sync(former, headers=FULL)
+        former[3] = "false"
+
+        stats = deck.sync(former, present, headers=FULL)
+
+        # The note of the present version also has the text of its cell "REVERSE".
+        assert counts(stats) == {"updated": 1, "errors": 1}
+        assert deck.notes().keys() == {"Ana_1", "Ana_1_REV"}
+        assert deck.sync(present, headers=FULL).deleted == 1
+
     def test_the_kind_tells_reverse_notes_apart(self, deck, students):
         students("Ana", auto_remove_disabled_students=True)
         deck.sync(

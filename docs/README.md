@@ -251,10 +251,11 @@ history:
   another spreadsheet. The same is true for notes the user made with a note type of the
   add-on: their ID does not start with the name of a student.
 - **A note is deleted if its row is gone.** If the row is just not marked for
-  synchronization any more, the note stays. If the row lost the name of the student or its
-  `REVERSE`, or if the user disabled the student, the note is only deleted if automatic
-  removal is turned on (`note_sync._why_outdated()`). For disabled students, there is always
-  a question first, which names them.
+  synchronization any more, the note stays, also if a row of another student has the same ID.
+  If the row lost the name of the student or its `REVERSE`, or if the user disabled the
+  student, the note is only deleted if automatic removal is turned on
+  (`NoteSync._why_outdated()`). For disabled students, there is always a question first,
+  which names them.
 - **Cards that the user moved** out of the add-on's decks are updated where they are, and
   stay even if their row is deleted. Then the note gets the tag `sheets2anki::kept` (see
   below). Those that were moved to another subdeck of the same deck go back once their row

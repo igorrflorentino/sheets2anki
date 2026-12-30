@@ -1561,7 +1561,12 @@ class NoteSync:
         if parts in self._displaced:
             # The row is still there. An error tells the user to rename one of the two.
             return ID_TAKEN
-        if not any(is_marked_for_sync(row.row) for row in self._rows[parts.row_id]):
+        rows = self._rows[parts.row_id]
+        # Each student may have rows of their own, with the same IDs.
+        rows = [row for row in rows if parts.student in row.students] or rows
+        if parts.is_reverse:
+            rows = [row for row in rows if has_reverse(row.row)] or rows
+        if not any(is_marked_for_sync(row.row) for row in rows):
             # The user switched the row off; its notes stay as they are.
             return SYNC_DISABLED
         return NOT_LISTED
