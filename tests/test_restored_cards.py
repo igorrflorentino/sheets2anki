@@ -251,28 +251,33 @@ class TestPlanning:
     @pytest.mark.parametrize(
         ("old", "new", "others", "is_alike"),
         [
-            ("S1#", "S1#0", [], True),
-            ("S1#0", "S1#", [], True),
-            ("S1#7", "S1#0", [], False),
-            ("S1#", "S2#0", [], False),
-            ("S1#", "S1#0", ["S1#0"], False),  # The backup knows this one, too.
+            ("S1#", "S1#0", {}, True),
+            ("S1#0", "S1#", {}, True),
+            ("S1#7", "S1#0", {}, False),
+            ("S1#", "S2#0", {}, False),
+            # The backup knows this one, too.
+            ("S1#", "S1#0", {"S1#0": 6}, False),
+            # Regression: it had no deck then, but this did not count.
+            ("S1#", "S1#0", {"S1#0": None}, True),
         ],
     )
     @pytest.mark.parametrize("has_deck", [False, True])
     def test_tabs_that_may_be_the_same(
         self, col, deck, old, new, others, is_alike, has_deck
     ):
-        def settings(*tabs):
-            gids = {tab: tab.partition("#")[2] or None for tab in tabs}
-            entries = {tab: {"sheet_gid": gid} for tab, gid in gids.items()}
+        def settings(decks):
+            entries = {
+                tab: {"sheet_gid": tab.partition("#")[2] or None, "local_deck_id": i}
+                for tab, i in decks.items()
+            }
             return cm.complete_meta({"decks": {}, "disconnected_decks": entries})
 
         note = deck.notes()["Ana_1"]
-        cm.save_meta(settings(new))
+        cm.save_meta(settings({new: 6}))
         cards = {1: made_card(new, note_id=note.id)}
 
         found = backup_decks._look_alikes(
-            col, {old: [5] if has_deck else []}, cards, settings(old, *others)
+            col, {old: [5] if has_deck else []}, cards, settings({old: 5} | others)
         )
 
         content = {(old, new): {("Ana_1", "Q?")}}

@@ -1607,6 +1607,42 @@ class TestLinksOfARestoredBackup:
         is_found = first_id in self.candidates()["S1#"]
         assert is_found is (has_marks or may_be_mixed)
 
+    @pytest.mark.parametrize(
+        ("has_notes", "sheet_id", "count", "is_found"),
+        [
+            (True, "S1", 2, False),
+            (True, "S1", 1, True),
+            (True, "S2", 2, True),
+            (False, "S1", 0, True),
+        ],
+    )
+    def test_a_deck_that_was_set_aside(
+        self, col, connect, has_notes, sheet_id, count, is_found
+    ):
+        """
+        Its name is no proof that another tab of the spreadsheet has it.
+
+        Args:
+            count: How many of its notes are foreign for a tab of the other spreadsheet.
+        """
+        first = connect("S1")
+        first.sync(ROW, ("2", "Q2?", "A2!", "true", "Ana"))
+        first_id, notes = first.deck_id, [note.id for note in first.notes().values()]
+        cm.disconnect_deck(first.url)
+        connect("S2", "Physics")
+        self.change_all(local_deck_id=77)
+        meta = cm.get_meta()
+        for key, info in cm.known_decks(meta).items():
+            if cm.spreadsheet_of(key) == sheet_id:
+                cm.add_foreign_notes(info, notes[:count])
+        cm.save_meta(meta)
+        if not has_notes:
+            col.remove_notes(notes)
+
+        decks.relink_local_decks(col)
+
+        assert (first_id in self.candidates()["S1#"]) is is_found
+
     def test_a_deck_with_nothing_else_is_not_mixed(self, col, two, add_basic):
         first_id, _ = two
         col.decks.remove([first_id])

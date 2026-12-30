@@ -12,7 +12,9 @@ from src.backup_settings import learn_decks
 from src.backup_settings import settings_to_restore
 from src.backup_settings import tell_tabs_apart
 from src.backup_settings import unite_tabs
+from src.backup_settings import with_former_links
 from src.backup_settings import with_present_tabs
+from src.backup_settings import with_united_tab
 from src.note_type_marks import Marks
 
 pytestmark = pytest.mark.unit
@@ -173,6 +175,117 @@ class TestTheSameTabUnderAnotherLink:
         [info] = cm.known_decks(meta).values()
         link = "https://docs.google.com/spreadsheets/d/S1/edit?gid=0#gid=0"
         assert (info["remote_deck_url"], info["followed_gid"]) == (link, None)
+
+    @pytest.mark.parametrize("connected", ["old", "new", "none"])
+    @pytest.mark.parametrize(("old", "new"), [("", "0"), ("0", "")])
+    def test_the_backup_knows_both(self, connected, old, new):
+        """Regression: the restore failed, because the present settings only had one then."""
+        decks = {
+            "old": entry(10, 1, gid=old or None, others=[9]),
+            "new": entry(None, 2, gid=new or None, local_deck_name="Another"),
+        }
+        is_connected = {"S1": decks.pop(connected)} if connected in decks else {}
+        gids = {"old": old, "new": new}
+        disconnected = {f"S1#{gids[key]}": info for key, info in decks.items()}
+        stored = settings(is_connected, disconnected)
+        before = copy.deepcopy(stored)
+
+        result = with_united_tab(stored, f"S1#{old}", f"S1#{new}")
+
+        key = "S1" if is_connected else f"S1#{new}"
+        assert known(result) == {key: (10, [9], ["2", "1"])}
+        info = cm.known_decks(result)[key]
+        assert info["local_deck_name"] == "Sheets2Anki::Biology"
+        assert (info["sheet_gid"] or "") == new
+        assert stored == before
+
+    @pytest.mark.parametrize("is_connected", [False, True])
+    def test_the_backup_knows_one(self, is_connected):
+        deck = entry(10, 1)
+        stored = settings(*({"S1": deck}, {}) if is_connected else ({}, {"S1#": deck}))
+        before = copy.deepcopy(stored)
+
+        result = with_united_tab(stored, "S1#", "S1#0")
+
+        assert known(result) == {"S1" if is_connected else "S1#0": (10, [], ["1"])}
+        [info] = cm.known_decks(result).values()
+        assert info["sheet_gid"] == "0"
+        assert stored == before
+
+
+class TestADeckThatGoesOnWithAnotherLink:
+    """
+    A synchronization went on with the deck that the same tab had under another link. When
+    the backup was made, the link that is connected now had none.
+    """
+
+    @pytest.fixture
+    def stored(self):
+        return settings({"S1": entry(None, gid="0")}, {"S1#": entry(10, 1)})
+
+    def test_it_gets_the_former_link(self, stored):
+        current = settings({"S1": entry(10, 1, gid="0")})
+        before = copy.deepcopy(current)
+
+        result = with_former_links(current, stored)
+
+        [info] = result["decks"].values()
+        link = "https://docs.google.com/spreadsheets/d/S1/edit"
+        assert (info["remote_deck_url"], info["sheet_gid"]) == (link, None)
+        assert result["disconnected_decks"] == {}
+        assert known(result) == known(current)
+        assert current == before
+
+    @pytest.mark.parametrize("is_connected", [False, True])
+    def test_both_change_places(self, stored, is_connected):
+        """The other link has another deck now."""
+        first, other = entry(10, 1, gid="0"), entry(20, 2)
+        current = (
+            settings({"S1": first}, {"S1#": other})
+            if is_connected
+            else settings({"S1": other}, {"S1#0": first})
+        )
+
+        result = with_former_links(current, stored)
+
+        decks = {
+            tab: info["local_deck_id"] for tab, info in cm.decks_by_tab(result).items()
+        }
+        assert decks == {"S1#": 10, "S1#0": 20}
+        [info] = result["decks"].values()
+        assert info["local_deck_id"] == (10 if is_connected else 20)
+
+    @pytest.mark.parametrize(
+        "current",
+        [
+            # It has the link of the backup already.
+            settings({"S1": entry(10, 1)}, {"S1#0": entry(20, 2, gid="0")}),
+            # It has another deck.
+            settings({"S1": entry(20, 1, gid="0")}),
+            # The backup does not know this link. So this may be another tab.
+            settings({"S1": entry(10, 1, gid="5")}),
+            # That is another spreadsheet.
+            settings({"S2": entry(10, 1, gid="0")}),
+            settings({"S1": entry(None, gid="0")}, {"S1#": entry(None)}),
+        ],
+    )
+    def test_nothing_to_change(self, stored, current):
+        stored["decks"]["S2"] = entry(None, gid="0")
+
+        assert with_former_links(current, stored) == current
+
+    def test_each_had_a_deck(self):
+        """The restore finds out itself that both go back to these."""
+        stored = settings({"S1": entry(20, 2, gid="0")}, {"S1#": entry(10, 1)})
+        current = settings({"S1": entry(10, 1, gid="0")})
+
+        assert with_former_links(current, stored) == current
+
+    def test_none_has_a_deck(self):
+        stored = settings({"S1": entry(None, gid="0")}, {"S1#": entry(None)})
+        current = settings({"S1": entry(None, gid="0")})
+
+        assert with_former_links(current, stored) == current
 
 
 class TestAnotherTabUnderTheSameLink:

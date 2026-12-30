@@ -1041,10 +1041,15 @@ def _go_on_with_fitting_deck(col: Any, deck_key: str, remote_deck: RemoteDeck) -
     """
     info = get_remote_decks()[deck_key]
     same_tab = _same_tab_with_other_link(col, info, remote_deck)
+    fitting, others = None, set[int]()
     if same_tab:
         before = get_disconnected_decks()[same_tab]
-        fitting, others = local_deck(col, before), _notes_of(col, before)
-    else:
+        # A restore may have brought back a deck that the settings do not know.
+        title, others = before["remote_deck_name"], _notes_of(col, before)
+        fitting = local_deck(col, before)
+        fitting = fitting or _deck_with_notes_of(col, title, same_tab, remote_deck)
+    if not fitting:
+        same_tab = None
         fitting, others = _deck_next_to(col, deck_key, info, remote_deck)
     if not fitting:
         return False
@@ -1139,6 +1144,23 @@ def _set_aside(col: Any, deck_key: str) -> None:
     update_deck_info(deck_key, **{name: info[name] for name in changed})
 
 
+def _is_set_aside(col: Any, deck: dict[str, Any], deck_key: str) -> bool:
+    """
+    Checks whether all notes of the add-on in a deck are ``foreign_notes`` of a tab of this
+    spreadsheet. Then its name is no proof that another tab has it.
+    """
+    foreign = {
+        note_id
+        for key, info in get_known_decks().items()
+        if spreadsheet_of(key) == spreadsheet_of(deck_key)
+        for note_id in foreign_notes(info)
+    }
+    tree = anki_ops.deck_tree_ids(col, deck["id"])
+    notes = {*anki_ops.note_ids_of_types(col, anki_ops.add_on_note_type_ids(col))}
+    notes.intersection_update(anki_ops.note_ids_in_decks(col, tree))
+    return bool(notes) and notes <= foreign
+
+
 def set_notes_aside(col: Any, deck_info: dict[str, Any], notes: set[int]) -> None:
     """
     Makes notes foreign for a tab that has another local deck now than the one they are in.
@@ -1231,6 +1253,7 @@ def relink_local_decks(
             if (
                 not deck
                 or is_replaced(tab, deck)
+                or _is_set_aside(col, deck, key)
                 or not _can_adopt(col, deck, key, title, may_be_mixed=may_be_mixed)
             ):
                 continue

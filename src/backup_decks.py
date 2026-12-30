@@ -32,7 +32,7 @@ from .backup_import import import_next_to
 from .backup_settings import go_back_to_deck
 from .backup_settings import settings_to_restore
 from .backup_settings import unite_tabs
-from .backup_settings import with_other_tab
+from .backup_settings import with_united_tab
 from .backup_settings import without_notes
 from .config_manager import ANY_NOTE_TYPE
 from .config_manager import add_foreign_notes
@@ -670,16 +670,18 @@ def _look_alikes(
 ) -> dict[tuple[str, str], set[tuple[str, str]]]:
     """
     Returns the tabs that may be the same as one in the backup, with their content: one of
-    both links did not name the tab, and the one in the backup has no deck any more.
+    both links did not name the tab, each only has a deck on one side, and that in the backup
+    does not exist any more.
     """
     now, then = decks_by_tab(get_meta()), decks_by_tab(stored)
     notes = defaultdict(set)
     for card in cards.values():
         notes[card.origin.tab].add(card.note_id)
+    had_deck = {tab for tab, info in then.items() if info["local_deck_id"]}
     return {
         (old, new): _contents(col, notes[new])
         for old, deck_ids in local_decks.items()
-        for new in now.keys() - then.keys()
+        for new in now.keys() - had_deck
         if spreadsheet_of(old) == spreadsheet_of(new)
         and (then[old]["sheet_gid"] is None) != (now[new]["sheet_gid"] is None)
         and not deck_ids
@@ -1893,7 +1895,7 @@ def _unite(start: _Start, pairs: list[tuple[str, str]]) -> None:
     """Makes one of two tabs, wherever a restore starts with both."""
     for old, new in pairs:
         unite_tabs(start.present, old, new)
-        start.stored = with_other_tab(start.stored, old, new)
+        start.stored = with_united_tab(start.stored, old, new)
     start.marks = with_other_tabs(start.marks, dict(pairs))
 
 

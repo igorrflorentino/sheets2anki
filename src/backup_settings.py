@@ -37,6 +37,30 @@ NO_NOTES: dict[str, Any] = {
 }
 
 
+def with_former_links(
+    current: dict[str, Any], stored: dict[str, Any]
+) -> dict[str, Any]:
+    """
+    Returns the present settings in which local decks belong to the same tab as in a backup,
+    if the one that has them now had none then.
+
+    A synchronization may go on with the deck that the same tab has under another link (see
+    ``decks.ensure_local_deck``). Without this, the restored notes would count as those of
+    one tab, and the present ones as those of another. If both had a deck, the restore finds
+    out itself that they have to go back to these.
+    """
+    then = decks_by_tab(stored)
+    without_deck = {tab for tab, info in then.items() if not info["local_deck_id"]}
+    for tab in then:
+        now = decks_by_tab(current)
+        for here in without_deck & now.keys() - {tab}:
+            is_same_spreadsheet = spreadsheet_of(here) == spreadsheet_of(tab)
+            is_same_deck = now[here]["local_deck_id"] == then[tab]["local_deck_id"]
+            if tab not in without_deck and is_same_spreadsheet and is_same_deck:
+                current = with_other_tab(current, here, tab)
+    return current
+
+
 def tell_tabs_apart(
     stored: dict[str, Any], current: dict[str, Any], marks: Marks
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -151,12 +175,17 @@ def changed_tabs(before: dict[str, Any], after: dict[str, Any]) -> dict[str, str
 
 
 def with_other_tab(stored: dict[str, Any], old: str, new: str) -> dict[str, Any]:
-    """Returns settings with the link of another tab for one of the tabs."""
+    """
+    Returns settings with the link of another tab for one of the tabs. If they have the other
+    one, too, both change places.
+    """
     stored = copy.deepcopy(stored)
-    decks_by_tab(stored)[old].update(_link_of(new))
-    disconnected = stored["disconnected_decks"]
-    if old in disconnected:
-        disconnected[new] = disconnected.pop(old)
+    tabs, disconnected = decks_by_tab(stored), stored["disconnected_decks"]
+    links = {old: new, new: old} if new in tabs else {old: new}
+    left = {tab: disconnected.pop(tab) for tab in links if tab in disconnected}
+    for tab, link in links.items():
+        tabs[tab].update(_link_of(link))
+    disconnected.update({links[tab]: info for tab, info in left.items()})
     return stored
 
 
@@ -189,6 +218,20 @@ def unite_tabs(current: dict[str, Any], old: str, new: str) -> None:
         # The first one is connected, so the other one is not.
         current["decks"][spreadsheet_of(old)].update({**united, **_link_of(new)})
         del current["disconnected_decks"][new]
+
+
+def with_united_tab(stored: dict[str, Any], old: str, new: str) -> dict[str, Any]:
+    """
+    Returns the settings of a backup with the link of another tab for one of the tabs, after
+    they turned out to be the same. If they have the other one, too, it had no deck.
+    """
+    stored = copy.deepcopy(stored)
+    then = decks_by_tab(stored)
+    if new not in then:
+        return with_other_tab(stored, old, new)
+    set_local_deck(then[new], then[old]["local_deck_id"], then[old]["local_deck_name"])
+    unite_tabs(stored, old, new)
+    return stored
 
 
 def learn_decks(current: dict[str, Any], stored: dict[str, Any]) -> None:

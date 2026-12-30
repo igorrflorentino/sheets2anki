@@ -391,3 +391,100 @@ class TestKeptNotes:
         assert in_decks(col) == notes(one, 30, FIRST) | notes(two, 40, SECOND)
         assert (restored.kept_cards, restored.deleted_cards) == (12, 0)
         check((two, SECOND), (one, FIRST))
+
+
+class TestTakingARestoreBack:
+    """The safety backup knows what the first restore has brought back."""
+
+    @IDS
+    @BOTH_LINKS
+    @pytest.mark.parametrize("has_other_link", [False, True])
+    @pytest.mark.parametrize("since", [[], [2], [1], [1, 2], [2, 1]])
+    def test_two_units(
+        self,
+        col,
+        connect,
+        publish,  # noqa: F811
+        check,
+        gid,
+        step,
+        has_other_link,
+        since,
+    ):
+        """
+        Args:
+            since: The units that were synchronized after the first restore.
+        """
+        both = one, two, _ = units(step)
+        first = connect(one, 30, gid)
+        connect(two, 40, other_link(gid) if has_other_link else gid)
+        restored = bs.restore_backup(first)
+        assert in_decks(col) == notes(one, 30, FIRST) | notes(two, 40, SECOND)
+        for number in since:
+            publish(both[number - 1])
+            assert sync() == {"unchanged": 12}
+
+        again = bs.restore_backup(restored.safety_backup)
+
+        # Regression: if both had different kinds of links, and the rows of the second one
+        # were synchronized last, it was there twice, also in the deck of the first one.
+        assert in_decks(col) == notes(one, 30, SECOND) | notes(two, 40, FIRST)
+        assert (again.kept_cards, again.deleted_cards) == (12, 0)
+        links = ("Biology",) if has_other_link else ()
+        assert (restored.other_links, again.other_links) == (links, links)
+        check((two, FIRST), (one, SECOND))
+
+    @BOTH_LINKS
+    def test_the_same_unit(self, col, connect, gid):
+        """The user has connected it again, each time with the other kind of link."""
+        one, *_ = units(0)
+        first = connect(one, 30, gid)
+        connect(one, 40, other_link(gid))
+        restored = bs.restore_backup(first)
+        connect(one, 50, gid)
+
+        again = bs.restore_backup(restored.safety_backup)
+
+        # Regression: it was there twice, because the safety backup knew both links.
+        assert in_decks(col) == notes(one, 40, FIRST)
+        assert (again.kept_cards, again.deleted_cards) == (0, 0)
+        assert connected_deck() == FIRST
+        assert sync() == {"unchanged": 12}
+
+
+@pytest.mark.parametrize("was_synchronized", [False, True])
+def test_the_connected_link_had_no_deck(
+    col,
+    publish,  # noqa: F811
+    connect,
+    add_deck,
+    study_new,
+    tmp_path,
+    was_synchronized,
+):
+    """
+    When the backup was made, the notes had the other kind of link. Since then, their rows
+    are back, and they were created again.
+    """
+    one, two, _ = units(0)
+    connect(one, 30)
+    [info] = cm.get_remote_decks().values()
+    deck_manager._disconnect(info["remote_deck_url"], delete_local_data=False)
+    add_deck(publish(two, "0"))
+    if was_synchronized:
+        assert sync() == {"created": 12}
+    assert connected_deck() == SECOND
+    anki_ops.remove_decks(col, own_area(col, "S1"))
+    bs.create_backup(tmp_path / "b.zip", with_deck=True)
+    anki_ops.remove_decks(col, own_area(col, "S1#"))
+    publish(one)
+    assert sync() == {"created": 12}
+    study_new(40)
+
+    restored = bs.restore_backup(tmp_path / "b.zip")
+
+    # Regression: the unit was there twice.
+    assert in_decks(col) == notes(one, 30, FIRST)
+    assert (restored.kept_cards, restored.deleted_cards) == (0, 0)
+    assert connected_deck() == FIRST
+    assert sync() == {"unchanged": 12}

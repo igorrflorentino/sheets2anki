@@ -39,6 +39,7 @@ from .backup_settings import is_key_in_cards
 from .backup_settings import learn_decks
 from .backup_settings import settings_to_restore
 from .backup_settings import tell_tabs_apart
+from .backup_settings import with_former_links
 from .backup_settings import with_present_tabs
 from .compat import mw
 from .decks import apply_marks
@@ -463,7 +464,7 @@ class Restored:
 
 def _prepare(
     col: Any, contents: Contents, with_deck: bool
-) -> tuple[dict[str, Any], dict[str, Any], str]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, str | None], str]:
     """
     Tells the present settings about all decks in a backup, and saves the present state.
 
@@ -471,14 +472,17 @@ def _prepare(
         with_deck: The decks are about to be replaced, too.
 
     Returns:
-        ``(stored, before, path)``: the settings in the backup with the tabs of today (see
-        ``with_present_tabs``), the present ones as they were before, and the path of the
-        safety backup.
+        ``(stored, before, tabs, path)``: the settings in the backup with the tabs of today
+        (see ``with_present_tabs``), the present ones as they were before, the tabs that
+        were connected (see ``_finish``), and the path of the safety backup.
     """
     marks = Marks(col)
     # Settings that are damaged beyond repair are what a restore has to fix. From here on,
     # they count as the defaults.
-    stored, before = tell_tabs_apart(contents.settings, get_meta_or_defaults(), marks)
+    present = get_meta_or_defaults()
+    before = with_former_links(present, contents.settings)
+    changed = _tabs(present).items() - _tabs(before).items()
+    stored, before = tell_tabs_apart(contents.settings, before, marks)
     # Then, or if the add-on was installed again, only the backup knows which decks in
     # Anki are those of a spreadsheet.
     stored = with_present_tabs(stored, before, marks)
@@ -497,7 +501,7 @@ def _prepare(
             f"Nothing was restored, because the current state could not be saved "
             f"first: {e}"
         ) from e
-    return stored, before, path
+    return stored, before, {**_tabs(before), **dict(changed)}, path
 
 
 def _tabs(settings: dict[str, Any]) -> dict[str, str | None]:
@@ -517,7 +521,7 @@ def _finish(
 
     Args:
         stored: The settings in the backup.
-        tabs: Those that were connected before, see ``_tabs``.
+        tabs: Those that were connected before, by the key of the spreadsheet.
         restored: The result so far. The restore itself is complete, whatever happens here.
         separate: The tabs whose restored notes got a deck of their own.
     """
@@ -557,13 +561,13 @@ def restore_settings(path: str | Path) -> Restored:
     col = _collection()
     contents = read_backup(path)
     with undone_on_failure():
-        stored, before, safety_backup = _prepare(col, contents, with_deck=False)
+        stored, _, tabs, safety_backup = _prepare(col, contents, with_deck=False)
         meta = settings_to_restore(get_meta(), stored, with_decks=False)
         restore_meta(meta)
         later_notes = LaterNotes(col, meta, stored, contents.created)
         relink_local_decks(col, is_replaced=later_notes.have_replaced)
     _log(f"Settings restored from {path}")
-    return _finish(col, contents.settings, _tabs(before), Restored(safety_backup))
+    return _finish(col, contents.settings, tabs, Restored(safety_backup))
 
 
 def restore_backup(path: str | Path) -> Restored:
@@ -588,7 +592,7 @@ def restore_backup(path: str | Path) -> Restored:
     with _temporary_folder() as folder, undone_on_failure():
         with _open(path) as archive:
             package = archive.extract(DECK_FILE, folder)
-        stored, before, safety_backup = _prepare(col, contents, with_deck=True)
+        stored, before, tabs, safety_backup = _prepare(col, contents, with_deck=True)
         known_tabs = decks_by_tab(before).keys() | left_tabs
         marks_then = with_other_tabs(contents.marks, changed_tabs(settings, stored))
         replaced = replace_decks(
@@ -596,7 +600,7 @@ def restore_backup(path: str | Path) -> Restored:
         )
     _log(f"Backup restored from {path}: {replaced}")
     restored = Restored(safety_backup, replaced.kept, replaced.deleted)
-    restored = _finish(col, settings, _tabs(before), restored, replaced.separate)
+    restored = _finish(col, settings, tabs, restored, replaced.separate)
     # Only the last changes of the card templates are left there. The next synchronization
     # would make them again.
     with contextlib.suppress(Exception):

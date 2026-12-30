@@ -575,7 +575,8 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   the present ones. A question is still the same if only its format, the case of its first
   letter or the punctuation at its end has changed (`backup_decks._plain()`). But if the present
   notes are in the deck that the backup has, they are replaced: the user may want to go back
-  because it was a mistake to replace the rows.
+  because it was a mistake to replace the rows. Only those stay there that no sync creates
+  again, such as the ones that a former restore has brought back.
 - The present deck may also have notes that the backup has: the user refused to delete them
   when their rows were gone, or moved them there. These go back into the restored deck. If they
   were created again in the meantime, the restored ones replace them, unless the user has
@@ -586,6 +587,10 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   into one deck. So after the import, the restore compares the notes of decks with the same
   name, and starts again with these decks kept apart (`backup_decks._mixed_decks()`). But a deck
   in which the user has put cards of their own keeps its name.
+- A sync may have gone on with a deck that the same tab had under the other kind of link. If the
+  link that is connected now had no deck when the backup was made, this deck gets its former
+  link back first (`backup_settings.with_former_links()`). Otherwise, its notes would count as
+  those of another tab than the ones in the backup, and all of them would exist twice.
 - A sync may have gone on with another deck since the backup was made (see the next point). If
   the former one is still here, or the backup has both, the restore goes back to the former
   one, and sets the present one aside, as that sync did (`backup_decks._go_back()`). What the
