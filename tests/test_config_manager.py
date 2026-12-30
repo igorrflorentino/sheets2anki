@@ -14,6 +14,8 @@ pytestmark = pytest.mark.unit
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 URL = "https://docs.google.com/spreadsheets/d/SHEET1/edit?usp=sharing"
+# A folder that only another system than this one knows
+FOREIGN = "/Users/ana/Backups" if os.name == "nt" else "C:\\Users\\ana\\Backups"
 
 
 @pytest.fixture
@@ -635,8 +637,9 @@ class TestAutomaticBackup:
     def test_a_chosen_folder(self):
         cm.set_auto_backup_config(directory="~/my backups")
 
-        assert cm.get_auto_backup_directory() == os.path.expanduser("~/my backups")
-        assert os.path.isdir(os.path.expanduser("~/my backups"))
+        folder = pathlib.Path.home() / "my backups"
+        assert cm.get_auto_backup_directory() == str(folder)
+        assert folder.is_dir()
 
     def test_an_impossible_folder_is_not_replaced(self, tmp_path):
         """A backup in a temporary folder is a backup the user will not find."""
@@ -646,9 +649,7 @@ class TestAutomaticBackup:
         with pytest.raises(OSError):
             cm.get_auto_backup_directory()
 
-    @pytest.mark.parametrize(
-        "folder", ["C:\\Users\\ana\\Backups", "Backups", "~nobody_here/Backups"]
-    )
+    @pytest.mark.parametrize("folder", [FOREIGN, "Backups", "~nobody_here/Backups"])
     def test_a_folder_of_another_computer(self, tmp_path, monkeypatch, folder):
         # Regression: it became a folder below the one Anki was started from.
         monkeypatch.chdir(tmp_path)

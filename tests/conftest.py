@@ -36,6 +36,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # The web engine cannot start its sandbox in most containers, and finds no graphics card.
 os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+if sys.platform == "win32":
+    # Without a screen, Qt does not find the fonts of Windows. Each letter would be a box.
+    fonts = os.path.join(os.environ["SYSTEMROOT"], "Fonts")
+    os.environ.setdefault("QT_QPA_FONTDIR", fonts)
 
 import anki.lang
 

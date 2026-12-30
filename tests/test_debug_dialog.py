@@ -93,7 +93,7 @@ def test_a_failure_to_turn_it_off(log, dialogs, request):
 
 class TestLog:
     def test_refresh_keeps_the_position(self, dialog, log, click):
-        log.write_text("\n".join(f"line {i}" for i in range(500)), encoding="utf-8")
+        log.write_bytes("\n".join(f"line {i}" for i in range(500)).encode())
         click(dialog, "Refresh")
         assert "Size: 4.3 KB | Lines: 500" in dialog.path_label.text()
         scroll_bar = dialog.log_viewer.verticalScrollBar()
