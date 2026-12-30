@@ -14,6 +14,7 @@ from src.note_type_marks import Marks
 from src.note_type_marks import move_marks
 from src.note_type_marks import put_mark
 from src.note_type_marks import remove_later_marks
+from tests.conftest import counts
 from tests.conftest import without_marks
 
 pytestmark = pytest.mark.integration
@@ -559,6 +560,64 @@ class TestReconnecting:
 
         assert in_doubt == {"S1#0": "0"}
         assert (again.deck_id, again.info["sheet_gid"]) == (deck_id, gid)
+
+    @pytest.fixture
+    def gone(self, col, connect, remote_deck):
+        """
+        Returns the information about two tabs: one whose link names it, and the first one of
+        that time. The deck and the notes of the first one do not exist here any more.
+        """
+        entries = []
+        for gid, content in (("7", self.TAB_7), (None, self.TAB_8)):
+            deck = connect("S1", gid=gid, content=remote_deck(*content))
+            deck.sync(*content)
+            entries.append(deck.info)
+            cm.disconnect_deck(deck.url)
+        deck_id = entries[1]["local_deck_id"]
+        anki_ops.remove_decks(col, anki_ops.deck_tree_ids(col, deck_id))
+        return entries
+
+    @pytest.mark.parametrize("is_downloaded", [True, False])
+    def test_a_link_of_a_tab_that_is_gone(
+        self, col, web, connect, remote_deck, gone, is_downloaded
+    ):
+        """The user has put the other tab in front, and that one still has its deck."""
+        tab, first = gone
+        link, content = web.url("S1"), remote_deck(*self.TAB_7)
+        assert decks.tabs_in_doubt(col, link, content) == {"S1#7": "7"}
+        other_tabs = {"S1#7": content} if is_downloaded else {}
+
+        again = connect("S1", content=content, other_tabs=other_tabs)
+
+        assert again.deck_id == tab["local_deck_id"]
+        assert again.info["deletion_declined"] is not is_downloaded
+        # The link is still the one that the user has chosen here. What is known of its
+        # former tab stays, in case the notes come back from another computer.
+        assert again.info["sheet_gid"] is None
+        assert first["local_deck_id"] in again.info["other_deck_ids"]
+        assert first["note_types"].keys() <= again.info["note_types"].keys()
+        assert counts(again.sync(*self.TAB_7)) == {"unchanged": len(self.TAB_7)}
+
+    def test_a_tab_that_is_gone_and_cannot_be_read(self, connect, gone):
+        """Nothing tells that it is the other one now."""
+        tab, _ = gone
+        again = connect("S1", content=None)
+        assert again.deck_id != tab["local_deck_id"]
+        assert not again.info["deletion_declined"]
+
+    @pytest.mark.parametrize("is_declined", [False, True])
+    def test_what_is_known_of_a_tab_that_is_gone(
+        self, connect, remote_deck, gone, is_declined
+    ):
+        """It has other rows than the other tab, so it starts anew."""
+        meta = cm.get_meta()
+        meta["disconnected_decks"]["S1#"]["deletion_declined"] = is_declined
+        cm.save_meta(meta)
+
+        again = connect("S1", content=remote_deck(*self.TAB_8))
+
+        assert again.info["deletion_declined"] is is_declined
+        assert again.sync(*self.TAB_8).created == len(self.TAB_8)
 
     def test_two_entries_of_one_tab(self, col, connect, remote_deck):
         """It has two decks, and the marks tell which one it goes on with."""

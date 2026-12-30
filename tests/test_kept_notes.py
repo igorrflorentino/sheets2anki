@@ -563,7 +563,8 @@ class TestKeptNotesInsteadOfNewOnes:
         assert counts(deck.sync(*self.ROWS)) == {"unchanged": 12}
 
     @pytest.mark.parametrize(
-        "use", ["study", "suspend", "flag", "filter", "move", "tag", "field"]
+        "use",
+        ["study", "forget", "suspend", "flag", "filter", "move", "tag", "field"],
     )
     def test_a_new_one_that_is_in_use(self, col, deck, old, study, use):
         """Something of the user would be gone without it."""
@@ -571,6 +572,9 @@ class TestKeptNotesInsteadOfNewOnes:
         [card_id] = note.card_ids()
         if use == "study":
             study(note, reviews=1)
+        elif use == "forget":
+            study(note, reviews=1)
+            col.sched.schedule_cards_as_new([card_id])
         elif use == "suspend":
             col.sched.suspend_cards([card_id])
         elif use == "flag":
@@ -604,6 +608,26 @@ class TestKeptNotesInsteadOfNewOnes:
         # Saying it once is enough.
         config_manager.update_deck_sync_status(deck.url)
         assert not deck.sync(*self.ROWS).warnings
+
+    def test_a_new_one_with_a_card_in_use(self, col, switch_to, students, study):
+        """The user has not studied the other one yet."""
+        students("Ana")
+        row = ("1", "{{c1::one}} {{c2::two}}", "a", "true", "Ana")
+        deck = switch_to("0", row, *self.OTHERS)
+        deck.sync(row, *self.OTHERS)
+        old = deck.notes()["Ana_1"]
+        col.set_user_flag_for_cards(3, old.card_ids())
+        deck = switch_to("7", row)
+        assert deck.sync(row).created == 1
+        study(new := deck.notes()["Ana_1"])
+        switch_to("0", *self.OTHERS)
+        col.tags.bulk_add([old.id], cols.KEPT_TAG)
+
+        stats = switch_to("7", row).sync(row)
+
+        assert counts(stats) == {"unchanged": 1}
+        assert deck.notes()["Ana_1"].id == new.id
+        assert col.find_notes(f"nid:{old.id}") == [old.id]
 
     def test_an_old_one_that_is_not_in_use(self, col, deck, old):
         """It has nothing that the new one does not have."""
