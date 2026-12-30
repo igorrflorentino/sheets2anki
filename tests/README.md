@@ -32,7 +32,8 @@ python -m pytest --pdb    # start the debugger at a failure
 ```
 
 On Linux, Qt needs a few system libraries. The job "Tests and coverage" in
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) lists them.
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) lists them. The CI also runs the
+tests on Windows and macOS.
 
 ## Coverage
 
@@ -104,4 +105,6 @@ def test_a_removed_row_removes_its_note(connect):
   check it, too.
 - Do not compare the sizes of texts with fixed numbers: they depend on the fonts of the
   computer, and the CI has others than you.
+- Do not depend on the system. On Windows, paths, line endings and the texts of errors are
+  others, and a file that is open cannot be deleted.
 - The vendored code in `libs/` is not tested.

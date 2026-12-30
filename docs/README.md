@@ -338,24 +338,34 @@ history:
   a failed download.
 - **The review history belongs to the question.** So the add-on asks before that of many notes
   ends up with other ones, and if the answer is "no", nothing in the deck changes
-  (`NoteSync._may_replace()`). There are four cases:
+  (`NoteSync._may_replace()`). There are five cases:
   - At least 3 questions only have other IDs now (`RemoteDeck.renumbered()`): the user has
     numbered the rows again, for example after they inserted one in the middle. This includes
     rows that are not synchronized any more, or are for another student now. Their notes stay
     in Anki, but a new row that has their former ID would change them. If no row does that, and
     the student gets no new note for one of the questions, nobody is asked: then the user may
     only have deleted rows whose questions are also in a draft.
-  - At least 3 notes would get the question of another note that is in a deck of the user's own
+  - At least 3 notes would get the question of another note that is in another deck
     (`NoteSync._of_other_notes()`). The rows may be those of an earlier unit of a course: the
-    user has kept its notes, or a restored backup has brought them back.
+    user has moved its notes to a deck of their own, or a restored backup has put them next to
+    the present ones.
+  - At least 3 notes would get the question of another row with their ID, although their own
+    one is still in the spreadsheet (`RemoteDeck.beside_their_rows()`). Perhaps the user has
+    numbered the rows of the next unit from 1 again, and those of the last one are not marked
+    for synchronization any more, or are for another student now.
   - Of at least 10 questions, almost none is still there: fewer than a tenth, or only one,
     because all tabs may begin with the same example. And most rows that have a note have
     another question (`RemoteDeck.is_unrelated_to()`). Perhaps another tab is the first one
     now, and the link does not name any. If it does not, 3 questions are enough, or 4 if one of
     them is left.
   - More than 2 notes are about to be deleted, almost none of all questions is still there,
-    but there are other rows, and the link names no tab (`NoteSync._has_other_rows()`). If it
+    but there are new rows, and the link names no tab (`NoteSync._has_other_rows()`). If it
     does, the user has replaced the rows, and is only asked before the old notes are deleted.
+
+  Several rows may have the same question, such as "Definition?" for each concept. Then the
+  answers tell them apart (`RemoteDeck.identity()`): in the first three cases, and when the
+  sync looks for the note of a row. But whose a whole deck is, and whether another tab is the
+  first one now, only the questions tell: the user may have changed all answers.
 
   Some notes stay as they are although no row asks for them: the user has moved them to
   another deck, or their row lost the name of the student. They may be outdated for long, so
@@ -365,14 +375,15 @@ history:
   own. So they do not vouch for the notes in this deck, unless it has some with these, too:
   then the user has only moved a subdeck. Notes that are only known by their questions do not
   vouch for the others either (`NoteSync._witnesses()`): they may be those of an earlier unit.
-- If at least 10 notes and 30 % of a deck are about to be deleted, or all of its notes and more
-  than 2, the add-on asks first (`note_sync.is_mass_deletion()`). Those that the user moved to
-  other decks do not count for this. After a "no", it asks before every deletion in this deck
-  until there is nothing left to delete. This is stored as `deletion_declined`.
+- If at least 10 notes and 30 % of a deck are about to be deleted, or more than 2 and almost
+  none is left, the add-on asks first (`note_sync.is_mass_deletion()`). Those that the user
+  moved to other decks do not count for this. After a "no" to this or to one of the questions
+  above, it asks before every deletion in this deck until there is nothing left to delete. This
+  is stored as `deletion_declined`.
 - **The notes that the user kept get the tag `sheets2anki::kept`** (`KEPT_TAG`). It is in the
   collection, so other computers ask before they delete them, too, and so does this one if its
   settings are lost. New rows often get the number of a deleted one. So a row that has the ID
-  of such a note, but another question, gets a note of its own. If its row is back with the
+  of such a note, but another question, gets a note of its own. If the row is back with the
   same question, the note goes on, and loses the tag. Notes that the user had moved to another
   deck before their row was deleted get the tag, too, although nobody asked about them.
 - **The rows of kept notes may be in another tab now.** If the user connects that one instead
@@ -565,6 +576,11 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   letter or the punctuation at its end has changed (`backup_decks._plain()`). But if the present
   notes are in the deck that the backup has, they are replaced: the user may want to go back
   because it was a mistake to replace the rows.
+- A sync may have gone on with another deck since the backup was made (see the next point). If
+  the former one is still here, or the backup has both, the restore goes back to the former
+  one, and sets the present one aside, as that sync did (`backup_decks._go_back()`). What the
+  backup does not have of the present one stays in it. Otherwise, the notes of two units would
+  end up in one deck.
 - The restore cannot know which of two such decks is right. The backup may be from a computer
   that was ahead, or the user may put the former rows back. So the present one stays connected
   at first, but a sync goes on with the other one if more of the rows are from there, and fewer
@@ -640,7 +656,8 @@ request, every merge into `main`, and every release:
 
 | Job | Checks |
 | :--- | :--- |
-| Tests and coverage | All tests; at least 95 % of `src/` and `scripts/` are covered. |
+| Tests and coverage | All tests, on Linux; at least 95 % of `src/` and `scripts/` are covered. |
+| Tests on Windows, Tests on macOS | All tests again. A release does not wait for them. |
 | Lint, complexity, file length and types | `ruff` (with a cyclomatic complexity of at most 10), `black`, `check_loc.py` (at most 3000 lines per file), `mypy`. |
 | Packages | Both packages can be built and are valid. |
 | Attach the packages to the release | Only for releases, after the others: the tag is the version, and the packages are attached. |

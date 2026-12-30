@@ -76,7 +76,7 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 | :--- | :--- |
 | A new row | A new note. |
 | A changed row | The note changes and keeps its review history. |
-| The questions get other IDs, almost all of them change, or almost all rows are others | The add-on asks before it changes anything, because the review history belongs to the question. This may also mean that you put another tab in front: the link of the button `Share` always leads to the first one. |
+| Several questions have other IDs now, other rows have their IDs, or almost all questions or rows are others | The add-on asks before it changes anything, because the review history belongs to the question. This may also mean that you put another tab in front: the link of the button `Share` always leads to the first one. |
 | `SYNC` is no longer marked | The note stays as it is, as long as the row keeps its `ID`. |
 | A row is deleted | The note is deleted. The add-on asks first if that would affect many notes at once, or if they may be those of another spreadsheet. Notes that you keep get the tag `sheets2anki::kept`, and stay as they are, even if a new row gets their ID. The next sync asks again, unless you move them to a deck of your own. Those that already are in one stay without a question. If the rows are in another tab now, keep the notes, disconnect the deck without its local data, and add that tab: they go on there with their review history, if the rows have the same IDs, and you have not studied them there yet. |
 | A name is removed from `STUDENTS`, or `REVERSE` is emptied | The note stays as it is, unless you turned on the automatic removal in `Configure Students Globally`. |
@@ -96,7 +96,7 @@ The template ships with a full set of columns, but only three are required in th
 
 | Column | Description | Example |
 | :--- | :--- | :--- |
-| `ID` | Stable unique identifier used to track each card across syncs. Do not edit or reuse it: a note with another ID is a new note, without review history. If rows share an ID, each student only gets the last of them. | `Q101` |
+| `ID` | Stable unique identifier used to track each card across syncs. Do not edit or reuse it: a note with another ID is a new note, without review history. If rows share an ID, each student only gets the last one that is marked for synchronization. | `Q101` |
 | `QUESTION` | Front of the card. With `{{c1::...}}` in it, the card becomes a cloze card. | `Capital of France?` |
 | `ANSWER` | Back of the card. | `Paris` |
 

@@ -83,10 +83,10 @@ In these cases, notes were deleted and created again, and all their cards were n
 
 **New:** the add-on asks before the review history of several notes ends up with other
 questions, or gets lost. That happens if you number the rows again, for example after you
-inserted one in the middle, if you put back the rows of another unit, whose notes you keep in a
-deck of your own, or if you put another tab in front: the link of the button "Share" always
-leads to the first one. If you say no, nothing in the deck changes, and you can correct the
-spreadsheet.
+inserted one in the middle, if new rows get the IDs of old ones that are still there, but not
+marked for `SYNC`, if you put back the rows of another unit, whose notes you keep in a deck of
+your own, or if you put another tab in front: the link of the button "Share" always leads to the
+first one. If you say no, nothing in the deck changes, and you can correct the spreadsheet.
 
 ### 🐛 Other corrections
 **Cards and AI buttons**
