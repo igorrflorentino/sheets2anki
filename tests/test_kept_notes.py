@@ -228,6 +228,154 @@ class TestKeptNotes:
         )
         assert self.tagged(col) == [key]
 
+    @pytest.mark.parametrize("is_moved", [False, True])
+    @pytest.mark.parametrize(("others", "new"), [(4, 4), (3, 3), (2, 0)])
+    def test_a_new_lesson_with_the_number_of_a_deleted_one(
+        self, col, deck, others, new, is_moved
+    ):
+        """All have the same questions, and their concept is only a number."""
+        headers = (*HEADERS, "CONCEPT")
+
+        def lesson(number, name):
+            return [
+                [str(4 * number + i), f"{part}?", f"{part} of {name}", "true", "Ana"]
+                + [f"Lesson {number}"]
+                for i, part in enumerate(("Idea", "Formula", "Mistake", "Example"))
+            ]
+
+        first, third = lesson(1, "optics"), lesson(3, "heat")
+        rows = first + lesson(2, "waves") + third
+        deck.sync(*rows, headers=headers)
+        theirs = [deck.notes()[f"Ana_{i}"] for i in range(8, 12)]
+        if is_moved:
+            cards = [note.cards()[0].id for note in theirs]
+            col.set_deck(cards, col.decks.id("Mine"))
+        else:
+            col.tags.bulk_add([note.id for note in theirs], cols.KEPT_TAG)
+        deck.sync(*first, *third, headers=headers)
+        assert len(self.tagged(col)) == 4
+
+        rows[4 : 4 + others] = lesson(2, "sound")[:others]
+
+        # Regression: the reviews of the kept notes went on with the answers of the new one.
+        stats = deck.sync(*rows, headers=headers)
+
+        # If the others are back, the user may have corrected some answers.
+        assert (stats.created, stats.updated) == (new, others - new)
+        assert len(self.tagged(col)) == new
+        answers = [col.get_note(note.id)["ANSWER"] for note in theirs[:others]]
+        now = theirs[:others] if new else rows[4 : 4 + others]
+        assert answers == [row["ANSWER"] if new else row[2] for row in now]
+
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_another_statement(self, col, deck, count):
+        """Only one of these few rows is true. That does not tell which one it is."""
+        headers = (*HEADERS, "CONCEPT")
+        rows = [
+            [
+                str(i),
+                "True or false?",
+                "true" if i == 1 else "false",
+                "true",
+                "Ana",
+                text,
+            ]
+            for i, text in enumerate(("Statement A", "Statement B")[:count], 1)
+        ]
+        rest = [[*row, ""] for row in self.ROWS]
+        deck.sync(*rows, *rest, headers=headers)
+        kept = deck.notes()["Ana_1"].id
+        col.tags.bulk_add([kept], cols.KEPT_TAG)
+        deck.sync(*rows[1:], *rest, headers=headers)
+        rows[0][-1] = "Statement C"
+
+        # Regression: the reviews of the kept note went on with the other statement.
+        stats = deck.sync(*rows, *rest, headers=headers)
+
+        assert stats.created == 1 and stats.updated == 0
+        assert "another question, answer or concept: Ana_1." in stats.warnings[0]
+        assert col.get_note(kept)["CONCEPT"] == "Statement A"
+
+    @pytest.mark.parametrize("has_other_ids", [False, True])
+    @pytest.mark.parametrize("kind", ["answers", "yes or no", "clozes"])
+    def test_another_name_of_the_topic(self, col, deck, study, kind, has_other_ids):
+        """The rows were gone by mistake, and the user has renamed their topic, too."""
+        headers = (*HEADERS, "TOPIC")
+        question, *answers = {
+            "answers": ("question {}", *(f"answer {i}" for i in range(12))),
+            "yes or no": ("Is {} true?", "yes", "no"),
+            "clozes": ("Part {} {{{{c1::hides}}}} this", ""),
+        }[kind]
+
+        def rows(topic, first=0):
+            return [
+                [str(i + first), question.format(i), answers[i % len(answers)]]
+                + ["true", "Ana", topic]
+                for i in range(12)
+            ]
+
+        rest = [[str(i), f"q {i}", "a", "true", "Ana", ""] for i in range(20, 32)]
+        deck.sync(*rows("Heart"), *rest, headers=headers)
+        for note in deck.notes().values():
+            study(note)
+        deck.sync(*rest, headers=headers)
+        assert len(self.tagged(col)) == 12
+
+        stats = deck.sync(*rows("Cor", 100 * has_other_ids), *rest, headers=headers)
+
+        # Regression: the rows got new notes without the reviews, or, with other IDs, nobody
+        # told that there already are notes with these questions.
+        if has_other_ids:
+            assert counts(stats) == {"created": 12, "unchanged": 12}
+            assert "12 note(s) that you kept" in stats.warnings[0]
+            asked = []
+            stats = deck.sync(
+                *rows("Cor"),
+                *rest,
+                headers=headers,
+                confirm_replacement=lambda *args: asked.append(args) or True,
+                confirm_deletion=lambda *_: True,
+            )
+            # The new notes have the content of these rows, too.
+            assert len(asked) == (kind == "yes or no")
+        assert stats.updated == stats.unchanged == 12 and stats.created == 0
+        assert not stats.warnings and not self.tagged(col)
+        assert all(note.cards()[0].reps for note in deck.notes().values())
+
+    @pytest.mark.parametrize("has_other_ids", [False, True])
+    @pytest.mark.parametrize("count", [2, 3])
+    def test_few_rows_of_another_topic(self, col, deck, study, count, has_other_ids):
+        """Two do not tell whether only its name is another one, also if they are shared."""
+        headers = (*HEADERS, "TOPIC")
+        rest = [[*row, ""] for row in self.ROWS]
+        rows = [
+            [
+                str(i),
+                f"Is {i} true?",
+                "yes" if i % 2 else "no",
+                "true",
+                "Ana, Bia",
+                "Heart",
+            ]
+            for i in range(1, count + 1)
+        ]
+        deck.sync(*rows, *rest, headers=headers)
+        for note in deck.notes().values():
+            study(note)
+        col.tags.bulk_add([note.id for note in deck.notes().values()], cols.KEPT_TAG)
+        deck.sync(*rest, headers=headers)
+        assert len(self.tagged(col)) == 2 * count
+        for row in rows:
+            row[0], row[5] = f"new {row[0]}" if has_other_ids else row[0], "Cor"
+
+        stats = deck.sync(*rows, *rest, headers=headers)
+
+        go_on = count == 3 and not has_other_ids
+        assert (stats.created, stats.updated)[go_on] == 2 * count
+        assert (stats.created, stats.updated)[not go_on] == 0
+        is_told = f"{2 * count} note(s) that you kept" in "".join(stats.warnings)
+        assert is_told == (count == 3 and has_other_ids)
+
     @pytest.mark.parametrize("change", ["topic", "answers"])
     def test_what_the_user_has_added_since(self, col, deck, change):
         """Only the concept tells these rows apart, because few have other answers."""
@@ -306,6 +454,24 @@ class TestKeptNotes:
             ["101", "old 1", "a", "true", "Ana", concept],
             headers=(*HEADERS, "CONCEPT"),
         )
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        assert ("that you kept (Ana_1) are in the" in stats.warnings[0]) == is_told
+
+    @pytest.mark.parametrize(
+        ("question", "is_told"),
+        [("The {{c1::heart}} beats", True), ("The heart {{c1::beats}}", False)],
+    )
+    def test_clozes_with_another_id(self, col, deck, study, question, is_told):
+        """They tell whether the row is back, although the text below them was corrected."""
+        rest = self.ROWS
+        deck.sync(["1", "The {{c1::heart}} beats", "a", "true", "Ana"], *rest)
+        study(deck.notes()["Ana_1"])
+        col.tags.bulk_add([deck.notes()["Ana_1"].id], cols.KEPT_TAG)
+        deck.sync(*rest)
+        assert self.tagged(col) == ["Ana_1"]
+
+        stats = deck.sync(["101", question, "better", "true", "Ana"], *rest)
 
         assert counts(stats) == {"created": 1, "unchanged": 10}
         assert ("that you kept (Ana_1) are in the" in stats.warnings[0]) == is_told

@@ -75,7 +75,9 @@ from .row_identity import Identity
 from .row_identity import SheetRow
 from .row_identity import are_in_unused_rows
 from .row_identity import beside_their_rows
+from .row_identity import of_other_rows
 from .row_identity import renumbered
+from .row_identity import with_other_topics
 from .sync_stats import SyncStats
 from .templates_and_definitions import DEFAULT_STUDENT
 
@@ -520,30 +522,16 @@ class NoteSync:
         question: a new row often gets the number of a deleted one.
 
         They stay as they are, wherever they are, and the row gets a note of its own. But if
-        the row is back with the question of such a note, it goes on with it. If several rows
-        have the same question, but not about the same, only the answer tells which one is
-        back. The user may have corrected some, but at least half of these notes must have the
-        answers of their rows.
+        the row is back with the question of such a note, it goes on with it (see
+        ``row_identity.of_other_rows``).
         """
-        beside: set[int] = set()
-        others: dict[tuple[str, str], list[int]] = defaultdict(list)
-        same: dict[tuple[str, str], int] = defaultdict(int)
+        by_student: dict[str, list[tuple[int, Content, Content]]] = defaultdict(list)
         for note in map(self.col.get_note, self._tagged):
-            if (key := self._key_of(note)) not in wanted:
-                continue
-            row, content = wanted[key], _content_of(note)
-            if content.question != row.content.question:
-                beside.add(note.id)
-            elif self._is_its_row(row, note):
-                same[row.student, content.question] += 1
-            elif content.is_about_something_else(row.content):
-                beside.add(note.id)
-            else:
-                others[row.student, content.question].append(note.id)
-        for group, note_ids in others.items():
-            if same[group] < len(note_ids):
-                beside.update(note_ids)
-        return beside
+            if row := wanted.get(self._key_of(note)):
+                entry = (note.id, _content_of(note), row.content)
+                by_student[row.student].append(entry)
+        beside = (of_other_rows(self._identities, i) for i in by_student.values())
+        return {*chain.from_iterable(beside)}
 
     def _kept_in_other_tabs(self) -> set[int]:
         """
@@ -780,28 +768,15 @@ class NoteSync:
             if self._is_first or key not in existing:
                 for identity in self._identities.of_notes_for(row.content):
                     rows[identity].append(row)
-        if not rows:
-            return
-        types = self.note_types
-        ours = anki_ops.note_ids_of_types(
-            self.col, types.exclusive | types.of_other_tabs
-        )
-        in_use = {note.id for notes in existing.values() for note in notes}
-        left_behind = set()
-        for note_id in self._tagged.intersection(ours) - types.unclear_notes - in_use:
-            note = self.col.get_note(note_id)
-            key, content = self._key_of(note), _content_of(note)
-            parts = self._parts_of(key, note)
-            present = [
-                sum(map(_reviews_of, existing.get(row.key, ())))
-                for row in rows.get(self._identities.of(content), ())
-                # Without the ID, the answer has to tell, too, that it is the same row.
-                if (row.key == key or row.content.answer == content.answer)
-                and not row.content.is_about_something_else(content)
-                and row.is_like(parts)
-            ]
-            if present and _reviews_of(note) > min(present):
+        left_behind: set[str] = set()
+        by_student: dict[str, list[tuple[str, Content, Content]]] = defaultdict(list)
+        for key, content, row in self._kept_with_rows(rows, existing) if rows else ():
+            by_student[row.student].append((key, content, row.content))
+            if self._is_back(content, row, has_id=row.key == key):
                 left_behind.add(key)
+        for notes in by_student.values():
+            # Fewer would not go on with their rows if these had their former IDs.
+            left_behind |= with_other_topics(self._identities, notes, FEW_NOTES)
         if left_behind:
             self.stats.warnings.append(
                 f"The questions of {len(left_behind)} note(s) that you kept "
@@ -811,6 +786,44 @@ class NoteSync:
                 f"has it now. If they have it already, delete the new notes in the Browser "
                 f"instead. Then synchronize again."
             )
+
+    def _kept_with_rows(
+        self,
+        rows: Mapping[Identity, Iterable[WantedNote]],
+        existing: Mapping[str, list[Any]],
+    ) -> Iterator[tuple[str, Content, WantedNote]]:
+        """
+        Finds notes that the user kept, and that no row has now, although one may be theirs.
+
+        Args:
+            rows: Those that count, by what their notes may have.
+
+        Yields:
+            The ID and the content of each one, and such a row, if its notes have less reviews.
+        """
+        types = self.note_types
+        ours = anki_ops.note_ids_of_types(
+            self.col, types.exclusive | types.of_other_tabs
+        )
+        in_use = {note.id for notes in existing.values() for note in notes}
+        for note_id in self._tagged.intersection(ours) - types.unclear_notes - in_use:
+            note = self.col.get_note(note_id)
+            key, content = self._key_of(note), _content_of(note)
+            parts = self._parts_of(key, note)
+            for row in rows.get(self._identities.of(content), ()):
+                present = sum(map(_reviews_of, existing.get(row.key, ())))
+                if row.is_like(parts) and _reviews_of(note) > present:
+                    yield key, content, row
+
+    def _is_back(self, note: Content, wanted: WantedNote, has_id: bool) -> bool:
+        """
+        Checks whether a row is the one of a note that the user kept. Without the ID, the
+        answer has to tell that, too, or the clozes.
+        """
+        row, identities = wanted.content, self._identities
+        return identities.has_question_of(note, row) and (
+            has_id or note.answer == row.answer or identities.certainty(note, row) > 0
+        )
 
     def _report_copies(self, created: Mapping[str, WantedNote]) -> None:
         """

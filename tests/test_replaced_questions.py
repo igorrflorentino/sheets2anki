@@ -945,6 +945,124 @@ class TestOtherQuestions:
         assert stats.created == (8 if (asthma, len(enabled)) == ("for Bia", 2) else 4)
         assert stats.updated == 0 and stats.unchanged == 30
 
+    def lessons(self, *names, answer="{} of {}"):
+        """
+        Numbers the rows and the lessons from 1. Each lesson has the same questions, and its
+        concept is only its number.
+        """
+        rows = [
+            row
+            for name in names
+            for row in self.about(name, sync="true", answer=answer)
+        ]
+        return [
+            [str(i + 1), *row[1:5], f"Lesson {i // 4 + 1}", f"{row[1]} {row[5]}"]
+            for i, row in enumerate(rows)
+        ]
+
+    @pytest.mark.parametrize("answer", ["{} of {}", "see below"])
+    @pytest.mark.parametrize(
+        ("names", "count"), [("nabc", 12), ("anbc", 8), ("acb", 8), ("ac", 4)]
+    )
+    def test_the_numbers_of_lessons(self, col, deck, confirm, names, count, answer):
+        """The user has inserted, moved or deleted one, and numbered everything again."""
+        headers = (*HEADERS, "CONCEPT", "COMPLEMENTARY INFO")
+        former = self.lessons(*"abc", answer=answer)
+        deck.sync(*former, headers=headers)
+        before = self.everything(col)
+        rows = self.lessons(*names, answer=answer)
+
+        # Regression: nobody asked, and the reviews went on with the cards of other lessons.
+        stats = deck.sync(*rows, headers=headers, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, count, OTHER_IDS)]
+        assert counts(stats) == {} and self.everything(col) == before
+        # The rows get their former IDs back. So only the lessons have other numbers now.
+        ids = {row[-1]: row[0] for row in former}
+        rows = [[ids.get(row[-1], f"new {row[0]}"), *row[1:]] for row in rows]
+        stats = deck.sync(
+            *rows,
+            headers=headers,
+            confirm_replacement=confirm,
+            confirm_deletion=lambda *_: True,
+        )
+        # Regression: without telling answers, the user was told that these are other IDs.
+        assert len(confirm) == 1
+        assert stats.created == (4 if "n" in names else 0)
+        assert stats.deleted == (4 if names == "ac" else 0)
+        texts = {note["ID"]: note[headers[-1]] for note in deck.notes().values()}
+        assert texts == {f"Ana_{row[0]}": row[-1] for row in rows}
+
+    @pytest.mark.parametrize("removes", [False, True])
+    def test_copies_with_a_topic_of_their_own(
+        self, col, deck, students, confirm, removes
+    ):
+        """Before, both had the same rows. Then the user has made some for one of them."""
+        students("Ana", "Bia", auto_remove_disabled_students=removes)
+        headers = (*HEADERS, "TOPIC")
+        rows = [[*row, "Heart"] for row in self.rows("q", range(1, 31), "Ana, Bia")]
+        for row in rows:
+            row[2] = f"answer {row[0]}"
+        deck.sync(*rows, headers=headers)
+        before = self.everything(col)
+        copies = [[f"b {row[0]}", *row[1:4], "Bia", "For Bia"] for row in rows[:8]]
+        for row in rows[:8]:
+            row[4] = "Ana"
+
+        # Regression: nobody told that Bia has to start again with these questions, nor that
+        # the notes with the reviews were deleted.
+        stats = deck.sync(
+            *rows,
+            *copies,
+            headers=headers,
+            confirm_replacement=confirm,
+            confirm_deletion=confirm,
+        )
+
+        assert confirm == [(self.DECK, 8, OTHER_IDS)]
+        assert counts(stats) == {} and self.everything(col) == before
+
+    @pytest.mark.parametrize(
+        "text",
+        [("Is {} true?", ""), ("{{{{c1::Statement}}}} {}", "")],
+        ids=["yes", "c1"],
+    )
+    @pytest.mark.parametrize("others", ["for Bia", "switched off", "above"])
+    def test_another_name_of_a_topic(self, deck, confirm, text, others):
+        """The answers, or the clozes, tell that these are the same cards."""
+        headers = (*HEADERS, "TOPIC")
+        question, _ = text
+
+        def rows(topic, first=1, sync="true", student="Ana"):
+            answers = ("", "") if "c1" in question else ("yes", "no")
+            return [
+                [
+                    str(i + first),
+                    question.format(i),
+                    answers[i % 2],
+                    sync,
+                    student,
+                    topic,
+                ]
+                for i in range(12)
+            ]
+
+        former = {
+            "for Bia": rows("Heart", 101, student="Bia"),
+            "switched off": rows("Heart", 101, "false"),
+            "above": rows("Heart"),
+        }[others]
+        deck.sync(*former, *rows("Heart"), headers=headers)
+
+        # Regression: the user was told that the questions have other IDs, or that other rows
+        # have their IDs, and nothing was synchronized.
+        stats = deck.sync(
+            *former, *rows("Cor"), headers=headers, confirm_replacement=confirm
+        )
+
+        assert not confirm
+        assert stats.updated == 12 and stats.created == 0
+
     def test_two_students_change_their_concepts(self, deck, confirm):
         headers = (*HEADERS, "CONCEPT")
         rows = self.about("Asthma") + self.about("Gout", 5, "Bia")

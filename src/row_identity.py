@@ -4,13 +4,18 @@ The ID tells which row a note belongs to. But the user may have numbered the row
 given their IDs to other rows. Then the reviews of a note would go on with another question.
 
 Usually, the question is enough to recognize a row. But many rows may have the same one, for
-example "Definition?" for each concept. Then the answer tells them apart, too. If some rows even
-share both ("True or false?"), what they are about has to be the same, and then all other texts.
-And if these are, too, only the clozes are left: each row may hide another part of the same
-sentence.
+example "Definition?" for each concept. Then these tell them apart, the most important first:
+
+- An answer that no other card has. Then nothing else matters. The topic may be a number, such
+  as "Lesson 3", which changes together with the IDs. A question with clozes contains its
+  answer.
+- The other texts on the back, if each of these rows has different ones.
+- What a card is about, if some rows even share the answer ("True or false?").
+- All other texts, and at last the clozes: each row may hide another part of one sentence.
 
 If there is a fixed set of questions for each concept, a student may have only one of these rows
-at a time. Then the question seems to be enough. But rows with another concept are other cards.
+at a time. Then the question seems to be enough. But rows with another concept are other cards,
+unless their answers tell that it only has another name now.
 
 Each student only has the rows with their name. The others may have rows of their own with the
 same questions. So these only tell something if this student has none like them any more.
@@ -41,8 +46,30 @@ _NO_OTHER_TEXTS = (cols.identifier, cols.question, cols.answer, cols.reverse)
 _OTHER_TEXTS = [name for name in cols.NOTE_FIELDS if name not in _NO_OTHER_TEXTS]
 # What a card is about, the most specific first. That is on its front, next to the question.
 _SUBJECTS = (cols.hierarchy_4, cols.hierarchy_3, cols.hierarchy_2)
+# What is on the back next to the answer, without what only sorts the cards
+_BACK = (
+    cols.info_1,
+    cols.info_2,
+    cols.example_1,
+    cols.example_2,
+    cols.mnemonic,
+    cols.multimedia_1,
+    cols.multimedia_2,
+    cols.extra_field_1,
+    cols.extra_field_2,
+    cols.extra_field_3,
+)
 
-# As many of the ``_PARTS`` of a content as are needed
+# Such answers never tell which card they belong to, even if a small spreadsheet only has one
+# of each. These are the ones of the languages whose words the column SYNC may contain.
+_YES_OR_NO = frozenset(
+    "true false right wrong correct incorrect yes no "
+    "verdadeiro verdadeira falso falsa certo certa errado errada correto correta incorreto "
+    "incorreta sim não nao verdadero verdadera correcto correcta incorrecto incorrecta sí si "
+    "vrai faux oui non vero vera sì wahr falsch richtig ja nein".split()
+)
+
+# What tells a content from all others: the question, and more if several have that
 Identity = tuple[str, ...]
 
 
@@ -70,10 +97,18 @@ class Content:
         return comparable(self._text_of(cols.answer))
 
     @cached_property
-    def with_clozes(self) -> str:
-        """The question with its clozes."""
+    def clozes(self) -> str:
+        """The question with its clozes, or nothing if there are none."""
         text = normalize_cloze_markup(self._text_of(cols.question))
-        return "".join(nfc(text).split())
+        with_clozes = "".join(nfc(text).split())
+        return with_clozes if with_clozes != self.question else ""
+
+    @property
+    def without_clozes(self) -> "Content":
+        """What a reverse note has, or one from before the user has added the clozes."""
+        return Content(
+            lambda name: self.question if name == cols.question else self._text_of(name)
+        )
 
     @cached_property
     def subjects(self) -> Identity:
@@ -89,6 +124,11 @@ class Content:
     def front(self) -> Identity:
         """What the card asks, and about what."""
         return (self.question, *self.subjects)
+
+    @cached_property
+    def back(self) -> Identity:
+        """The texts next to the answer. Each of them may be empty."""
+        return tuple(comparable(self._text_of(name)) for name in _BACK)
 
     @cached_property
     def others(self) -> Identity:
@@ -137,16 +177,15 @@ class Entry(NamedTuple):
 # =============================================================================
 
 
-# What tells rows apart, the most important first. The clozes come last, because a note may
-# still be from before the user has added them.
+# What tells rows apart if they even share the answer, or have none. The clozes come last,
+# because a note may still be from before the user has added them.
 _PARTS: tuple[Callable[[Content], Identity], ...] = (
     lambda content: (content.question,),
     lambda content: (content.answer,),
     lambda content: (content.subject,),
     lambda content: content.others,
-    lambda content: (content.with_clozes,),
+    lambda content: (content.clozes,),
 )
-_LENGTH_OF_ALL_PARTS = 4 + len(_OTHER_TEXTS)
 
 
 # Something that tells some rows apart, for example their IDs, and their contents
@@ -164,12 +203,13 @@ class Identities:
         """
         self._repeated: set[Identity] = set()
         self._repeated_fronts: set[Identity] = set()
-        # An answer such as "yes" does not tell which card it belongs to, nor does none.
+        # Those that several cards have. No answer at all does not tell anything, either.
         self._common_answers = {""}
         of_rows, of_notes = ([[*group] for group in groups] for groups in (rows, notes))
         for group in of_rows:
             answers = ((content.answer, row) for row, content in group)
-            self._common_answers |= _of_several(answers)
+            clozes = ((content.clozes, row) for row, content in group)
+            self._common_answers |= _of_several(chain(answers, clozes))
         for group in of_notes:
             # Those with the same question may be of one row that has got another ID since.
             answers = ((content.answer, content.question) for _, content in group)
@@ -181,6 +221,14 @@ class Identities:
 
     def of(self, content: Content) -> Identity:
         """Returns what tells the row of a note from all others in its group."""
+        question = (content.question,)
+        if question not in self._repeated:
+            return question
+        for answer in (content.answer, content.clozes):
+            if self._is_telling(answer):
+                return (*question, answer)
+        if self._has_own_back(content):
+            return question + content.back
         identity: Identity = ()
         for part in _PARTS:
             identity += part(content)
@@ -194,10 +242,43 @@ class Identities:
         no clozes.
         """
         identity = self.of(row)
-        return {identity, _without_clozes(identity)}
+        return {identity, self.of(row.without_clozes)} if row.clozes else {identity}
 
-    def _have_same_answer(self, note: Content, row: Content) -> bool:
-        return note.answer == row.answer and row.answer not in self._common_answers
+    def _is_telling(self, answer: str) -> bool:
+        """Checks whether an answer, or a question with clozes, only belongs to one card."""
+        is_yes_or_no = answer.casefold().strip(".!") in _YES_OR_NO
+        return not is_yes_or_no and answer not in self._common_answers
+
+    def _has_own_back(self, content: Content) -> bool:
+        """
+        Checks whether the texts next to the answer tell a card from those with the same
+        question. If no other one has it, nothing tells whether these are the same everywhere.
+        """
+        question = (content.question,)
+        return (
+            question in self._repeated
+            and any(content.back)
+            and question + content.back not in self._repeated
+        )
+
+    def certainty(self, note: Content, row: Content) -> int:
+        """
+        Tells how certainly a row is the one of a note, whatever its ID and its topic are now.
+
+        Returns:
+            2 if it has the same question and an answer that no other card has, 1 if the other
+            texts on the back tell that, or else 0.
+        """
+        if note.question != row.question:
+            return 0
+        answers = ((note.answer, row.answer), (note.clozes, row.clozes))
+        if any(before == now and self._is_telling(now) for before, now in answers):
+            return 2
+        return int(
+            self._has_own_back(note)
+            and note.back == row.back
+            and not note.is_another_card(row)
+        )
 
     def has_question_of(self, note: Content, row: Content) -> bool:
         """
@@ -206,47 +287,101 @@ class Identities:
         another card.
         """
         return note.question == row.question and (
-            self._have_same_answer(note, row) or not note.is_about_something_else(row)
+            self.certainty(note, row) > 0 or not note.is_about_something_else(row)
         )
 
     def is_of(self, note: Content, row: Content) -> bool:
         """
         Checks whether a note belongs to a row with its ID, also if many rows have the same
-        question. If only one of them asks it about this concept, that is enough.
+        question. If only one of them asks it about this concept, the user may have corrected
+        the answer. But if both answers tell which card it is, it is another one: the concept
+        may only be a number.
         """
-        is_only_one = any(note.subjects) and note.front not in self._repeated_fronts
+        if self.certainty(note, row):
+            return True
+        is_only_one = self.is_only_one_about(note, row) and not all(
+            map(self._is_telling, (note.answer, row.answer))
+        )
         return self.has_question_of(note, row) and (
-            self.of(note) in self.of_notes_for(row)
-            or (is_only_one and note.front == row.front)
+            is_only_one or self.of(note) in self.of_notes_for(row)
+        )
+
+    def is_only_one_about(self, note: Content, row: Content) -> bool:
+        """Checks whether a row, and no other one, asks the question of a note about the same."""
+        return (
+            any(note.subjects)
+            and note.front == row.front
+            and note.front not in self._repeated_fronts
         )
 
     def is_reworded(self, note: Content, row: Content) -> bool:
         """Checks whether only the question of the row with the ID of a note is another one."""
         return (
             note.question != row.question
-            and self._have_same_answer(note, row)
+            and note.answer == row.answer
+            and self._is_telling(row.answer)
             and not note.is_about_something_else(row)
         )
 
+    def has_other_topic(self, note: Content, row: Content) -> bool:
+        """
+        Checks whether a row has the question of a note, which no other one has, but is about
+        something else (see ``with_other_topics``).
+        """
+        return (
+            note.question == row.question
+            and (note.question,) not in self._repeated
+            and note.is_about_something_else(row)
+        )
 
-def _without_clozes(identity: Identity) -> Identity:
-    """Returns what a note of the same row has whose question has no clozes."""
-    if len(identity) < _LENGTH_OF_ALL_PARTS:
-        return identity
-    question, *more = identity[:-1]
-    return (question, *more, question)
+
+def with_other_topics[T: Hashable](
+    identities: Identities,
+    notes: Iterable[tuple[T, Content, Content]],
+    at_least: int = 1,
+) -> set[T]:
+    """
+    Returns those notes whose rows only have another name of the topic (or concept) now.
+
+    The answer of a single one may be the same as before by chance ("yes"), or because it is
+    everywhere ("see the book"). But if the answers are different ones, or the other texts on
+    the back, and almost all are still the same, these are the same rows.
+
+    Args:
+        notes: Something to tell each note apart, what it has, and what a row has now.
+        at_least: So many must have another topic. Fewer prove nothing.
+    """
+    others = [entry for entry in notes if identities.has_other_topic(*entry[1:])]
+    if len(others) < at_least:
+        return set()
+    for texts_of in (
+        lambda content: (content.answer,),
+        lambda content: (content.answer, *content.back),
+    ):
+        same = [
+            texts_of(row) for _, note, row in others if texts_of(note) == texts_of(row)
+        ]
+        if 10 * (len(others) - len(same)) < len(others) and len({*same}) > 1:
+            return {key for key, _, _ in others}
+    return set()
 
 
 def _repeated(group: Iterable[tuple[Hashable, Content]]) -> set[Identity]:
-    """Returns the questions, the questions with their answers, and so on, of several rows."""
+    """
+    Returns the questions, the questions with their answers, and so on, of several rows. Also
+    returns the questions with all texts next to the answers.
+    """
     repeated: set[Identity] = set()
     nothing: Identity = ()
     same = [(nothing, row, content) for row, content in group]
-    for part in _PARTS:
+    for number, part in enumerate(_PARTS):
         longer = [(texts + part(content), row, content) for texts, row, content in same]
         of_several = _of_several((texts, row) for texts, row, _ in longer)
         same = [entry for entry in longer if entry[0] in of_several]
         repeated |= of_several
+        if number == 0:
+            backs = ((texts + content.back, row) for texts, row, content in same)
+            repeated |= _of_several(backs)
     return repeated
 
 
@@ -294,7 +429,11 @@ class _Rows:
     def with_content_of(self, note: Entry) -> list[_Found]:
         """Returns the rows that may be the one of a note, whatever their IDs are."""
         found = self._found.get(self._identities.of(note.content), {})
-        return [rows for rows in found.values() if _may_be_of(*rows[:2], note)]
+        return [
+            rows
+            for rows in found.values()
+            if _may_be_of(self._identities, rows.student, rows.content, note)
+        ]
 
     def own_with_content_of(self, note: Entry) -> list[_Found]:
         """Returns only those for the student of the note."""
@@ -302,14 +441,16 @@ class _Rows:
         return [rows for rows in found if rows.student == note.student]
 
 
-def _may_be_of(student: str, row: Content, note: Entry) -> bool:
+def _may_be_of(identities: Identities, student: str, row: Content, note: Entry) -> bool:
     """
     Checks whether a row with the question of a note may be the one of this note. If it is for
     the same student, perhaps only the topic has another name now.
     """
     if student == note.student:
-        return not row.is_another_card(note.content)
-    return not row.is_about_something_else(note.content)
+        return not row.is_another_card(note.content) or bool(
+            identities.certainty(note.content, row)
+        )
+    return identities.has_question_of(note.content, row)
 
 
 def _all_rows(identities: Identities, rows: Iterable[SheetRow]) -> _Rows:
@@ -342,7 +483,8 @@ class _Wanted:
 class _Located(NamedTuple):
     """Tells where the content of a note is now."""
 
-    identity: Identity
+    content: Content
+    row: Content | None  # What the row with its ID has now, if that leads to a note
     is_in_place: bool  # The note still belongs to its row.
     is_in_own: bool  # Another row for the student has the content.
     is_in_others: bool  # Another row that is only for other students has it.
@@ -351,7 +493,7 @@ class _Located(NamedTuple):
     is_affected: bool = True
 
 
-def _in_other_rows(notes: list[_Located]) -> list[_Located]:
+def _in_other_rows(identities: Identities, notes: list[_Located]) -> list[_Located]:
     """
     Returns those notes of a student whose content is in other rows now.
 
@@ -362,24 +504,35 @@ def _in_other_rows(notes: list[_Located]) -> list[_Located]:
     each has rows of their own with the same questions, it never was. Then most notes have
     their content in both, and the user has corrected the rows of the others.
     """
+    notes = _with_other_topics(identities, notes)
     # If another note with the same content still belongs to its row, there were several rows
     # with it, and the user has removed one, or changed it. They may also have added clozes.
-    in_place = {note.identity for note in notes if note.is_in_place}
-    in_place |= {*map(_without_clozes, in_place)}
-    staying = [note for note in notes if note.identity in in_place]
-    gone = [
-        note
-        for note in notes
-        if note.identity not in in_place
-        and any(note.identity)
-        and (note.is_in_own or note.is_in_others)
-    ]
+    in_place = {
+        *chain(*(identities.of_notes_for(n.content) for n in notes if n.is_in_place))
+    }
+    staying, gone = [], []
+    for note in notes:
+        identity = identities.of(note.content)
+        if identity in in_place:
+            staying.append(note)
+        elif any(identity) and (note.is_in_own or note.is_in_others):
+            gone.append(note)
     if sum(note.is_adapted for note in gone) <= len(staying):
         gone = [note for note in gone if not note.is_adapted]
     own = [note for note in gone if note.is_in_own]
     of_others = [note for note in gone if not note.is_in_own]
     in_both = sum(note.is_in_others for note in staying)
     return own + of_others if in_both < len(of_others) else own
+
+
+def _with_other_topics(identities: Identities, notes: list[_Located]) -> list[_Located]:
+    """Marks the notes as those of their rows if only the topics of these are others now."""
+    rows = ((i, note.content, note.row) for i, note in enumerate(notes) if note.row)
+    renamed = with_other_topics(identities, rows)
+    return [
+        note._replace(is_in_place=True) if i in renamed else note
+        for i, note in enumerate(notes)
+    ]
 
 
 def renumbered(
@@ -401,14 +554,17 @@ def renumbered(
         whose questions another student has, too, or a draft.
     """
     wanted_by_student, notes_by_student = _by_student(wanted), _by_student(notes)
+    new = {student: _Wanted(theirs) for student, theirs in wanted_by_student.items()}
     # Rows that are not synchronized do not count here. The user may have kept the old ones
     # there, and corrected the answers in the others.
-    identities = Identities(
-        *(
-            (((entry.row_id, entry.content) for entry in entries) for entries in groups)
-            for groups in (wanted_by_student.values(), notes_by_student.values())
-        )
-    )
+    groups = [*map(_group, wanted_by_student.values())]
+    for student, theirs in notes_by_student.items():
+        rows_now = new.setdefault(student, _Wanted([]))
+        present = [note for note in theirs if rows_now.row_of(note)]
+        # One row may have had several IDs since the user has numbered them again.
+        others = (note.content for note in theirs if not rows_now.row_of(note))
+        groups += [_group(present), ((c.front + c.back, c) for c in others)]
+    identities = Identities(groups, map(_group, notes_by_student.values()))
     locate = partial(
         _located,
         identities,
@@ -417,10 +573,10 @@ def renumbered(
     )
     moved: list[_Located] = []
     for student, theirs in notes_by_student.items():
-        new = _Wanted(wanted_by_student.get(student, ()))
-        moved += _in_other_rows([locate(new, note) for note in theirs])
+        found = [locate(new[student], note) for note in theirs]
+        moved += _in_other_rows(identities, found)
     is_affected = any(note.is_affected for note in moved)
-    are_several = _are_several(note.identity for note in moved)
+    are_several = _are_several(identities.of(note.content) for note in moved)
     return len(moved) if is_affected and are_several else 0
 
 
@@ -435,32 +591,44 @@ def _located(
         in_use: Those that are synchronized.
         wanted: What the student of the note gets notes of now.
     """
-    content = note.content
+    content, row = note.content, wanted.row_of(note)
     found = rows.with_content_of(note)
     if any(note.row_id in r.ids for r in found):
-        # Its row is still there, so no other one has it with another name of the topic.
-        found = [r for r in found if not content.is_about_something_else(r.content)]
+        # Its row is still there. So another one with another name of the topic is none of its
+        # copies, unless its answer tells that it is.
+        found = [r for r in found if identities.has_question_of(content, r.content)]
     elsewhere = [r for r in found if r.ids != {note.row_id}]
     own = [r for r in elsewhere if r.student == note.student]
     new = in_use.own_with_content_of(note)
 
     def is_copied_to(found: list[_Found]) -> bool:
-        return any(content.is_same_card(r.content) for r in found)
+        return any(
+            content.is_same_card(r.content) or identities.certainty(content, r.content)
+            for r in found
+        )
 
-    row = wanted.row_of(note)
+    # The answer of the note may be in another row for the student. Then its own row is not a
+    # later version, even if it is about the same.
+    certainty = identities.certainty(content, row) if row else 0
+    has_moved = any(identities.certainty(content, r.content) > certainty for r in new)
     is_reworded = row is not None and identities.is_reworded(content, row)
     if row is None:
         # It is not synchronized any more, or is gone.
         ids = chain(*(r.ids for r in rows.own_with_content_of(note)))
         is_in_place = note.row_id in ids and not is_copied_to(new)
+    elif has_moved:
+        is_in_place = False
     elif is_reworded:
         is_in_place = not is_copied_to(elsewhere)
     else:
-        is_in_place = identities.is_of(content, row) or (
-            identities.has_question_of(content, row) and not is_copied_to(own)
+        is_in_place = (
+            identities.is_of(content, row)
+            or identities.is_only_one_about(content, row)
+            or (identities.has_question_of(content, row) and not is_copied_to(own))
         )
     return _Located(
-        identities.of(content),
+        content,
+        row,
         is_in_place,
         is_in_own=bool(own),
         is_in_others=len(elsewhere) > len(own),
@@ -490,13 +658,20 @@ def beside_their_rows(
         for student in row.students:
             # Two rows with the same ID may be the former and the present version of one.
             groups[student].append((row.row_id, row.content))
-    identities = Identities(groups.values())
+    pairs = [*notes]
+    before = _by_student(note for note, _ in pairs)
+    identities = Identities([*groups.values(), *map(_group, before.values())])
     located: dict[str, list[_Located]] = defaultdict(list)
-    for note, present in notes:
+    for note, present in pairs:
         found = _beside_its_row(identities, rows[note.row_id], note, present)
         located[note.student].append(found)
-    beside = [note for theirs in located.values() for note in _in_other_rows(theirs)]
-    return len(beside) if _are_several(note.identity for note in beside) else 0
+    beside = [
+        note
+        for theirs in located.values()
+        for note in _in_other_rows(identities, theirs)
+    ]
+    are_several = _are_several(identities.of(note.content) for note in beside)
+    return len(beside) if are_several else 0
 
 
 def _beside_its_row(
@@ -509,7 +684,8 @@ def _beside_its_row(
         rows: All rows with this ID.
         present: The one of them that is synchronized.
     """
-    identity = identities.of(note.content)
+    content = note.content
+    identity = identities.of(content)
     [row] = (row.content for row in rows if row.row is present)
     found = [
         (student, other.content)
@@ -517,19 +693,29 @@ def _beside_its_row(
         if other.row is not present
         and identity in identities.of_notes_for(other.content)
         for student in other.students
-        if _may_be_of(student, other.content, note)
+        if _may_be_of(identities, student, other.content, note)
     ]
-    own = [content for student, content in found if student == note.student]
-    has_former_answer = row.answer == note.content.answer or all(
-        content.answer != note.content.answer for content in own
+    if row.question == content.question and row.answer == content.answer:
+        # The other ones have to tell more than that (see ``_located``).
+        found = [
+            (student, other)
+            for student, other in found
+            if identities.has_question_of(content, other)
+        ]
+    own = [other for student, other in found if student == note.student]
+    has_former_answer = row.answer == content.answer or all(
+        other.answer != content.answer for other in own
     )
-    is_same_card = identities.is_of(note.content, row)
+    is_same_card = identities.is_of(content, row) or identities.is_only_one_about(
+        content, row
+    )
     return _Located(
-        identity,
+        content,
+        row,
         is_in_place=is_same_card and has_former_answer,
         is_in_own=bool(own),
         is_in_others=len(found) > len(own),
-        is_adapted=is_same_card or identities.is_reworded(note.content, row),
+        is_adapted=is_same_card or identities.is_reworded(content, row),
     )
 
 
@@ -565,9 +751,51 @@ def are_in_unused_rows(
     return _are_several(identities.of(note.content) for note in filter(is_unused, gone))
 
 
+def of_other_rows[T: Hashable](
+    identities: Identities, notes: Iterable[tuple[T, Content, Content]]
+) -> set[T]:
+    """
+    Returns those notes whose rows were gone, and that have the IDs of other rows now. A new
+    row often gets the number of a deleted one.
+
+    If a row is back, the user may have corrected its answer. If several rows have the same
+    question, or if the concept may only be a number, most of the notes with the same question,
+    or about the same, must have the answers of their rows.
+
+    Args:
+        notes: The notes of one student whose rows were gone: something to tell them apart, what
+            they have, and what the rows with their IDs have now.
+    """
+    others: set[T] = set()
+    corrected: dict[Identity, set[T]] = defaultdict(set)
+    are_back: Counter[Identity] = Counter()
+    entries = [*notes]
+    renamed = with_other_topics(identities, entries, at_least=FEW_NOTES)
+    for key, note, row in entries:
+        question = (note.question,)
+        if identities.is_of(note, row):
+            are_back[question] += 1
+            are_back[note.subjects] += bool(identities.certainty(note, row))
+        elif identities.has_question_of(note, row):
+            corrected[question].add(key)
+            if identities.is_only_one_about(note, row):
+                corrected[note.subjects].add(key)
+            others.add(key)
+        elif key not in renamed:
+            others.add(key)
+    for group, keys in corrected.items():
+        if are_back[group] >= len(keys):
+            others -= keys
+    return others
+
+
 def _are_several(identities: Iterable[Identity]) -> bool:
     """Checks whether notes come from more than a few rows. One may lead to several notes."""
     return len({*identities}) >= FEW_NOTES
+
+
+def _group(entries: Iterable[Entry]) -> Group:
+    return ((entry.row_id, entry.content) for entry in entries)
 
 
 def _by_student(entries: Iterable[Entry]) -> dict[str, list[Entry]]:
