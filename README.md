@@ -86,7 +86,7 @@ The text of the notes always comes from the spreadsheet: what you change in Anki
 
 To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck. Only one tab of a spreadsheet can be connected at a time. Another one with other rows gets a deck of its own. So does a copy of a spreadsheet, for example for the next year, even if both have the same title.
 
-If you use Anki on several computers, install the same version of the add-on on each of them, and add your spreadsheets there, too: AnkiWeb synchronizes your cards, but not the settings of add-ons. All computers go on with the same decks and notes.
+If you use Anki on several computers, install the same version of the add-on on each of them, and add your spreadsheets there, too, with the same links: AnkiWeb synchronizes your cards, but not the settings of add-ons. All computers go on with the same decks and notes.
 
 ## Spreadsheet schema
 
