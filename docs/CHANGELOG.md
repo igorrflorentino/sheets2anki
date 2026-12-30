@@ -222,8 +222,9 @@ first one. If you say no, nothing in the deck changes, and you can correct the s
 ### ✅ Quality checks
 The CI runs for every pull request, every merge into `main`, and every release:
 
-- **Tests** with the real Anki libraries instead of replacements, on Linux, Windows and macOS,
-  and a **coverage** of at least 95 % of `src/` and `scripts/`.
+- **Tests** with the real Anki libraries instead of replacements, on Linux and Windows, and a
+  **coverage** of at least 95 % of `src/` and `scripts/`. If you start the CI by hand, the
+  tests also run on macOS.
 - **Cyclomatic complexity** of at most 10 per function.
 - **File length** of at most 3000 lines.
 - `ruff`, `black` and `mypy` for the whole repository.

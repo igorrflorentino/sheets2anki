@@ -685,7 +685,8 @@ request, every merge into `main`, and every release:
 | Job | Checks |
 | :--- | :--- |
 | Tests and coverage | All tests, on Linux; at least 95 % of `src/` and `scripts/` are covered. |
-| Tests on Windows, Tests on macOS | All tests again. A release does not wait for them. |
+| Tests on Windows | All tests again. A release does not wait for them. |
+| Tests on macOS | The same, but only if you start the CI by hand: `Actions → CI → Run workflow`. GitHub often has no free Mac, and cancels the job after 15 minutes. `Re-run failed jobs` starts it again. |
 | Lint, complexity, file length and types | `ruff` (with a cyclomatic complexity of at most 10), `black`, `check_loc.py` (at most 3000 lines per file), `mypy`. |
 | Packages | Both packages can be built and are valid. |
 | Attach the packages to the release | Only for releases, after the others: the tag is the version, and the packages are attached. |

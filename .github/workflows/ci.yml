@@ -55,14 +55,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - system: Windows
-            image: windows-2025
-          # There often is no free machine with Apple's processor. Then GitHub cancels the job.
-          # This image with an Intel processor exists until fall 2027.
-          - system: macOS
-            image: macos-15-intel
-    runs-on: ${{ matrix.image }}
+        system: [Windows, macOS]
+        # GitHub often has no free Mac. Then it cancels the job after 15 minutes, and the whole
+        # run counts as failed. So leave out macOS, unless the CI is started by hand.
+        exclude:
+          - system: ${{ github.event_name == 'workflow_dispatch' && 'none' || 'macOS' }}
+    runs-on: ${{ matrix.system == 'macOS' && 'macos-15' || 'windows-2025' }}
     timeout-minutes: 60
     defaults:
       run:

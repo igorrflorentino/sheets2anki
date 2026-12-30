@@ -33,7 +33,7 @@ python -m pytest --pdb    # start the debugger at a failure
 
 On Linux, Qt needs a few system libraries. The job "Tests and coverage" in
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) lists them. The CI also runs the
-tests on Windows and macOS.
+tests on Windows, and on macOS if you start it by hand.
 
 ## Coverage
 
