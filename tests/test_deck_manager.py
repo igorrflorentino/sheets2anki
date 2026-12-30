@@ -106,7 +106,7 @@ class TestTestDeck:
 
         deck_manager.import_test_deck()
 
-        assert cm.get_deck_remote_name(url) == "Template"
+        assert cm.get_deck_info(url)["remote_deck_name"] == "Template"
 
     def test_cancelling(self, col, url, choice, web):
         choice[1] = False

@@ -265,11 +265,6 @@ class _Deck:
         self.stats = SyncStats()
         self.was_new = False
 
-    @property
-    def info(self) -> dict[str, Any]:
-        """The stored information, which changes during a sync."""
-        return get_remote_decks()[self.key]
-
 
 class _SyncRun:
     """One synchronization: its progress window and its report."""

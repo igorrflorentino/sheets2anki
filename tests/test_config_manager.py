@@ -109,7 +109,7 @@ class TestOldFiles:
             meta_file(sections)
 
             assert cm.get_remote_decks().keys() == {"SHEET1"}
-            assert cm.get_deck_remote_name(URL) == "new"
+            assert cm.get_deck_info(URL)["remote_deck_name"] == "new"
 
     @pytest.mark.parametrize(
         ("info", "local_deck_id"),
@@ -183,10 +183,11 @@ class TestOldFiles:
 
         meta = cm.get_meta()
         assert meta["decks"].keys() == {"SHEET1"}
-        assert cm.get_deck_local_id(URL) == 5
-        assert list(cm.get_deck_note_type_ids(URL)) == ["7"]
-        assert cm.get_deck_info(URL)["note_types_checked"] is False
-        assert cm.get_deck_info(URL)["deletion_declined"] is False
+        info = cm.get_deck_info(URL)
+        assert info["local_deck_id"] == 5
+        assert list(info["note_types"]) == ["7"]
+        assert info["note_types_checked"] is False
+        assert info["deletion_declined"] is False
         assert meta["disconnected_decks"] == {
             "SHEET4#": {
                 "note_types": {},
@@ -266,12 +267,12 @@ class TestOldFiles:
 
 class TestConnectedDecks:
     def test_information_of_a_deck(self, deck):
+        info = cm.get_deck_info(URL)
+
         assert cm.get_deck_id(URL) == deck
-        assert cm.get_deck_local_id(URL) == 10
+        assert info == cm.get_remote_decks()[deck]
+        assert (info["local_deck_id"], info["remote_deck_name"]) == (10, "Bio")
         assert cm.get_deck_local_name(URL) == "Sheets2Anki::Bio"
-        assert cm.get_deck_remote_name(URL) == "Bio"
-        assert cm.get_active_decks() == cm.get_remote_decks()
-        assert not cm.is_deck_disconnected(URL)
 
     def test_a_link_of_another_kind_finds_the_same_deck(self, deck):
         other = "https://docs.google.com/spreadsheets/u/1/d/SHEET1/view#gid=3"
@@ -280,11 +281,7 @@ class TestConnectedDecks:
 
     def test_an_unknown_deck(self):
         assert cm.get_deck_info(URL) is None
-        assert cm.get_deck_local_id(URL) is None
         assert cm.get_deck_local_name(URL) is None
-        assert cm.get_deck_remote_name(URL) is None
-        assert cm.get_deck_note_type_ids(URL) == {}
-        assert cm.is_deck_disconnected(URL)
         assert cm.update_deck_info("SHEET1", is_sync=False) is False
         assert cm.update_deck_sync_status(URL) is False
         cm.register_note_types(URL, {1: "x"})
@@ -301,11 +298,6 @@ class TestConnectedDecks:
         assert info["note_types"] == {"5": "Sheets2Anki - Bio - Ana - Basic"}
         assert info["remote_deck_name"] == "Biology"
         assert info["sync_count"] == 1
-
-    def test_all_decks_can_be_replaced(self, deck):
-        cm.save_remote_decks({})
-
-        assert cm.get_remote_decks() == {}
 
     def test_sync_status(self, deck, monkeypatch):
         def times():
@@ -572,7 +564,8 @@ class TestDeckOptions:
         cm.set_deck_options_mode(mode)
 
         assert cm.get_deck_options_mode() == mode
-        assert cm.get_deck_configurations_package_name(URL) == group
+        info = cm.get_deck_info(URL)
+        assert info["local_deck_configurations_package_name"] == group
 
     def test_an_invalid_mode_is_refused(self):
         with pytest.raises(ValueError, match="Invalid mode"):

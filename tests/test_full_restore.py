@@ -1075,7 +1075,7 @@ class TestFullRestore:
         bs.create_backup(path, with_deck=True)
         before = state(col)
         anki_ops.remove_decks(col, decks.own_area(col, deck.key))
-        anki_ops.remove_unused_note_types(col, cm.get_deck_note_type_ids(deck.url))
+        anki_ops.remove_unused_note_types(col, deck.info["note_types"])
         cm.save_meta({"decks": {}})
 
         bs.restore_backup(path)

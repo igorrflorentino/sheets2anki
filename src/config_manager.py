@@ -431,13 +431,6 @@ def get_remote_decks() -> dict[str, dict[str, Any]]:
     return decks
 
 
-def save_remote_decks(remote_decks: dict[str, dict[str, Any]]) -> None:
-    """Replaces all connected decks. During a sync, use ``update_deck_info``."""
-    meta = get_meta()
-    meta["decks"] = remote_decks
-    save_meta(meta)
-
-
 def get_deck_info(url: str) -> dict[str, Any] | None:
     """Returns the stored information of a deck, or None if it is not connected."""
     return get_remote_decks().get(get_deck_id(url))
@@ -633,16 +626,6 @@ def get_deck_local_name(url: str) -> str | None:
     return (get_deck_info(url) or {}).get("local_deck_name")
 
 
-def get_deck_remote_name(url: str) -> str | None:
-    """Returns the stored remote deck name (never touches the network)."""
-    return (get_deck_info(url) or {}).get("remote_deck_name")
-
-
-def get_deck_local_id(url: str) -> int | None:
-    """Returns the id of the local deck, if the deck is connected."""
-    return (get_deck_info(url) or {}).get("local_deck_id")
-
-
 def disconnect_deck(url: str) -> str:
     """
     Disconnects a deck. Local notes are not touched.
@@ -711,25 +694,9 @@ def decks_by_tab(meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {tab: decks[key] for tab, key in keys_by_tab(meta).items()}
 
 
-def is_deck_disconnected(url: str) -> bool:
-    """Checks that a deck is not in the configuration."""
-    return get_deck_info(url) is None
-
-
-def get_active_decks() -> dict[str, dict[str, Any]]:
-    """Alias of ``get_remote_decks``: every connected deck is active."""
-    return get_remote_decks()
-
-
 # =============================================================================
 # NOTE TYPE IDS
 # =============================================================================
-
-
-def get_deck_note_type_ids(url: str) -> dict[str, str]:
-    """Returns ``{note_type_id: name}`` registered for a deck."""
-    note_types: dict[str, str] = (get_deck_info(url) or {}).get("note_types", {})
-    return note_types
 
 
 def register_note_types(
@@ -874,11 +841,6 @@ def set_deck_options_mode(mode: str) -> None:
     meta["config"]["deck_options_mode"] = mode
     _apply_options_mode(meta)
     save_meta(meta)
-
-
-def get_deck_configurations_package_name(url: str) -> str | None:
-    """Returns the options group configured for a deck (None in manual mode)."""
-    return (get_deck_info(url) or {}).get("local_deck_configurations_package_name")
 
 
 def ensure_deck_configurations_consistency() -> int:
