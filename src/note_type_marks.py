@@ -314,6 +314,14 @@ def flag_restored(col: Any, note_type_ids: Iterable[int]) -> None:
             _store(col, note_type, _RESTORED)
 
 
+def remove_mark(col: Any, note_type_id: int) -> None:
+    """
+    Removes the mark of a note type whose notes are not those of the tab any more, although
+    it was made for it (see ``decks._set_aside``). It looks like a restored one then.
+    """
+    _store(col, col.models.get(note_type_id), _RESTORED)
+
+
 def _store(col: Any, note_type: dict[str, Any], mark: dict[str, Any] | None) -> None:
     if note_type.get(_KEY) == mark:
         return

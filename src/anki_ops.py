@@ -297,6 +297,25 @@ def card_counts(col: Any, note_type_ids: Iterable[int]) -> Counter[int]:
     return Counter(dict(col.db.all(query.format(_placeholders(note_type_ids)))))
 
 
+def notes_by_deck(
+    col: Any, note_type_ids: Iterable[int]
+) -> dict[tuple[int, int], set[int]]:
+    """
+    Returns the notes of these note types by note type and deck. If the cards of a note are
+    in several decks, only one of them counts.
+    """
+    query = (
+        "select mid, min(case odid when 0 then did else odid end), nid "
+        "from cards join notes on notes.id = nid where mid in ({}) group by nid"
+    )
+    found: dict[tuple[int, int], set[int]] = defaultdict(set)
+    for note_type_id, deck_id, note_id in col.db.all(
+        query.format(_placeholders(note_type_ids))
+    ):
+        found[note_type_id, deck_id].add(note_id)
+    return found
+
+
 def hold_all_notes_of(col: Any, deck_ids: Iterable[int], note_type_id: int) -> bool:
     """Checks whether no note of this note type is only in other decks."""
     notes = note_ids_of_types(col, [note_type_id])

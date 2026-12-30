@@ -20,6 +20,7 @@ from .anki_ops import forget_undo_history
 from .anki_ops import note_counts
 from .anki_ops import note_ids_of_types
 from .config_manager import ANY_NOTE_TYPE
+from .config_manager import foreign_notes
 from .config_manager import get_ai_assistance_config
 from .config_manager import get_deck_id
 from .config_manager import get_global_student_config
@@ -117,6 +118,14 @@ def note_types_of_other_decks(deck_key: str) -> set[int]:
         if key != deck_key
         for note_type_id in info["note_types"]
     }
+
+
+def restored_notes() -> set[int]:
+    """
+    Returns the notes that a restored backup brought back, and that did not come from the
+    spreadsheets which seemed to have them.
+    """
+    return {i for info in get_known_decks().values() for i in foreign_notes(info)}
 
 
 def register_marked(

@@ -29,28 +29,6 @@ pytestmark = pytest.mark.integration
 FIRST, SECOND = "Sheets2Anki::Biology", "Sheets2Anki::Biology_2"
 
 
-@pytest.fixture
-def intervals(col):
-    """Returns the intervals of all notes, or of those in a deck, by question."""
-
-    def find(deck_name="*"):
-        notes = map(col.get_note, col.find_notes(f'"deck:{deck_name}"'))
-        return {note["QUESTION"]: note.cards()[0].ivl for note in notes}
-
-    return find
-
-
-@pytest.fixture
-def study_new(col, study):
-    """Studies all new notes."""
-
-    def study_all(interval):
-        for note in map(col.get_note, col.find_notes("is:new")):
-            study(note, interval)
-
-    return study_all
-
-
 @pytest.mark.parametrize("before, now", [(None, "0"), ("0", None)])
 class TestTheSameTabUnderAnotherLink:
     """

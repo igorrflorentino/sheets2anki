@@ -23,6 +23,7 @@ from src.note_type_marks import move_marks
 from src.note_type_marks import put_mark
 from src.note_type_marks import read_marks
 from src.note_type_marks import remove_later_marks
+from src.note_type_marks import remove_mark
 from src.note_type_marks import remove_wrong_marks
 from src.note_type_marks import with_other_tabs
 from tests.conftest import counts
@@ -503,6 +504,16 @@ class TestBackups:
         put_mark(col, unmarked, "S1#7", "Ana", BASIC)
         assert Marks(col).restored == set()
         assert Marks(col).of("S1#7").keys() == {marked, unmarked}
+
+    def test_a_tab_goes_on_with_another_deck(self, col, add_type):
+        """The note types of the former one look like restored ones."""
+        former, present = add_type("S1#7"), add_type("S1#7")
+
+        remove_mark(col, former)
+
+        marks = Marks(col)
+        assert marks.restored == {former}
+        assert marks.of("S1#7").keys() == {present}
 
 
 class TestSettings:

@@ -810,6 +810,126 @@ class TestARestoredBackup:
         assert content() == before
 
     @pytest.fixture
+    def two_units(self, col, use, publish, add_deck, delete_deck, content, path):
+        """
+        Restores the backup of a unit on computer A after its rows were replaced. So there
+        are two decks. Returns a function that puts the rows of one of them into the tab.
+        """
+
+        def publish_tab(text):
+            return {g: publish("S1", rows(text), gid=g) for g in (None, "0")}
+
+        def restore(gid_a, gid_b, by_hand=False):
+            links = publish_tab("one")
+            add_deck(links[gid_a])
+            assert sync() == {"created": 12}
+            content()
+            use("B")
+            add_deck(links[gid_b])
+            assert sync() == {"unchanged": 12}
+            use("A")
+            backup_system.create_backup(path, with_deck=True)
+            if by_hand:
+                anki_ops.remove_decks(col, own_area(col, "S1"))
+            else:
+                delete_deck(links[gid_a])
+            publish_tab("two")
+            if not by_hand:
+                add_deck(links[gid_a])
+            assert sync() == {"created": 12}
+            content()
+            restored = backup_system.restore_backup(path)
+            assert restored.separate_decks == ("Biology",)
+            assert len(content()) == 24
+            return publish_tab
+
+        return restore
+
+    @pytest.fixture
+    def check_in_turns(self, col, use, content, asked):
+        """
+        Puts the rows of both units into the tab in turns. Both computers go on with the one
+        whose questions are there, whoever is the first.
+        """
+
+        def check(publish_tab, order="AB", first=FIRST, second=SECOND):
+            before = content()
+            asked.clear()
+            for text, deck in (("one", first), ("two", second), ("one", first)):
+                publish_tab(text)
+                for name in order:
+                    use(name)
+                    assert sum(sync().values()) == 12
+                    assert cm.get_remote_decks()["S1"]["local_deck_name"] == deck
+                    assert content() == before
+                    # None counts as one that the user had moved before its row was deleted.
+                    assert not col.find_notes('"tag:sheets2anki::kept"')
+            # Regression: they asked whether to replace the questions.
+            assert asked == []
+
+        return check
+
+    @pytest.mark.parametrize("order", ["AB", "BA"])
+    @pytest.mark.parametrize(("gid_a", "gid_b"), [(None, "0"), ("0", None)])
+    @pytest.mark.parametrize("by_hand", [False, True])
+    def test_two_units_in_the_same_tab(
+        self, two_units, check_in_turns, order, gid_a, gid_b, by_hand
+    ):
+        check_in_turns(two_units(gid_a, gid_b, by_hand), order)
+
+    def test_one_unit_is_inside_of_the_other(self, col, two_units, check_in_turns):
+        """The user has moved its deck there."""
+        publish_tab = two_units(None, None)
+        col.decks.rename(col.decks.id(FIRST), inside := f"{SECOND}::One")
+
+        check_in_turns(publish_tab, first=inside)
+
+    @pytest.mark.parametrize("order", ["AB", "BA"])
+    @pytest.mark.parametrize("by_hand", [False, True])
+    def test_some_cards_are_in_the_other_deck(
+        self, col, two_units, check_in_turns, order, by_hand
+    ):
+        """The user has moved them there, although their rows are not those of that deck."""
+        publish_tab = two_units(None, None, by_hand)
+        [deck_id] = {card.did for card in map(col.get_card, col.find_cards("one 1"))}
+        col.set_deck(col.find_cards('"QUESTION:two 1" or "QUESTION:two 2"'), deck_id)
+
+        check_in_turns(publish_tab, order)
+
+    def test_the_other_computer_has_changed_the_deck(
+        self, col, use, publish, add_deck, delete_deck, path
+    ):
+        """This one goes on with it, too, and the marks are the same afterwards."""
+        clozes = {13: "{{c1::one}}"}
+        link = publish("S1", rows("one"))
+        add_deck(link)
+        sync()
+        use("B")
+        add_deck(link)
+        use("A")
+        backup_system.create_backup(path, with_deck=True)
+        delete_deck(link)
+        publish("S1", rows("two") | clozes)
+        add_deck(link)
+        assert sync() == {"created": 13}
+        publish("S1", rows("two"))
+        assert sync() == {"deleted": 1, "unchanged": 12}
+        backup_system.restore_backup(path)
+        use("B")
+        assert sync() == {"unchanged": 12}
+        publish("S1", rows("one"))
+        use("A")
+        assert sync() == {"unchanged": 12}
+        marked = Marks(col).of("S1#").keys()
+        assert len(marked) == 2  # That for clozes has no note.
+
+        for name in "BA":
+            use(name)
+            assert sync() == {"unchanged": 12}
+            assert cm.get_remote_decks()["S1"]["local_deck_name"] == FIRST
+            assert Marks(col).of("S1#").keys() == marked
+
+    @pytest.fixture
     def last_year(self, col, use, publish, connect, content, moved, path):
         """
         Version 3.0.3 forgot last year's spreadsheet, and deleted its notes. The one of this
@@ -921,6 +1041,29 @@ class TestAnotherTab:
             use(name)
             assert sync() == {"unchanged": 12}
         assert content() == both
+
+    def test_the_same_rows_in_both(self, col, use, publish, add_deck, content, asked):
+        """
+        The user has copied those of the other tab, which only computer B has connected. If
+        computer A went on with that deck, it would also follow the other tab from then on.
+        """
+        add_deck(publish("S1", rows("first")))
+        assert sync() == {"created": 12}
+        content()
+        use("B")
+        add_deck(publish("S1", rows("second"), gid="7"))
+        assert sync() == {"created": 12}
+        before = content()
+        use("A")
+        asked.clear()
+        asked.reply = False
+
+        publish("S1", rows("second"))
+
+        assert sync() == {}
+        assert len(asked) == 1
+        assert in_deck(col, "S1") == {"first"}
+        assert content() == before
 
     @pytest.mark.parametrize("tabs", TABS)
     def test_a_note_type_without_a_note(self, use, publish, add_deck, content, tabs):

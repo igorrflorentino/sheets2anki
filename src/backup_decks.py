@@ -1477,18 +1477,6 @@ def _missing_cards(
     return missing - {i for i in copies if plan.known[i].note_id not in notes}
 
 
-def _forget_backup(
-    present: dict[str, Any], stored: dict[str, Any], plan: _Plan, tab: str
-) -> None:
-    """
-    Removes from the present entry of a tab what only the backup tells of its decks, after
-    its notes there turned out to be others (see ``_OtherNotes``).
-    """
-    now, then = (decks_by_tab(settings)[tab] for settings in (present, stored))
-    in_use = {*plan.local_decks[tab]}
-    remove_local_decks(now, {*local_deck_candidates(then)} - in_use)
-
-
 def _without_marks_of(marks: dict[str, Mark], plan: _Plan, tab: str) -> dict[str, Mark]:
     """
     Returns the marks in a backup without those that would tell that notes there are the
@@ -1578,11 +1566,13 @@ def replace_decks(
         return replace_decks(col, stored, known_tabs, marks, created, package, start)
     except _OtherNotes as e:
         for tab in e.tabs:
-            _forget_backup(present, stored, plan, tab)
             stored = without_notes(stored, tab)
             marks = _without_marks_of(marks, plan, tab)
         restore_meta(present)
-        covered = plan.cards & plan.known.keys()
-        cards = {i for i in covered if plan.known[i].certain_tab in e.tabs}
+        cards = {
+            card_id
+            for card_id, card in plan.known.items()
+            if card_id in plan.cards and card.certain_tab in e.tabs
+        }
         start.learn(_Kept(cards, tabs={*e.tabs}, separate={*e.tabs}))
         return replace_decks(col, stored, known_tabs, marks, created, package, start)

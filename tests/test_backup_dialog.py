@@ -265,7 +265,7 @@ class TestRestoring:
             ("other_links", "As in the backup"),
             ("kept_links", "their notes have gone on with it"),
             ("new_links", "another link than before, and than in the backup"),
-            ("separate_decks", "the one from the backup is next to it, but not conn"),
+            ("separate_decks", "both decks are here now, next to each other"),
         ],
     )
     def test_what_became_of_the_spreadsheets(self, folder, dialogs, names, told):

@@ -896,14 +896,15 @@ class BackupDialog(QDialog):
         if restored.separate_decks:
             titles = "\n".join(f"• {title}" for title in restored.separate_decks)
             details.append(
-                "📑 These spreadsheets have other questions now than in the backup. So "
-                "they keep their present deck, and the one from the backup is next to it, "
-                "but not connected. To go on with that one, add the link of the tab that has "
-                "its questions now. If that is in the same spreadsheet, disconnect the "
-                "present tab first. If the questions were only reworded, disconnect the "
-                "spreadsheet, and also delete its local data. Then restore this backup once "
-                "more, and let the next synchronization replace the questions:\n"
-                f"{titles}"
+                "📑 In the backup, these spreadsheets have other questions than in their "
+                "present deck. So both decks are here now, next to each other. The next "
+                "synchronization goes on with the one whose questions are in the spreadsheet "
+                "then, and the other one stays as it is. To go on with that one, too, add the "
+                "link of a tab that has its questions. If this tab is in the same "
+                "spreadsheet, disconnect the present one first. If the questions were only "
+                "reworded, disconnect the spreadsheet, and also delete its local data. Then "
+                "restore this backup once more, and let the next synchronization replace the "
+                f"questions:\n{titles}"
             )
         if restored.lacks_mobile_support:
             details.append(

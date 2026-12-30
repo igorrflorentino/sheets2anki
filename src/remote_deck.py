@@ -232,6 +232,19 @@ class RemoteDeck:
             2 * len(questions & self.questions) < len(questions)
         )
 
+    def is_rather_source_of(
+        self, others: Iterable[tuple[str, ...]], notes: Iterable[tuple[str, ...]]
+    ) -> bool:
+        """
+        Checks whether other notes come from this spreadsheet rather than these ones, given
+        the ID and QUESTION of both: fewer than half of the questions of these are left,
+        whatever ID they have now, and the others are those of more rows.
+        """
+        notes = [*notes]
+        _, questions = self._left(notes)
+        is_left = 2 * len(questions & self.questions) >= len(questions)
+        return not is_left and self.known(others) > self.known(notes)
+
     def known(self, notes: Iterable[tuple[str, ...]]) -> int:
         """Counts the questions of these notes that are still in a row with the same ID."""
         return sum(self._matches(notes).values())

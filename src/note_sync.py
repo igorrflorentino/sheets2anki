@@ -24,6 +24,7 @@ A restored backup may also bring back notes of another spreadsheet into the area
 ``backup_decks``). The same holds for them, and in other decks they are never touched.
 """
 
+from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -57,6 +58,7 @@ from .naming import split_key
 from .note_types import DeckNoteTypes
 from .note_types import add_fields_of
 from .note_types import known_students
+from .note_types import restored_notes
 from .remote_deck import FEW_NOTES
 from .remote_deck import RemoteDeck
 from .remote_deck import comparable
@@ -256,6 +258,8 @@ class NoteSync:
         # and those of which one has looked at every note
         self._known_types = {*self.note_types.registered}
         self._examined_types = self._known_types - self.note_types.unexamined
+        # Those that a restore brought back, and that no spreadsheet takes for its own
+        self._restored = restored_notes()
         # The notes that the user kept when their rows were gone, wherever they are
         self._tagged = {*col.find_notes(f'"tag:{cols.KEPT_TAG}"')}
         self._kept: set[int] = set()  # see ``_kept_beside_rows``
@@ -461,12 +465,27 @@ class NoteSync:
         """
         if not (foreign := self.note_types.foreign_notes):
             return
-        for note_type_id in anki_ops.add_on_note_type_ids(self.col):
-            notes = foreign.intersection(
-                anki_ops.note_ids_of_types(self.col, [note_type_id])
-            )
+        types, students = anki_ops.add_on_note_type_ids(self.col), known_students()
+        # Those of two decks may have the same note types, but come from different rows.
+        groups: dict[tuple[int, str], set[int]] = defaultdict(set)
+        for (note_type_id, deck_id), notes in anki_ops.notes_by_deck(
+            self.col, types
+        ).items():
+            main = main_deck_name(self.col.decks.name(deck_id), students)
+            groups[note_type_id, main] |= notes & foreign
+        for notes in map(self._without_other_unit, groups.values()):
             if self._have_our_questions(notes):
                 self.note_types.settle(*notes)
+
+    def _without_other_unit(self, note_ids: set[int]) -> set[int]:
+        """
+        Returns only the notes with the question of their row, if most rows also have another
+        one. The user may have moved the notes of two units of a course to one deck, and both
+        have the same IDs.
+        """
+        ours = {i for i in note_ids if self._is_source_of([i])}
+        doubled = self._keys_of(ours) & self._keys_of(note_ids - ours)
+        return ours if 2 * len(doubled) > len(ours) else note_ids
 
     def _kept_beside_rows(self, wanted: Mapping[str, WantedNote]) -> set[int]:
         """
@@ -578,9 +597,14 @@ class NoteSync:
             Those that come from this spreadsheet, and all others.
         """
         ours: set[int] = set()
-        others = self._of_types(self.note_types.foreign)
-        for note_type_id in self._types_in_area() - self.note_types.registered:
-            notes = self._not_by_hand(self._of_types([note_type_id]))
+        foreign = self.note_types.foreign
+        others = self._of_types(foreign)
+        groups = [
+            self._of_types([note_type_id])
+            for note_type_id in self._types_in_area() - self.note_types.registered
+        ]
+        groups += [self._of_types([i]) & self._restored for i in foreign]
+        for notes in map(self._not_by_hand, groups):
             if self._have_our_questions(notes):
                 ours |= notes
             else:
@@ -751,12 +775,15 @@ class NoteSync:
         Args:
             created: The keys of the new notes.
         """
+        if not created:
+            return
         types = self.note_types
-        known = types.registered | types.foreign
-        others = anki_ops.add_on_note_type_ids(self.col) - known
+        all_types = anki_ops.add_on_note_type_ids(self.col)
+        others = self._anywhere_of_types(all_types - types.registered - types.foreign)
+        others |= self._restored & {*anki_ops.note_ids_of_types(self.col, all_types)}
         copies = {
             key
-            for note_id in (self._anywhere_of_types(others) if created else ())
+            for note_id in others
             if (key := self._key_of(self.col.get_note(note_id))) in created
             and self._is_source_of([note_id])
         }

@@ -419,6 +419,22 @@ class TestSpreadsheetsWithTheSameTitle:
         assert col.get_note(own.id)["QUESTION"] == "new 1"
         assert counts(first.sync(*rows)) == {"unchanged": 4}
 
+    def test_all_notes_of_a_copy_are_in_this_deck(self, col, connect, students):
+        """The user has moved them there. They are not other ones for the same rows."""
+        students("Ana")
+        first, second = connect("S1"), connect("S2", "Copy")
+        first.sync(*self.OLD)
+        second.sync(*self.OLD)
+        [home] = {card.did for note in first.notes().values() for card in note.cards()}
+        moved = [card.id for note in second.notes().values() for card in note.cards()]
+        col.set_deck(moved, home)
+
+        for deck in (first, second):
+            stats = deck.sync(*self.OLD)
+
+            assert counts(stats) == {"unchanged": 4}
+            assert not stats.warnings
+
     def test_a_note_of_the_other_one_has_the_same_question(
         self, col, connect, students, study
     ):
@@ -975,10 +991,8 @@ class TestForeignNotes:
                 note["ID"], note["QUESTION"] = key, question
                 col.add_note(note, deck_id)
                 added.append(note.id)
-            unclear = {
-                **deck.info["unclear_notes"],
-                config_manager.ANY_NOTE_TYPE: added,
-            }
+            config_manager.add_foreign_notes(info := deck.info, added)
+            unclear = info["unclear_notes"]
             config_manager.update_deck_info(deck.key, unclear_notes=unclear)
             return added
 
@@ -1010,6 +1024,33 @@ class TestForeignNotes:
 
         assert config_manager.foreign_notes(deck.info) == {*foreign}
         assert col.get_note(foreign[0])["ANSWER"] == ""
+
+    def test_the_own_ones_do_not_vouch_for_them(self, col, deck, add_foreign):
+        """If they did, those without a row would be deleted."""
+        deck.sync(*self.ROWS)
+        [card] = deck.notes()["Ana_1"].cards()
+        foreign = add_foreign(card.did, Ana_7="other 7", Ana_8="other 8")
+
+        assert counts(deck.sync(*self.ROWS)) == {"unchanged": 5}
+
+        assert config_manager.foreign_notes(deck.info) == {*foreign}
+        assert len(col.find_notes("QUESTION:other*")) == 2
+
+    def test_they_come_from_this_spreadsheet(self, deck, add_foreign):
+        """
+        One has a copy with another question. That does not mean that there are those of two
+        units. So the one whose question was corrected goes on, too.
+        """
+        deck.sync(self.ROWS[0])
+        add_foreign(deck.deck_id, Ana_2="q2", Ana_3="q3", Ana_4="q4", Ana_5="old 5")
+        add_foreign(deck.deck_id, Ana_2="my own question")
+
+        stats = deck.sync(*self.ROWS)
+
+        assert counts(stats) == {"unchanged": 1, "updated": 4}
+        [warning] = stats.warnings
+        assert warning.startswith("1 note(s) exist more than once")
+        assert config_manager.foreign_notes(deck.info) == set()
 
     def test_the_note_type_is_not_registered(self, deck, add_foreign):
         """Only the other notes tell whether it belongs to this spreadsheet."""

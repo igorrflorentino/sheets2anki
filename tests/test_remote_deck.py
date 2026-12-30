@@ -296,6 +296,36 @@ class TestSource:
 
         assert sheet.has_other_questions([*notes, ("by hand", "q")]) == expected
 
+    @pytest.mark.parametrize(
+        ("left", "with_other_ids", "others", "expected"),
+        [
+            (0, 0, 1, True),
+            (0, 0, 0, False),
+            # As many rows come from both.
+            (4, 0, 4, False),
+            (4, 0, 5, True),
+            # At least half of them are left, whatever ID they have now.
+            (5, 0, 20, False),
+            (0, 5, 20, False),
+            (0, 4, 20, True),
+            (2, 3, 20, False),
+        ],
+    )
+    def test_which_of_two_decks_fits(
+        self, remote_deck, left, with_other_ids, others, expected
+    ):
+        """The present one has 10 questions."""
+        questions = {i: f"q{i}" for i in range(left)}
+        questions |= {100 + i: f"q{left + i}" for i in range(with_other_ids)}
+        questions |= {200 + i: f"other {i}" for i in range(others)}
+        sheet = remote_deck(*([str(i), q] for i, q in questions.items()), ["99", "x"])
+        notes = [(f"Ana_{i}{end}", f"q{i}") for i in range(10) for end in ("", "_REV")]
+        of_the_other = [(f"Ana_{200 + i}", f"other {i}") for i in range(20)]
+
+        assert sheet.is_rather_source_of(of_the_other, iter(notes)) == expected
+        # If there is nothing in the present one, there is nothing to compare.
+        assert not sheet.is_rather_source_of(of_the_other, [("by hand", "x")])
+
     @pytest.mark.parametrize(("count", "expected"), [(3, False), (4, True)])
     def test_whether_a_small_deck_is_another_tab(self, remote_deck, count, expected):
         """One question may be in all tabs, but one of three may also be left."""

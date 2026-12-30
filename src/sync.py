@@ -43,6 +43,7 @@ from .decks import check_note_types
 from .decks import choose_tab
 from .decks import current_name
 from .decks import ensure_local_deck
+from .decks import local_deck
 from .decks import local_deck_ids
 from .decks import own_area
 from .image_processor import ImageProcessorError
@@ -426,7 +427,17 @@ class _SyncRun:
         self._process_images(deck, gid)
         remote_deck = self._download_deck(deck, gid)
         former = deck.name
-        _, deck.name, was_created = ensure_local_deck(self.col, deck.key, remote_deck)
+        before = local_deck(self.col, get_remote_decks()[deck.key])
+        deck_id, deck.name, was_created = ensure_local_deck(
+            self.col, deck.key, remote_deck
+        )
+        if before and before["id"] != deck_id:
+            self._log(f"↪️ {deck.name}: Goes on instead of '{before['name']}'")
+            deck.stats.warnings.append(
+                f"The spreadsheet has more of the questions in '{deck.name}' now than of "
+                f"those in '{before['name']}'. So it goes on with that deck, and the other one "
+                f"stays as it is."
+            )
         if was_created:
             self._log(f"♻️ Deck created again: '{deck.name}'")
             if self.col.decks.by_name(former) and former != deck.name:

@@ -313,6 +313,27 @@ class TestNotes:
             col.decks.id("B"): {basic: 1},
         }
 
+    def test_the_notes_of_each_deck(self, col, add_basic, filtered):
+        """A note is only in one of them, wherever its other cards are."""
+        first, second, third = (add_basic(name) for name in "AAB")
+        two_cards = col.new_note(col.models.by_name("Cloze"))
+        two_cards["Text"] = "{{c1::one}} {{c2::two}}"
+        col.add_note(two_cards, col.decks.id("B"))
+        col.set_deck([two_cards.cards()[0].id], col.decks.id("A"))
+        filtered("Cram", "deck:A")
+        a, b = col.decks.id("A"), col.decks.id("B")
+
+        assert anki_ops.notes_by_deck(col, [first.mid]) == {
+            (first.mid, a): {first.id, second.id},
+            (first.mid, b): {third.id},
+        }
+        assert anki_ops.notes_by_deck(col, [first.mid, two_cards.mid]) == {
+            (first.mid, a): {first.id, second.id},
+            (first.mid, b): {third.id},
+            (two_cards.mid, a): {two_cards.id},
+        }
+        assert anki_ops.notes_by_deck(col, []) == {}
+
 
 @pytest.mark.parametrize(
     ("kind", "is_forced"), [("card", True), ("note", True), ("deck", False)]

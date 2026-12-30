@@ -14,8 +14,13 @@ def publish(web, sheet_id, questions, students="Ana", title="Biology", gid=None)
     """
     Publishes the questions of some rows as a tab of a spreadsheet, and returns its link.
     Without ``gid``, it is the first tab, and the link that of the button "Share".
+
+    Args:
+        students: Those of all rows, or a dictionary with those of each one.
     """
-    table = [[str(i), q, "a", "true", students] for i, q in questions.items()]
+    if isinstance(students, str):
+        students = dict.fromkeys(questions, students)
+    table = [[str(i), q, "a", "true", students[i]] for i, q in questions.items()]
     web.sheet(sheet_id, [_HEADERS, *table], title, gid)
     link = f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
     return web.url(sheet_id) if gid is None else f"{link}?gid={gid}#gid={gid}"
