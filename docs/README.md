@@ -272,6 +272,12 @@ history:
   other one may be a copy, whose deck the user has put below this one.
 - **If a question gets its first cloze**, or loses its last one, the existing note changes
   its type. It is not created again.
+- **A new note type must not cost any cards.** A note also gets another one if its present one
+  belongs to another spreadsheet or tab, for example because version 3.0.3 used it for both.
+  Then Anki deletes the cards of all card types that the new one lacks. So if the user has added
+  some to the present one, the note gets a copy of that (`DeckNoteTypes._id_for()` and
+  `copy_model()`). Only between clozes and other questions this is not possible: Anki allows no
+  other card types in a note type for clozes.
 - **The note types have marks.** Each computer has settings of its own, and they may get
   lost, but AnkiWeb gives all of them the same collection. So the add-on also stores in its
   note types for which spreadsheet, tab, student and kind each was made

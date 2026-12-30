@@ -17,6 +17,7 @@ from src.student_manager import remove_student_data
 from tests.conftest import FULL
 from tests.conftest import counts
 from tests.conftest import without_marks
+from tests.test_backup_import import NoteType
 
 pytestmark = pytest.mark.integration
 
@@ -559,6 +560,40 @@ class TestTheDeckOfLastYear:
         assert counts(second.sync(*self.NEW)) == {"created": 3}
 
         assert str(last_year["Ana_1"].mid) not in second.info["note_types"]
+
+    def test_a_card_type_of_the_user(
+        self, col, last_year, this_year, connect, remote_deck
+    ):
+        """
+        The user has added one, and then adds last year's spreadsheet again. Its notes get
+        note types of their own.
+        """
+        this_year.sync(*self.NEW)
+        for key in ("Ana_1", "Bia_9"):
+            NoteType(col, last_year[key].mid).add_card_type("Mine")
+        for number, card_id in enumerate(col.find_cards("card:Mine"), 40):
+            card = col.get_card(card_id)
+            card.type, card.queue, card.ivl, card.reps = 2, 2, number, 3
+            col.update_card(card)
+
+        def cards():
+            found = map(col.get_card, col.find_cards(""))
+            return {c.id: (c.nid, c.ord, c.ivl, c.reps, c.did) for c in found}
+
+        before = cards()
+        assert len(before) == 20
+        rows = (*self.OLD, *self.BIAS)
+        first = connect("S1", content=remote_deck(*rows))
+
+        stats = first.sync(*rows)
+
+        # Regression: Anki deleted their cards of this card type.
+        assert cards() == before
+        assert counts(stats) == {"updated": 7}
+        used = {note.mid for note in first.notes().values()}
+        assert used.isdisjoint(note.mid for note in last_year.values())
+        assert counts(first.sync(*rows)) == {"unchanged": 7}
+        assert counts(this_year.sync(*self.NEW)) == {"unchanged": 3}
 
     def test_a_row_with_the_same_question(self, this_year, unchanged):
         """The new spreadsheet may be a copy of the old one."""

@@ -263,16 +263,8 @@ class DeckNoteTypes:
 
     @property
     def of_other_tabs(self) -> set[int]:
-        """
-        Note types that are marked for other tabs of this spreadsheet. Leaves out those to
-        which the user added card types: a note that gets another note type would lose these
-        cards.
-        """
-        return {
-            i
-            for i in self._of_all_tabs.keys() - self.registered
-            if len(self._col.models.get(i)["tmpls"]) == 1
-        }
+        """Note types that are marked for other tabs of this spreadsheet."""
+        return self._of_all_tabs.keys() - self.registered
 
     def owner_of(self, note_type_id: int) -> Owner:
         """
@@ -426,22 +418,44 @@ class DeckNoteTypes:
         Args:
             used: The note type a note has now. If it is another one for the same student
                 and kind, the note keeps it: a change would force a one-way
-                synchronization with AnkiWeb.
+                synchronization with AnkiWeb. Otherwise, the user may have added card types
+                to it. The note would lose their cards, so the new one has them, too.
         """
         if used is None or self.owners.get(used) != (student, kind):
-            used = self._id_for(student, kind)
+            present = self._col.models.get(used) if used else None
+            used = self._id_for(student, kind, present)
         note_type: dict[str, Any] = self._col.models.get(used)
         return note_type
 
-    def _id_for(self, student: str, kind: str) -> int:
-        if (student, kind) not in self._ids:
+    def _id_for(self, student: str, kind: str, present: dict[str, Any] | None) -> int:
+        needed = _names_of_added_card_types(present, kind)
+        note_type_id = self._find((student, kind), needed)
+        if note_type_id is None:
             name = naming.note_type_name(self._deck, student, kind)
-            unused = self._unused(name)
-            note_type_id = unused or int(create_model(self._col, name, kind)["id"])
+            if present and needed:
+                note_type_id = int(copy_model(self._col, present, name, kind)["id"])
+            else:
+                unused = self._unused(name)
+                note_type_id = unused or int(create_model(self._col, name, kind)["id"])
             self._remember(student, kind, note_type_id, is_examined=True)
             self.save()
             put_mark(self._col, note_type_id, self._tab, student, kind)
-        return self._ids[student, kind]
+        return note_type_id
+
+    def _find(self, owner: Owner, card_types: set[str]) -> int | None:
+        """
+        Returns a note type for a student and kind that has these card types, or None. That
+        for new notes comes first.
+        """
+        best = self._ids.get(owner)
+        if best is None or not card_types:
+            return best
+        ours = [i for i in self.owners if self.owners[i] == owner]
+        for note_type_id in sorted(ours, key=lambda i: i != best):
+            note_type = self._col.models.get(note_type_id) or {"tmpls": ()}
+            if card_types <= {card_type["name"] for card_type in note_type["tmpls"]}:
+                return note_type_id
+        return None
 
 
 def create_model(col: Any, name: str, kind: str) -> dict[str, Any]:
@@ -458,6 +472,25 @@ def create_model(col: Any, name: str, kind: str) -> dict[str, Any]:
     )
     col.models.add_template(note_type, template)
     stored: dict[str, Any] = col.models.get(col.models.add_dict(note_type).id)
+    return stored
+
+
+def copy_model(
+    col: Any, note_type: dict[str, Any], name: str, kind: str
+) -> dict[str, Any]:
+    """
+    Creates a note type that has everything the user has added to another one, or changed in
+    it, and returns it as stored.
+    """
+    copied = col.models.copy(note_type, add=False)
+    copied["name"] = name
+    for field_name in _missing_fields(copied):
+        col.models.add_field(copied, col.models.new_field(field_name))
+    template = create_card_template(
+        is_cloze=kind == naming.CLOZE, is_reverse=kind == naming.REVERSE
+    )
+    _refresh_template(copied, kind, template)
+    stored: dict[str, Any] = col.models.get(col.models.add_dict(copied).id)
     return stored
 
 
@@ -575,6 +608,16 @@ def added_card_types(note_type: dict[str, Any], kind: str) -> dict[int, str]:
         for number, card_type in enumerate(note_type["tmpls"])
         if card_type is not own
     }
+
+
+def _names_of_added_card_types(note_type: dict[str, Any] | None, kind: str) -> set[str]:
+    """
+    Returns the names of the card types that the user added to a note type, if one for this
+    kind can have them, too: one for clozes has no others.
+    """
+    if note_type is None or (note_type["type"] == 1) != (kind == naming.CLOZE):
+        return set()
+    return {*added_card_types(note_type, kind).values()}
 
 
 def _refresh_template(

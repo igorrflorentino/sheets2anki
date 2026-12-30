@@ -1,5 +1,6 @@
 """Note types of connected decks: ownership, creation, renaming and templates."""
 
+import copy
 import json
 import re
 import unicodedata
@@ -16,6 +17,7 @@ from src.naming import parse_note_type_name
 from src.note_type_marks import Marks
 from src.note_type_marks import put_mark
 from tests.conftest import without_marks
+from tests.test_backup_import import NoteType
 
 DECK = "Biology"
 
@@ -179,6 +181,86 @@ class TestDeckNoteTypes:
         assert self.types(col, deck).get("Ana", "Basic", ids[1])["id"] == ids[1]
         assert self.types(col, deck).get("Bia", "Basic", ids[1])["id"] not in ids
         assert self.types(col, deck).get("Ana", "Cloze", ids[1])["id"] not in ids
+
+    @pytest.fixture
+    def of_another(self, col):
+        """A note type of another spreadsheet, to which the user has added a card type."""
+        name = naming.note_type_name("Physics", "Ana", "Basic")
+        note_type_id = note_types.create_model(col, name, "Basic")["id"]
+        NoteType(col, note_type_id).add_card_type("Mine")
+        put_mark(col, note_type_id, "SHEET2#", "Ana", "Basic")
+        return copy.deepcopy(col.models.get(note_type_id))
+
+    @staticmethod
+    def card_types(note_type):
+        return [card_type["name"] for card_type in note_type["tmpls"]]
+
+    def test_a_card_type_that_the_user_added(self, col, connect, of_another):
+        """
+        A note with this note type gets another one, but must not lose the card of this card
+        type. So the new one has it, too.
+        """
+        deck = connect()
+
+        created = self.types(col, deck).get("Ana", "Basic", of_another["id"])
+
+        # Regression: it had nothing but the card type of the add-on.
+        assert self.card_types(created) == ["Card 1", "Mine"]
+        assert created["id"] != of_another["id"]
+        assert created["name"] == "Sheets2Anki - Biology - Ana - Basic"
+        assert deck.info["note_types"] == {str(created["id"]): created["name"]}
+        assert deck.info["unclear_notes"] == {str(created["id"]): []}
+        assert [*Marks(col).of("SHEET1#")] == [created["id"]]
+        assert col.models.get(of_another["id"]) == of_another
+        # All other notes with this note type get the same one.
+        again = self.types(col, deck).get("Ana", "Basic", of_another["id"])
+        assert again["id"] == created["id"]
+
+    def test_only_notes_with_an_added_card_type_get_one_that_has_it(
+        self, col, connect, of_another
+    ):
+        deck = connect()
+        types = self.types(col, deck)
+        first, bias = (types.get(student, "Basic") for student in ("Ana", "Bia"))
+        NoteType(col, bias["id"]).add_card_type("Mine")
+        cm.register_note_types(deck.url, {123: first["name"]})  # gone from Anki
+
+        second = self.types(col, deck).get("Ana", "Basic", of_another["id"])
+
+        assert second["id"] not in (first["id"], bias["id"])
+        types = self.types(col, deck)
+        assert types.get("Ana", "Basic")["id"] == first["id"]
+        assert types.get("Ana", "Basic", of_another["id"])["id"] == second["id"]
+        # The user adds one with the same name here, too.
+        NoteType(col, first["id"]).add_card_type("Mine")
+        types = self.types(col, deck)
+        assert types.get("Ana", "Basic", of_another["id"])["id"] == first["id"]
+
+    def test_an_added_card_type_and_another_kind(self, col, connect, of_another):
+        """A note type for clozes cannot have others."""
+        types = self.types(col, connect())
+        template = cols.create_card_template(is_cloze=False, is_reverse=True)
+
+        reverse = types.get("Ana", "Reverse", of_another["id"])
+        cloze = types.get("Ana", "Cloze", of_another["id"])
+
+        assert self.card_types(reverse) == ["Card 1", "Mine"]
+        assert reverse["tmpls"][0]["qfmt"] == template["qfmt"]
+        assert self.card_types(cloze) == ["Cloze"]
+        assert self.card_types(types.get("Ana", "Basic", cloze["id"])) == ["Card 1"]
+
+    def test_the_note_type_with_an_added_card_type_is_incomplete(
+        self, col, connect, of_another
+    ):
+        changed = NoteType(col, of_another["id"])
+        changed.remove_field("TOPIC")
+        changed.add_field("My notes")
+
+        created = self.types(col, connect()).get("Ana", "Basic", of_another["id"])
+
+        fields = {field["name"] for field in created["flds"]}
+        assert fields == {*cols.NOTE_FIELDS, "My notes"}
+        assert self.card_types(created) == ["Card 1", "Mine"]
 
     def test_a_registered_type_without_notes_gives_way(
         self, col, connect, students, add_notes

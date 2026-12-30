@@ -7,6 +7,7 @@ from src import templates_and_definitions as cols
 from src.note_type_marks import Marks
 from tests.conftest import FULL
 from tests.conftest import counts
+from tests.test_backup_import import NoteType
 from tests.test_note_sync import deck_names
 
 pytestmark = pytest.mark.integration
@@ -370,19 +371,21 @@ class TestKeptNotesOfAnotherTab:
         assert len(stats.warnings) == is_same
 
     def test_a_card_type_of_the_user(self, col, deck, kept):
-        """With another note type, the note would lose the card of this card type."""
-        note_type = col.models.get(kept["Ana_3"].mid)
-        template = col.models.new_template("Mine")
-        template["qfmt"] = "{{ANSWER}}"
-        col.models.add_template(note_type, template)
-        col.models.update_dict(note_type)
+        """The note type of the other tab does not have it, but they keep their cards."""
+        new = ["9", "new", "a", "true", "Ana"]
+        assert deck.sync(new).created == 1
+        NoteType(col, kept["Ana_3"].mid).add_card_type("Mine")
+        before = {key: note.card_ids() for key, note in kept.items()}
+        assert sorted(map(len, before.values())) == [1, 2, 2, 2]
 
-        stats = deck.sync(*self.ROWS, headers=FULL)
+        stats = deck.sync(*self.ROWS, new, headers=FULL)
 
-        assert counts(stats) == {"created": 2, "updated": 2}  # Two basic notes
-        for key in ("Ana_1", "Ana_3"):
-            note = col.get_note(kept[key].id)
-            assert (note.mid, len(note.cards())) == (kept[key].mid, 2)
+        # Regression: they stayed behind, and the rows got new notes.
+        assert counts(stats) == {"updated": 4, "unchanged": 1}
+        notes = {key: col.get_note(note.id) for key, note in kept.items()}
+        assert {key: note.card_ids() for key, note in notes.items()} == before
+        assert all(note.mid != kept[key].mid for key, note in notes.items())
+        assert counts(deck.sync(*self.ROWS, new, headers=FULL)) == {"unchanged": 5}
 
     def test_notes_that_still_have_a_row(self, connect, web, remote_deck, students):
         """They are the ones of the other tab, which has a copy of the row."""
