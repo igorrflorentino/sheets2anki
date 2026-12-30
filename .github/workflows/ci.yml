@@ -58,8 +58,10 @@ jobs:
         include:
           - system: Windows
             image: windows-2025
+          # There often is no free machine with Apple's processor. Then GitHub cancels the job.
+          # This image with an Intel processor exists until fall 2027.
           - system: macOS
-            image: macos-15
+            image: macos-15-intel
     runs-on: ${{ matrix.image }}
     timeout-minutes: 60
     defaults:
