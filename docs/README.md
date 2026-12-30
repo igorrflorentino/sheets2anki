@@ -543,8 +543,9 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   name that two decks want stays with the deck of the user. If both belong to spreadsheets, the
   restored deck gets it.
 - The local decks keep their ids (`backup_decks._decks_that_go_on()`): that is how the settings
-  of other computers with the same collection know them. Their options and texts are those in the
-  backup.
+  of other computers with the same collection know them. Their names, options and texts are those
+  in the backup, also if a sync has gone on with a deck of the user's own since then, because it
+  had the only notes that were left. The cards of the user stay in it.
 - Spreadsheets that were connected since then stay connected, also if only the settings are
   restored. No two of them ever share a deck.
 - What only the backup tells about a deck or a note type may not be true any more: version 3.0.3
@@ -595,7 +596,8 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   the former one is still here, or the backup has both, the restore goes back to the former
   one, and sets the present one aside, as that sync did (`backup_decks._go_back()`). What the
   backup does not have of the present one stays in it. Otherwise, the notes of two units would
-  end up in one deck.
+  end up in one deck. If the backup only has notes of the present one because the user had
+  moved them out of the former one, both are for the same rows, so the present one is replaced.
 - The restore cannot know which of two such decks is right. The backup may be from a computer
   that was ahead, or the user may put the former rows back. So the present one stays connected
   at first, but a sync goes on with the other one if more of the rows are from there, and fewer

@@ -681,8 +681,9 @@ def _look_alikes(
     return {
         (old, new): _contents(col, notes[new])
         for old, deck_ids in local_decks.items()
-        for new in now.keys() - had_deck
-        if spreadsheet_of(old) == spreadsheet_of(new)
+        for new in now
+        if new not in had_deck
+        and spreadsheet_of(old) == spreadsheet_of(new)
         and (then[old]["sheet_gid"] is None) != (now[new]["sheet_gid"] is None)
         and not deck_ids
     }
@@ -1051,7 +1052,7 @@ def _compare_with_backup(
             pairs.setdefault(spreadsheet_of(old), (old, new))
     if pairs:
         raise _SameTab([*pairs.values()])
-    in_backup = _guids(col, in_package)
+    in_backup, by_note_type = _guids(col, in_package), _by_note_type(col, in_package)
     decks_then = decks_by_tab(stored)
     going_back, others = [], []
     for tab, decks in plan.other_decks_in_use.items():
@@ -1060,11 +1061,15 @@ def _compare_with_backup(
         guids = _guids(col, notes)
         is_here = then_info["local_deck_id"] in plan.local_decks[tab]
         is_other = _has_other_notes(cards, _contents(col, notes), guids, is_here)
+        # The user may have moved some of its notes out of the local deck. These do not tell
+        # what the present one is. It may have been created since, for all rows.
+        its_own = _certain_notes(then_info, by_note_type)
+        known = _guids(col, its_own)
+        rest = [card for card in cards if card.guid not in known]
         # Then it was next to the local deck, too.
-        was_there = _are_among(cards, in_backup - guids, plan.created)
+        was_there = _are_among(rest, in_backup - guids, plan.created)
         # Without any note of the tab, it may have been the deck of another spreadsheet.
-        is_own = bool(_certain_notes(then_info, _by_note_type(col, notes)))
-        if was_there or (is_here and is_own and is_other):
+        if was_there or (is_here and its_own & notes and is_other):
             going_back.append(tab)
         elif is_other and not is_here:
             others.append(tab)

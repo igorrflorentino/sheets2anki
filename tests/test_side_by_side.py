@@ -1163,3 +1163,107 @@ def test_few_of_the_former_rows_are_elsewhere(
     [warning] = result.stats.warnings
     assert "3 note(s) were created, although another deck has one" in warning
     assert history(first, second).items() <= intervals("Sheets2Anki::Biology*").items()
+
+
+@pytest.mark.parametrize("gid", [None, "0"])
+class TestCardsThatWereElsewhere:
+    """
+    When the backup was made, the user had some cards of the spreadsheet in a deck of their
+    own. Then its deck got lost, and a synchronization has created the others again. The deck
+    where they are now is no other one than that in the backup.
+    """
+
+    @pytest.fixture
+    def prepare(self, col, publish, add_deck, students, study_new, tmp_path):
+        """Returns a function that restores the backup and checks that all is as before."""
+
+        def cards():
+            notes = [*map(col.get_note, col.find_notes(""))]
+            found = {
+                note["ID"]: (card.ivl, col.decks.name(card.did))
+                for note in notes
+                for card in note.cards()
+            }
+            assert len(found) == len(notes)
+            return found
+
+        def begin(gid, move, names="Ana"):
+            students("Ana", "Bia")
+            cm.set_auto_backup_config(enabled=False)
+            questions = rows("question")
+            link = publish(questions, gid, students=names)
+            add_deck(link)
+            assert sync() == {"created": 12}
+            study_new(20)
+            move()
+            before = cards()
+            bs.create_backup(tmp_path / "b.zip", with_deck=True)
+
+            def check(deleted=0):
+                restored = bs.restore_backup(tmp_path / "b.zip")
+
+                # Regression: the cards that the synchronization has created stayed, in a
+                # deck next to the restored one. So there were two for each row.
+                assert (restored.kept_cards, restored.deleted_cards) == (0, deleted)
+                assert restored.separate_decks == ()
+                assert cards() == before and connected_deck() == FIRST
+                publish(questions, gid, students=names)
+                assert sync() == {"unchanged": 12}
+
+            return link, check
+
+        return begin
+
+    @pytest.mark.parametrize("by_hand", [False, True])
+    def test_a_student_in_a_deck_of_the_user(
+        self, col, prepare, add_deck, gid, by_hand
+    ):
+        """The synchronization goes on with this deck. It has the only notes of the rows."""
+        names = {number: "Ana" if number < 7 else "Bia" for number in range(1, 13)}
+        ids = col.decks.id
+
+        def move():
+            col.decks.reparent([ids(f"{FIRST}::Ana")], ids("My studies"))
+
+        link, check = prepare(gid, move, names)
+        if by_hand:
+            col.decks.remove([ids(FIRST)])
+        else:
+            deck_manager._disconnect(link, delete_local_data=True)
+            add_deck(link)
+        assert sync() == {"created": 6, "unchanged": 6}
+        assert connected_deck() == "My studies"
+
+        check()
+
+    @pytest.mark.parametrize("count", [1, 6, 11])
+    def test_the_user_has_moved_them_back(self, col, prepare, move_all, gid, count):
+        questions = [*rows("question").values()][:count]
+        _, check = prepare(gid, lambda: move_all(questions, "Difficult"))
+        [deck_id] = {card.did for card in _cards(col, "question 12")}
+        name = col.decks.name(deck_id)
+        anki_ops.remove_decks(col, anki_ops.deck_tree_ids(col, col.decks.id(FIRST)))
+        assert sync() == {"created": 12 - count, "unchanged": count}
+        move_all(questions, name)
+
+        check()
+
+    @pytest.mark.parametrize("new", [0, 2, 12])
+    def test_all_of_them(self, col, publish, prepare, study_new, gid, new):
+        """The deck of the add-on was empty, so the user has deleted it."""
+        ids = col.decks.id
+        _, check = prepare(
+            gid, lambda: col.decks.reparent([ids(f"{FIRST}::Ana")], ids("My studies"))
+        )
+        col.decks.remove([ids(FIRST)])
+        publish(rows("question", 12 + new), gid)
+        assert sync().get("created", 0) == new
+        assert connected_deck() == "My studies"
+        study_new(30)
+
+        # Regression: the window said that the backup has other questions.
+        check(deleted=new)
+
+
+def _cards(col, question):
+    return map(col.get_card, col.find_cards(f'"QUESTION:{question}"'))
