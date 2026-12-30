@@ -13,6 +13,7 @@ from src.note_type_marks import flag_restored
 from src.note_type_marks import move_marks
 from src.note_type_marks import put_mark
 from src.note_type_marks import remove_mark
+from tests.conftest import HEADERS
 from tests.conftest import counts
 from tests.conftest import without_marks
 from tests.test_note_sync import kind_of_type
@@ -771,6 +772,117 @@ class TestOtherQuestions:
         assert not confirm
         assert counts(stats) == {"deleted": 3, "unchanged": 27}
 
+    @pytest.mark.parametrize("ids", ["the same IDs", "other IDs"])
+    @pytest.mark.parametrize("column", ["question", "answer"])
+    @pytest.mark.parametrize("enabled", [["Ana"], ["Ana", "Bia"]])
+    def test_corrections_for_one_student(
+        self, deck, students, confirm, enabled, column, ids
+    ):
+        """Each has rows of their own, and those of the other one have the former texts."""
+        students(*enabled)
+        rows = self.rows("q", range(1, 31))
+        prefix = "b " if "other" in ids else ""
+        others = [[f"{prefix}{row[0]}", *row[1:4], "Bia"] for row in rows]
+        deck.sync(*rows, *others)
+        for row in rows[:3]:
+            row[1 if column == "question" else 2] = f"better {row[0]}"
+
+        # Regression: the user was told that other rows have these IDs, or that the questions
+        # have other ones. Until they agreed, nothing in this deck was synchronized any more.
+        stats = deck.sync(*rows, *others, confirm_replacement=confirm)
+
+        assert not confirm
+        assert stats.updated == 3 and stats.created == stats.deleted == 0
+
+    @pytest.mark.parametrize("others", ["of another student", "not synchronized"])
+    @pytest.mark.parametrize("answer", ["a", "better"])
+    def test_other_ids_and_other_answers(
+        self, col, deck, students, confirm, others, answer
+    ):
+        """Other rows have the same questions, with the former answers or the new ones."""
+        students("Ana")
+        rows = self.rows("q")
+        end = ["true", "Bia"] if "student" in others else ["false", "Ana"]
+        same = [[f"draft {row[0]}", *row[1:3], *end] for row in rows]
+        deck.sync(*rows, *same)
+        before = self.everything(col)
+        moved = [[str(n), row[1], "better", *row[3:]] for n, row in enumerate(rows, 2)]
+        moved += [[*row[:2], answer, *end] for row in same]
+
+        # Regression: nobody asked if no row had the former answers any more. So all notes
+        # got the question of another one.
+        stats = deck.sync(
+            ["1", "new", "a", "true", "Ana"], *moved, confirm_replacement=confirm
+        )
+
+        assert confirm == [(self.DECK, 12, OTHER_IDS)]
+        assert counts(stats) == {} and self.everything(col) == before
+
+    @pytest.mark.parametrize("answer", ["a", "another one"])
+    @pytest.mark.parametrize("removes", [False, True])
+    def test_a_student_got_copies_of_the_rows(
+        self, col, deck, students, confirm, answer, removes
+    ):
+        """Before, both had the same rows. The copies have other IDs."""
+        students("Ana", "Bia", auto_remove_disabled_students=removes)
+        rows = self.rows("q", range(1, 5), "Ana, Bia") + self.rows("q", range(5, 31))
+        deck.sync(*rows)
+        before = self.everything(col)
+        copies = [[f"b {row[0]}", row[1], answer, "true", "Bia"] for row in rows[:4]]
+        for row in rows[:4]:
+            row[4] = "Ana"
+
+        # Regression: nobody told that Bia has to start again with these questions, nor that
+        # the notes with the reviews were deleted.
+        stats = deck.sync(
+            *rows, *copies, confirm_replacement=confirm, confirm_deletion=confirm
+        )
+
+        assert confirm == [(self.DECK, 4, OTHER_IDS)]
+        assert counts(stats) == {} and self.everything(col) == before
+        # The user gives them their former IDs back.
+        copies = [[row[0].removeprefix("b "), *row[1:]] for row in copies]
+        stats = deck.sync(*copies, *rows, confirm_replacement=confirm)
+        assert len(confirm) == 1 and stats.created == stats.deleted == 0
+        assert deck.notes()["Bia_4"]["ANSWER"] == answer
+
+    def test_copies_of_rows_that_are_switched_off(self, deck, confirm):
+        """The user may not know that notes belong to the ID, and not to the question."""
+        rows = self.rows("q")
+        deck.sync(*rows)
+        off = [[*row[:3], "false", "Ana"] for row in rows]
+        copies = [[f"2026-{row[0]}", *row[1:]] for row in rows]
+
+        # Regression: each question was there twice, and nobody told.
+        stats = deck.sync(*off, *copies, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, OTHER_IDS)] and counts(stats) == {}
+        confirm.reply = True
+        stats = deck.sync(*off, *copies, confirm_replacement=confirm)
+        assert counts(stats) == {"created": 12}
+        # That does not matter any more.
+        copies[0][1] = "corrected"
+        stats = deck.sync(*off, *copies, confirm_replacement=confirm)
+        assert counts(stats) == {"updated": 1, "unchanged": 11}
+        assert len(confirm) == 2
+
+    @pytest.mark.parametrize("name", ["Ana_B", "ana", "Ana B"])
+    def test_names_that_are_almost_the_same(self, col, deck, students, confirm, name):
+        """Those of Ana have the same questions, but tell nothing about this student."""
+        students("Ana", name)
+        rows = self.rows("q", student=name)
+        others = [[f"a {row[0]}", *row[1:4], "Ana"] for row in rows]
+        deck.sync(*rows, *others)
+        before = self.everything(col)
+        rows.insert(0, ["", "new", "a", "true", name])
+        moved = [[str(n), *row[1:]] for n, row in enumerate(rows, 1)]
+
+        # Regression: nobody asked, and the notes got the questions of others.
+        deck.sync(*moved, *others, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, OTHER_IDS)]
+        assert self.everything(col) == before
+
     @pytest.mark.parametrize("new", [1, 12])
     @pytest.mark.parametrize(
         ("column", "value"), [(3, "false"), (4, "Bia")], ids=["SYNC", "STUDENTS"]
@@ -840,6 +952,21 @@ class TestOtherQuestions:
         assert confirm == ([(self.DECK, count, 30, [])] if is_asked else [])
         assert stats.deleted == (0 if is_asked else count)
 
+    def test_rows_of_one_student_are_not_synchronized(self, deck, confirm):
+        """They have other IDs, too. The other student has the same questions."""
+        rows, others = self.rows("q"), self.rows("q", range(20, 32), "Bia")
+        for row, other in zip(rows, others, strict=True):
+            other[1] = row[1]
+        rest = self.rows("rest", range(100, 130))
+        deck.sync(*rows, *others, *rest)
+        off = [[f"2026-{row[0]}", *row[1:3], "false", "Ana"] for row in rows[:4]]
+
+        # Regression: the notes of Ana were deleted without a question.
+        stats = deck.sync(*off, *rows[4:], *others, *rest, confirm_deletion=confirm)
+
+        assert confirm == [(self.DECK, 4, 54, [])]
+        assert counts(stats) == {"unchanged": 50}
+
     def test_two_students_take_turns(self, col, deck, confirm):
         """With a new row, all that follow have the number of one of the other student."""
         rows = self.rows("q", range(1, 25))
@@ -854,6 +981,75 @@ class TestOtherQuestions:
         stats = deck.sync(*moved, confirm_replacement=confirm)
 
         assert confirm == [(self.DECK, 18, OTHER_IDS)]
+        assert counts(stats) == {} and self.everything(col) == before
+
+    @pytest.mark.parametrize("change", ["clozes", "reverse", "answers", "nothing"])
+    def test_notes_that_stayed_after_a_yes(self, deck, confirm, change):
+        """
+        There are rows for another student at the top now, and all have new numbers. So nothing
+        asks for the former notes any more. What the user changes in the rows afterwards does
+        not mean that they have other IDs.
+        """
+        rows = [[*row, ""] for row in self.rows("q", range(1, 7))]
+        headers = (*HEADERS, "REVERSE")
+        deck.sync(*rows, headers=headers)
+        rows = [[str(n), *row[1:]] for n, row in enumerate(rows, 7)]
+        others = [[*row, ""] for row in self.rows("new", range(1, 7), "Bia")]
+        confirm.reply = True
+        stats = deck.sync(*others, *rows, headers=headers, confirm_replacement=confirm)
+        assert confirm == [(self.DECK, 6, OTHER_IDS)]
+        assert counts(stats) == {"created": 12}
+
+        for row in rows:
+            if change == "clozes":
+                row[1] = f"{{{{c1::{row[1]}}}}}"
+            elif change == "reverse":
+                row[5] = "true"
+            elif change == "answers":
+                row[2] = "better"
+        for _ in range(2):
+            stats = deck.sync(
+                *others, *rows, headers=headers, confirm_replacement=confirm
+            )
+        assert len(confirm) == 1
+        assert counts(stats) == {"unchanged": 18 if change == "reverse" else 12}
+
+    def test_reverse_notes_that_stayed_after_a_yes(self, deck, confirm):
+        """Their rows have other IDs now, and are switched off. The new ones have no REVERSE."""
+        headers = (*HEADERS, "REVERSE")
+        rows = [[*row, "true"] for row in self.rows("q", range(1, 7))]
+        deck.sync(*rows, headers=headers)
+        rows = [
+            *([*row, ""] for row in self.rows("new", range(1, 7))),
+            *([str(n), *row[1:3], "", *row[4:]] for n, row in enumerate(rows, 7)),
+        ]
+        confirm.reply = True
+        stats = deck.sync(*rows, headers=headers, confirm_replacement=confirm)
+        assert confirm == [(self.DECK, 12, OTHER_IDS)]
+        assert counts(stats) == {"updated": 6}
+
+        # They do not matter any more, or every synchronization would ask again.
+        stats = deck.sync(*rows, headers=headers, confirm_replacement=confirm)
+        assert len(confirm) == 1
+        assert counts(stats) == {"unchanged": 6}
+
+    def test_only_the_reverse_notes_are_left(self, col, deck, confirm):
+        """The user has deleted the others. Now other rows have the IDs."""
+        headers = (*HEADERS, "REVERSE")
+        rows = [[*row, "true"] for row in self.rows("q", range(1, 7))]
+        deck.sync(*rows, headers=headers)
+        notes = deck.notes()
+        basic = [notes[key].id for key in notes if not key.endswith("_REV")]
+        col.remove_notes(basic)
+        before = self.everything(col)
+        rows = [
+            *([*row, "true"] for row in self.rows("new", range(1, 7))),
+            *([str(n), *row[1:3], "", *row[4:]] for n, row in enumerate(rows, 7)),
+        ]
+
+        stats = deck.sync(*rows, headers=headers, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 6, OTHER_IDS)]
         assert counts(stats) == {} and self.everything(col) == before
 
     def test_another_student_since_the_rows_were_numbered_again(
@@ -1061,6 +1257,69 @@ class TestOtherQuestions:
         corrected = make([f"{name}, corrected" for name in names])
         assert deck.sync(*corrected, confirm_replacement=confirm).updated == 20
         assert len(confirm) == 1
+
+    @pytest.mark.parametrize("change", ["other IDs", "same IDs"])
+    @pytest.mark.parametrize("style", ["statements", "no answers", "clozes"])
+    def test_rows_with_the_same_question_and_answer(
+        self, col, deck, confirm, style, change
+    ):
+        """
+        The concept is a statement that is right or wrong, or the only thing that is on the
+        card. Or each row hides another word of a sentence.
+        """
+        words = [f"word{i:02}" for i in range(40)]
+        sentence = " ".join(words)
+
+        def make(words, sync="true"):
+            """Makes rows with ID, QUESTION, ANSWER, SYNC, STUDENTS and CONCEPT."""
+            for i, word in enumerate(words, 1):
+                if style == "clozes":
+                    hidden = sentence.replace(word, f"{{{{c1::{word}}}}}")
+                    yield [str(i), hidden, "", sync, "Ana", ""]
+                else:
+                    answer = "" if style == "no answers" else str(i % 3 == 0)
+                    yield [str(i), "Definition?", answer, sync, "Ana", word]
+
+        headers = (*HEADERS, "CONCEPT")
+        before = [*make(words[:20])]
+        deck.sync(*before, headers=headers)
+        everything = self.everything(col)
+        if change == "other IDs":
+            rows = [*make([words[30], *words[:20]])]
+            for row, former in zip(rows[1:], before, strict=True):
+                row[2] = former[2]
+        else:
+            rows = [*make(words[:20], "false"), *make(words[20:])]
+
+        # Regression: nobody asked, and the reviews of each went on with another card.
+        deck.sync(*rows, headers=headers, confirm_replacement=confirm)
+
+        reason = OTHER_IDS if change == "other IDs" else SAME_IDS
+        assert confirm == [(self.DECK, 20, reason)]
+        assert self.everything(col) == everything
+        # To correct the statements, or to add an answer, is no such change.
+        for row in before:
+            row[2] += "."
+            row[5] += "."
+        stats = deck.sync(*before, headers=headers, confirm_replacement=confirm)
+        assert counts(stats) == {"updated": 20} and len(confirm) == 1
+
+    def test_the_same_words_in_another_language(self, col, deck, confirm):
+        """Those of the last course are switched off, and the others have the same IDs."""
+
+        def make(language, sync):
+            words = enumerate(["house", "tree", "car", "dog"], 1)
+            return [[str(i), w, f"{language} {w}", sync, "Ana"] for i, w in words]
+
+        deck.sync(*make("German", "true"))
+        before = self.everything(col)
+        rows = make("German", "false") + make("Spanish", "true")
+
+        # Regression: nobody asked, because the questions are the same.
+        deck.sync(*rows, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 4, SAME_IDS)]
+        assert self.everything(col) == before
 
     def test_rows_with_the_same_question_are_switched_off(self, col, deck, confirm):
         """They also have other IDs now. No note is to be changed, but all would be deleted."""

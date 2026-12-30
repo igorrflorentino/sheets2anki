@@ -139,6 +139,8 @@ Each module starts with a docstring that says what it does and which rules it fo
 - **`remote_deck.py`** — from the TSV export to rows and tags (`RemoteDeck`,
   `getRemoteDeck()`).
 - **`note_sync.py`** — `NoteSync`: creates, updates and removes the notes of one deck.
+- **`row_identity.py`** — which notes belong to which rows, by what is in them: whether the
+  user has numbered the rows again (`Identities`, `renumbered()`).
 - **`cloze.py`** — recognizes cloze markup the way Anki does.
 - **`sync_stats.py`**, **`sync_report.py`** — what happened, and the HTML of the summary.
 
@@ -339,18 +341,19 @@ history:
 - **The review history belongs to the question.** So the add-on asks before that of many notes
   ends up with other ones, and if the answer is "no", nothing in the deck changes
   (`NoteSync._may_replace()`). There are five cases:
-  - At least 3 questions only have other IDs now (`RemoteDeck.renumbered()`): the user has
-    numbered the rows again, for example after they inserted one in the middle. This includes
-    rows that are not synchronized any more, or are for another student now. Their notes stay
-    in Anki, but a new row that has their former ID would change them. If no row does that, and
-    the student gets no new note for one of the questions, nobody is asked: then the user may
-    only have deleted rows whose questions are also in a draft.
+  - At least 3 questions only have other IDs now (`row_identity.renumbered()`): the user has
+    numbered the rows again, for example after they inserted one in the middle, or uses copies
+    of the rows with new IDs, for example because a student gets rows of their own. This
+    includes rows that are not synchronized any more, or are for another student now. Their
+    notes stay in Anki, but a new row that has their former ID would change them. If no row
+    does that, and the student gets no new note for one of the questions, nobody is asked:
+    then the user may only have deleted rows whose questions are also in a draft.
   - At least 3 notes would get the question of another note that is in another deck
     (`NoteSync._of_other_notes()`). The rows may be those of an earlier unit of a course: the
     user has moved its notes to a deck of their own, or a restored backup has put them next to
     the present ones.
   - At least 3 notes would get the question of another row with their ID, although their own
-    one is still in the spreadsheet (`RemoteDeck.beside_their_rows()`). Perhaps the user has
+    one is still in the spreadsheet (`row_identity.beside_their_rows()`). Perhaps the user has
     numbered the rows of the next unit from 1 again, and those of the last one are not marked
     for synchronization any more, or are for another student now.
   - Of at least 10 questions, almost none is still there: fewer than a tenth, or only one,
@@ -363,9 +366,15 @@ history:
     does, the user has replaced the rows, and is only asked before the old notes are deleted.
 
   Several rows may have the same question, such as "Definition?" for each concept. Then the
-  answers tell them apart (`RemoteDeck.identity()`): in the first three cases, and when the
-  sync looks for the note of a row. But whose a whole deck is, and whether another tab is the
-  first one now, only the questions tell: the user may have changed all answers.
+  answers tell them apart, and if these are the same, too, everything else in the rows
+  (`row_identity.Identities`): in the first three cases, and when the sync looks for the note
+  of a row. But whose a whole deck is, and whether another tab is the first one now, only the
+  questions tell: the user may have changed all answers.
+
+  Each student only has the rows with their name. The others may have rows of their own with
+  the same questions, and some rows may be drafts. So these only tell something if the student
+  has none with the same content any more. And if the student still has at least half of the
+  questions that are in the rows of others, too, the user has only corrected the rest.
 
   Some notes stay as they are although no row asks for them: the user has moved them to
   another deck, or their row lost the name of the student. They may be outdated for long, so
@@ -384,8 +393,10 @@ history:
   collection, so other computers ask before they delete them, too, and so does this one if its
   settings are lost. New rows often get the number of a deleted one. So a row that has the ID
   of such a note, but another question, gets a note of its own. If the row is back with the
-  same question, the note goes on, and loses the tag. Notes that the user had moved to another
-  deck before their row was deleted get the tag, too, although nobody asked about them.
+  same question, the note goes on, and loses the tag. If several rows have this question, at
+  least half of these notes must have the answers in their rows, too. Notes that the user had
+  moved to another deck before their row was deleted get the tag, too, although nobody asked
+  about them.
 - **The rows of kept notes may be in another tab now.** If the user connects that one instead
   (only one of a spreadsheet can be connected at a time), and it gets a deck of its own, the
   notes go on there with their review history (`NoteSync._kept_in_other_tabs()`). They get the

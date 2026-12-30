@@ -17,6 +17,7 @@ from src.note_sync import is_mass_deletion
 from src.note_sync import split_key
 from tests.conftest import FULL
 from tests.conftest import counts
+from tests.conftest import without_marks
 
 pytestmark = pytest.mark.integration
 
@@ -1026,6 +1027,39 @@ class TestAmbiguousKeys:
         assert counts(stats) == {"deleted": 1}
         assert stats.deletion_details[0]["student"] == "Ana_B"
         assert stats.deletion_details[0]["note_id"] == "1"
+
+    @pytest.mark.parametrize("tells", ["note type", "settings"])
+    def test_what_tells_the_student_if_the_row_is_gone(
+        self, col, deck, students, tells
+    ):
+        """The name of one student is the beginning of that of another one."""
+        students("Ana", "Ana_B")
+        rest = ["2", "q 2", "a", "true", "Ana"]
+        deck.sync(["1", "q 1", "a", "true", "Ana_B"], rest)
+        if tells == "settings":
+            # The user renamed the note type before version 3.0.3 registered it.
+            without_marks(col)
+            note_type = deck.notes()["Ana_B_1"].note_type()
+            note_type["name"] = "Sheets2Anki - Mine"
+            col.models.update_dict(note_type)
+            names = {str(note_type["id"]): note_type["name"]}
+            note_types = deck.info["note_types"] | names
+            config_manager.update_deck_info("SHEET1", note_types=note_types)
+        else:
+            # The note was made on another computer.
+            meta = config_manager.get_meta()
+            meta["students"] |= {
+                "enabled_students": ["Ana"],
+                "available_students": ["Ana"],
+                "sync_history": {},
+            }
+            config_manager.save_meta(meta)
+
+        stats = deck.sync(rest, confirm_deletion=lambda *_: True)
+
+        assert counts(stats) == {"deleted": 1, "unchanged": 1}
+        [detail] = stats.deletion_details
+        assert (detail["student"], detail["note_id"]) == ("Ana_B", "1")
 
     def test_a_switched_off_row_wins_over_an_active_one(self, deck, students):
         students("Ana", "Ana_B")

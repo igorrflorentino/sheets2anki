@@ -68,7 +68,14 @@ from .remote_deck import has_reverse
 from .remote_deck import is_almost_none
 from .remote_deck import is_marked_for_sync
 from .remote_deck import row_id
-from .remote_deck import row_students
+from .row_identity import Content
+from .row_identity import Entry
+from .row_identity import Identities
+from .row_identity import Identity
+from .row_identity import SheetRow
+from .row_identity import are_in_unused_rows
+from .row_identity import beside_their_rows
+from .row_identity import renumbered
 from .sync_stats import SyncStats
 from .templates_and_definitions import DEFAULT_STUDENT
 
@@ -151,36 +158,35 @@ class WantedNote:
 
     def field_values(self) -> dict[str, str]:
         """Returns the content of every note field."""
-        values = {name: self.row.get(name, "").strip() for name in cols.NOTE_FIELDS}
-        values[cols.identifier] = self.key
+        return {name: self._text_of(name) for name in cols.NOTE_FIELDS}
+
+    def _text_of(self, name: str) -> str:
+        if name == cols.identifier:
+            return self.key
+        text = str(self.row.get(name, "")).strip()
         # Clozes only work in the question of a cloze note. Everywhere else the markup
         # would be shown as it is.
-        clean = clean_cloze_formatting
-        if self.kind == naming.CLOZE:
-            values[cols.question] = normalize_cloze_markup(values[cols.question])
-        else:
-            values[cols.question] = clean(values[cols.question])
-        values[cols.answer] = clean(values[cols.answer])
-        return values
+        if name == cols.question and self.kind == naming.CLOZE:
+            return normalize_cloze_markup(text)
+        is_shown_with_clozes = name in (cols.question, cols.answer)
+        return clean_cloze_formatting(text) if is_shown_with_clozes else text
+
+    @cached_property
+    def content(self) -> Content:
+        """Tells whether a note belongs to this row."""
+        return Content(self._text_of)
 
     @property
-    def question(self) -> str:
-        return str(self.row.get(cols.question, ""))
+    def entry(self) -> Entry:
+        is_reverse = self.kind == naming.REVERSE
+        return Entry(self.student, row_id(self.row), self.content, is_reverse)
 
-    @property
-    def texts(self) -> tuple[str, str]:
-        """Question and answer (see ``_texts_of``)."""
-        return self.question, str(self.row.get(cols.answer, ""))
-
-    def is_like(self, key: str) -> bool:
+    def is_like(self, parts: KeyParts) -> bool:
         """
         Checks whether a note with this ID was made for the same student, and for the same
-        side of the card, whatever its row was.
+        side of the card, whatever its row was. A name in capital letters is another one.
         """
-        key = naming.folded(key)
-        is_reverse = key.endswith(naming.folded(naming.REVERSE_SUFFIX))
-        same_side = is_reverse == (self.kind == naming.REVERSE)
-        return same_side and key.startswith(naming.key_prefix(self.student))
+        return parts._replace(row_id=self.parts.row_id) == self.parts
 
     def summary(self) -> str:
         """Returns the front of the card, shortened."""
@@ -238,10 +244,9 @@ class NoteSync:
         if is_sync_missing_students_notes():
             self.students.add(DEFAULT_STUDENT)
 
-        self._rows: dict[str, list[dict[str, Any]]] = {}
-        for row in remote_deck.notes:
-            if row_id(row):
-                self._rows.setdefault(row_id(row), []).append(row)
+        self._rows: dict[str, list[SheetRow]] = {}
+        for row in filter(row_id, remote_deck.notes):
+            self._rows.setdefault(row_id(row), []).append(SheetRow(row))
         # What is not synchronized because another row leads to the same key
         self._displaced: set[KeyParts] = set()
 
@@ -258,7 +263,9 @@ class NoteSync:
         self._area = set(own_area(col, self._deck_key))
         self._in_area = set(anki_ops.note_ids_in_decks(col, self._area))
         self.note_types = DeckNoteTypes(col, deck_url, self._area)
-        self._known_prefixes = tuple(map(naming.key_prefix, known_students()))
+        # If the name of one is the beginning of that of another one, the longer one counts.
+        self._known_students = sorted(known_students(), key=len, reverse=True)
+        self._known_prefixes = tuple(map(naming.key_prefix, self._known_students))
         # What the settings knew before this synchronization: all note types of this deck,
         # and those of which one has looked at every note
         self._known_types = {*self.note_types.registered}
@@ -366,10 +373,9 @@ class NoteSync:
         """Explains why no row leads to a note. A new user may not know about students."""
         students = {
             student
-            for rows in self._rows.values()
-            for row in rows
-            if is_marked_for_sync(row)
-            for student in row_students(row)
+            for row in self._all_rows
+            if is_marked_for_sync(row.row)
+            for student in row.students
         }
         if students:
             self.stats.warnings.append(
@@ -380,25 +386,30 @@ class NoteSync:
 
     def _wanted_notes(self) -> dict[str, WantedNote]:
         wanted: dict[str, WantedNote] = {}
-        for rows in self._rows.values():
-            for row in rows:
-                if not is_marked_for_sync(row):
-                    self.stats.skipped += 1
-                    continue
-                for note in self._notes_of_row(row):
-                    before = wanted.get(note.key)
-                    wanted[note.key] = note
-                    if before and row_id(before.row) != row_id(row):
-                        self._displaced.add(before.parts)
-                        self.stats.add_error(
-                            f"Rows '{row_id(before.row)}' ({before.student}) and "
-                            f"'{row_id(row)}' ({note.student}) lead to the same note "
-                            f"'{note.key}'. Only the last is synchronized: rename one "
-                            f"of the IDs."
-                        )
+        for row in self._all_rows:
+            if not is_marked_for_sync(row.row):
+                self.stats.skipped += 1
+                continue
+            for note in self._notes_of_row(row):
+                before = wanted.get(note.key)
+                wanted[note.key] = note
+                if before and row_id(before.row) != row.row_id:
+                    self._displaced.add(before.parts)
+                    self.stats.add_error(
+                        f"Rows '{row_id(before.row)}' ({before.student}) and "
+                        f"'{row.row_id}' ({note.student}) lead to the same note "
+                        f"'{note.key}'. Only the last is synchronized: rename one "
+                        f"of the IDs."
+                    )
         return wanted
 
-    def _notes_of_row(self, row: dict[str, Any]) -> Iterator[WantedNote]:
+    @property
+    def _all_rows(self) -> Iterator[SheetRow]:
+        """The rows with an ID. Those with the same one follow each other."""
+        return chain.from_iterable(self._rows.values())
+
+    def _notes_of_row(self, sheet_row: SheetRow) -> Iterator[WantedNote]:
+        row = sheet_row.row
         question = row.get(cols.question, "")
         is_cloze = bool(self._cloze_numbers(question))
         if has_cloze_deletion(question) and not is_cloze:
@@ -407,7 +418,7 @@ class NoteSync:
                 f"'{cols.question}', so its text is shown without a gap. Number clozes "
                 f"from 1, as in {{{{c1::text}}}}."
             )
-        for student in row_students(row):
+        for student in sheet_row.students:
             if student not in self.students:
                 continue
             yield WantedNote(row, student, naming.CLOZE if is_cloze else naming.BASIC)
@@ -509,14 +520,27 @@ class NoteSync:
         question: a new row often gets the number of a deleted one.
 
         They stay as they are, wherever they are, and the row gets a note of its own. But if
-        the row is back with the question of such a note, it goes on with it.
+        the row is back with the question of such a note, it goes on with it. If several rows
+        have the same question, at least half of these notes must have the answers of their
+        rows, too. The user may have corrected the others.
         """
-        return {
-            note.id
-            for note in map(self.col.get_note, self._tagged)
-            if (key := self._key_of(note)) in wanted
-            and not self._is_its_row(wanted[key], note)
-        }
+        beside: set[int] = set()
+        others: dict[tuple[str, str], list[int]] = defaultdict(list)
+        same: dict[tuple[str, str], int] = defaultdict(int)
+        for note in map(self.col.get_note, self._tagged):
+            if (key := self._key_of(note)) not in wanted:
+                continue
+            row, question = wanted[key], _content_of(note).question
+            if question != row.content.question:
+                beside.add(note.id)
+            elif self._is_its_row(row, note):
+                same[row.student, question] += 1
+            else:
+                others[row.student, question].append(note.id)
+        for group, note_ids in others.items():
+            if same[group] < len(note_ids):
+                beside.update(note_ids)
+        return beside
 
     def _kept_in_other_tabs(self) -> set[int]:
         """
@@ -748,12 +772,11 @@ class NoteSync:
         new note. To say that once is enough: in the first synchronization of the tab, or when
         the new note is created.
         """
-        rows: dict[str, list[tuple[WantedNote, str]]] = defaultdict(list)
+        rows: dict[Identity, list[WantedNote]] = defaultdict(list)
         for key, row in wanted.items() if self._tagged else ():
             if self._is_first or key not in existing:
-                question, answer = row.texts
-                identity = self.remote.identity(question, answer)
-                rows[identity].append((row, comparable(answer)))
+                for identity in self._identities.of_notes_for(row.content):
+                    rows[identity].append(row)
         if not rows:
             return
         types = self.note_types
@@ -764,12 +787,14 @@ class NoteSync:
         left_behind = set()
         for note_id in self._tagged.intersection(ours) - types.unclear_notes - in_use:
             note = self.col.get_note(note_id)
-            key, (question, answer) = self._key_of(note), _texts_of(note)
+            key, content = self._key_of(note), _content_of(note)
+            parts = self._parts_of(key, note)
             present = [
                 sum(map(_reviews_of, existing.get(row.key, ())))
-                for row, text in rows.get(self.remote.identity(question, answer), ())
+                for row in rows.get(self._identities.of(content), ())
                 # Without the ID, the answer has to tell, too, that it is the same row.
-                if (row.key == key or text == comparable(answer)) and row.is_like(key)
+                if (row.key == key or row.content.answer == content.answer)
+                and row.is_like(parts)
             ]
             if present and _reviews_of(note) > min(present):
                 left_behind.add(key)
@@ -819,13 +844,35 @@ class NoteSync:
                 f"them in the Browser if you do not need them."
             )
 
+    @cached_property
+    def _identities(self) -> Identities:
+        """
+        Tells whether a single note comes from a row.
+
+        If several rows have the same question, it does not matter here whether they are
+        synchronized. The notes that the user kept count, too, although their rows are gone.
+        If the note of another row is taken for the one of this row, it loses its reviews. The
+        other way round, there only is a second one.
+        """
+        rows: dict[str, list[tuple[int, Content]]] = defaultdict(list)
+        for number, row in enumerate(self._all_rows):
+            for student in row.students:
+                rows[student].append((number, row.content))
+        kept: dict[str, list[tuple[str, Content]]] = defaultdict(list)
+        for note in map(self.col.get_note, self._tagged):
+            student, row_id_, _ = self._parts_of(self._key_of(note), note)
+            kept[student].append((row_id_, _content_of(note)))
+        return Identities([*rows.values(), *kept.values()])
+
     def _is_its_row(self, wanted: WantedNote, note: Any) -> bool:
         """
         Checks whether the row that has the ID of a note also has its question. If another one
         with the same ID has it, that only tells where the note comes from.
         """
-        identity = self.remote.identity
-        return identity(*wanted.texts) == identity(*_texts_of(note))
+        identities = self._identities
+        return identities.of(_content_of(note)) in identities.of_notes_for(
+            wanted.content
+        )
 
     def _may_be_of(self, wanted: WantedNote, note: Any) -> bool:
         """
@@ -851,6 +898,14 @@ class NoteSync:
             if same_kind or (is_ambiguous and not self._is_source_of([note.id])):
                 return same_kind
         return readings
+
+    def _parts_of(self, key: str, note: Any) -> KeyParts:
+        """Returns what the ID of a note is made of, also if its row is gone."""
+        if readings := self._readings(key, note):
+            return readings[0]
+        student, note_id = self._display_parts(key, note)
+        base = note_id.removesuffix(naming.REVERSE_SUFFIX)
+        return KeyParts(student, base, base != note_id)
 
     def _add_missing_notes(
         self,
@@ -1035,18 +1090,20 @@ class NoteSync:
         outdated: list[KeyedNote],
     ) -> int:
         """
-        Counts the notes whose questions have other IDs now, because the user has numbered the
-        rows again. If that does not matter now, returns 0 (see ``RemoteDeck.renumbered``).
+        Counts the notes whose questions have other IDs now, for example because the user has
+        numbered the rows again. If that does not matter now, returns 0 (see
+        ``row_identity.renumbered``).
 
         Args:
             in_rows: The notes that a row asks for.
             outdated: All notes that no row asks for.
         """
-        return self.remote.renumbered(
-            ((key, *_texts_of(note)) for key, note in in_rows),
-            ((key, *_texts_of(note)) for key, note in _without_kept(outdated)),
-            ((note.student, *note.texts) for note in wanted.values()),
-        )
+        notes = [_entry(wanted[key].parts, note) for key, note in in_rows]
+        notes += [
+            _entry(self._parts_of(key, note), note)
+            for key, note in _without_kept(outdated)
+        ]
+        return renumbered(self._all_rows, [row.entry for row in wanted.values()], notes)
 
     def _witnesses(self, in_rows: list[KeyedNote]) -> list[KeyedNote]:
         """
@@ -1126,16 +1183,17 @@ class NoteSync:
     ) -> int:
         """
         Counts the notes that would get the question of another row with the same ID (see
-        ``RemoteDeck.beside_their_rows``).
+        ``row_identity.beside_their_rows``).
 
         Args:
             in_rows: The notes that a row asks for.
         """
-        return self.remote.beside_their_rows(
-            (key, *_texts_of(note))
-            for key, note in in_rows
-            if not self._is_its_row(wanted[key], note)
+        if not self.remote.duplicate_ids:
+            return 0
+        notes = (
+            (_entry(wanted[key].parts, note), wanted[key].row) for key, note in in_rows
         )
+        return beside_their_rows(self._identities, self._rows, notes)
 
     def _has_other_rows(
         self,
@@ -1489,7 +1547,7 @@ class NoteSync:
         if parts in self._displaced:
             # The row is still there. An error tells the user to rename one of the two.
             return ID_TAKEN
-        if not any(map(is_marked_for_sync, self._rows[parts.row_id])):
+        if not any(is_marked_for_sync(row.row) for row in self._rows[parts.row_id]):
             # The user switched the row off; its notes stay as they are.
             return SYNC_DISABLED
         return NOT_LISTED
@@ -1523,16 +1581,13 @@ class NoteSync:
         for a student who is not enabled. The user may have given these other IDs. Without
         that, the notes would have stayed.
         """
-        identity = self.remote.identity
-        questions = {
-            identity(*_texts_of(note))
-            for _, note, reason, _ in doomed
+        notes = [
+            _entry(self._parts_of(key, note), note)
+            for key, note, reason, _ in doomed
             if reason == OBSOLETE
-        }
-        questions &= {*chain(*self.remote.identities().values())}
-        if len(questions) >= FEW_NOTES:
-            questions -= {identity(*note.texts) for note in wanted.values()}
-        return len(questions) >= FEW_NOTES
+        ]
+        rows = [row.entry for row in wanted.values()]
+        return are_in_unused_rows(self._identities, self._all_rows, rows, notes)
 
     def _may_delete(
         self, count: int, total: int, disabled: list[str], is_risky: bool
@@ -1580,9 +1635,14 @@ class NoteSync:
         )
 
     def _display_parts(self, key: str, note: Any) -> tuple[str, str]:
-        student = self.note_types.owners.get(note.mid, (None, ""))[0]
-        if student and key.startswith(f"{student}_"):
-            return student, key[len(student) + 1 :]
+        """
+        Splits the ID of a note whose row is gone. The note type tells the student, or else
+        the names of all that are known.
+        """
+        owner, _ = self.note_types.owner_of(note.mid)
+        for student in (owner, *self._known_students):
+            if student and key.startswith(f"{student}_"):
+                return student, key[len(student) + 1 :]
         return extract_student_from_student_note_id(key)
 
 
@@ -1623,9 +1683,12 @@ def _question_of(note: Any) -> str:
     return anki_ops.text_of(note, cols.question)
 
 
-def _texts_of(note: Any) -> tuple[str, str]:
-    """Returns the question and the answer of a note."""
-    return _question_of(note), anki_ops.text_of(note, cols.answer)
+def _content_of(note: Any) -> Content:
+    return Content(partial(anki_ops.text_of, note))
+
+
+def _entry(parts: KeyParts, note: Any) -> Entry:
+    return Entry(parts.student, parts.row_id, _content_of(note), parts.is_reverse)
 
 
 def _homes_of(note: Any) -> set[int]:

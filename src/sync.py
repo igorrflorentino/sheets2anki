@@ -104,9 +104,9 @@ _REPLACEMENTS = {
         "other questions, or gets lost.",
         "The ID tells which note belongs to a row, so it always has to stay with its "
         "question. A new row needs an ID that no row had before, wherever you insert it."
-        "\n\nIf the rows were numbered again, or the column got another number format, keep "
-        "the notes. Give the rows their former IDs back, for example with the version "
-        "history in Google Sheets, and synchronize again.\n\n"
+        "\n\nIf the rows were numbered again, or are copies of the former ones, or the "
+        "column got another number format, keep the notes. Give the rows their former IDs, "
+        "for example with the version history in Google Sheets, and synchronize again.\n\n"
         + _ANOTHER_TAB.format("keep the notes, too"),
         "SYNCHRONIZE ANYWAY",
         "KEEP NOTES",
@@ -128,7 +128,8 @@ _REPLACEMENTS = {
         "already have notes with these, in another deck.\n\nReplace the questions anyway? "
         "The notes keep the review history of the old ones.",
         "Perhaps the rows of an earlier unit are back. To go on with its notes, keep those in "
-        "this deck, and move them to a deck of your own, too. Then synchronize again.",
+        "this deck, and move them to a deck of your own, too. Use the Browser for that: if "
+        "you move the whole deck, it stays connected. Then synchronize again.",
         "REPLACE QUESTIONS",
         "KEEP NOTES",
     ),
@@ -141,8 +142,7 @@ _REPLACEMENTS = {
         "one row can have the ID of a note.\n\n"
         "If the others have new questions, keep the notes. Give these rows IDs that no row "
         "had before, and synchronize again.\n\n"
-        "If they only have the old ones in other words, replace them, and delete the old "
-        "rows.",
+        "If they only have the old ones in other words, replace them.",
         "REPLACE QUESTIONS",
         "KEEP NOTES",
     ),

@@ -127,6 +127,64 @@ class TestKeptNotes:
         rows[1][2] = "a2"
         assert deck.sync(*rows, *self.ROWS).unchanged == 18
 
+    def test_only_theirs_had_the_same_question(self, col, deck):
+        """The new row is the only one that has it now."""
+        rows = [[str(i), "Definition?", f"a{i}", "true", "Ana"] for i in (1, 2, 3)]
+        deck.sync(*rows)
+        kept = deck.notes()
+        deck.sync(*self.ROWS)
+
+        # Regression: one of them got the other answer.
+        stats = deck.sync(
+            *self.ROWS, ["2", "Definition?", "another concept", "true", "Ana"]
+        )
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        assert "another question or answer: Ana_2." in stats.warnings[0]
+        assert col.get_note(kept["Ana_2"].id)["ANSWER"] == "a2"
+
+    def test_some_rows_have_other_questions(self, col, deck):
+        """The others are back as they were, but tell nothing about these."""
+        rows = [[str(i), "Definition?", f"a{i}", "true", "Ana"] for i in range(1, 10)]
+        deck.sync(*rows)
+        deck.sync(*self.ROWS)
+        assert len(self.tagged(col)) == 9
+        for row in rows[:2]:
+            row[1:3] = ["new", "b"]
+
+        stats = deck.sync(*self.ROWS, *rows)
+
+        assert counts(stats) == {"created": 2, "unchanged": 17}
+        assert "another question or answer: Ana_1, Ana_2." in stats.warnings[0]
+        assert self.tagged(col) == ["Ana_1", "Ana_2"]
+
+    @pytest.mark.parametrize("is_moved", [False, True])
+    @pytest.mark.parametrize(("corrected", "new"), [(1, 0), (6, 0), (7, 7)])
+    def test_rows_with_the_same_question_are_back(
+        self, col, deck, is_moved, corrected, new
+    ):
+        """They were gone by mistake. Since then, the user has corrected some answers."""
+        rows = [[str(i), "Definition?", f"a{i}", "true", "Ana"] for i in range(1, 13)]
+        rest = [[str(i), f"q {i}", "a", "true", "Ana"] for i in range(20, 30)]
+        deck.sync(*rows, *rest)
+        notes = deck.notes()
+        if is_moved:
+            cards = [notes[f"Ana_{row[0]}"].cards()[0].id for row in rows]
+            col.set_deck(cards, col.decks.id("Mine"))
+        deck.sync(*rest)
+        assert len(self.tagged(col)) == 12
+        for row in rows[:corrected]:
+            row[2] = "better"
+
+        # Regression: each row with another answer got a new note, without the reviews.
+        stats = deck.sync(*rows, *rest)
+
+        # If most are others, they may be the rows of another unit.
+        updates = {"created": new} if new else {"updated": corrected}
+        assert counts(stats) == updates | {"unchanged": 22 - corrected}
+        assert len(self.tagged(col)) == new
+        assert ("another question or answer" in "".join(stats.warnings)) == bool(new)
+
     def test_two_spreadsheets_have_their_note_type(self, deck, kept, connect):
         """Version 3.0.3 may have registered it for both. But they are in this deck."""
         connect("SHEET2", "Chemistry")
@@ -138,12 +196,16 @@ class TestKeptNotes:
         assert counts(stats) == {"created": 1, "unchanged": 10}
         assert "another question or answer: Ana_2." in stats.warnings[0]
 
+    @pytest.mark.parametrize("other", ["Bia", "ANA"])
     @pytest.mark.parametrize("is_first", [True, False])
-    def test_their_rows_are_back_with_other_ids(self, deck, kept, study, is_first):
+    def test_their_rows_are_back_with_other_ids(
+        self, deck, students, kept, study, is_first, other
+    ):
         """
         The ID tells which note belongs to a row. But if its question and answer are the same
         as those of a kept one, the user should know that it could go on.
         """
+        students("Ana", other)
         if not is_first:
             config_manager.update_deck_sync_status(deck.url)
         study(kept["Ana_1"])
@@ -154,7 +216,7 @@ class TestKeptNotes:
             ["104", "old 1", "another answer", "true", "Ana"],
         ]
         study(kept["Ana_3"])
-        rows[2][4] = "Bia"  # The old one is of Ana.
+        rows[2][4] = other  # The old one is of Ana.
 
         stats = deck.sync(*self.ROWS, *rows)
 
