@@ -576,6 +576,16 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   letter or the punctuation at its end has changed (`backup_decks._plain()`). But if the present
   notes are in the deck that the backup has, they are replaced: the user may want to go back
   because it was a mistake to replace the rows.
+- The present deck may also have notes that the backup has: the user refused to delete them
+  when their rows were gone, or moved them there. These go back into the restored deck. If they
+  were created again in the meantime, the restored ones replace them, unless the user has
+  changed them (`backup_decks._keep_apart()`).
+- A deck in the backup may have the name of a present one with the notes of another unit: a
+  former restore has set this one aside, this restore is about to do so, or another computer
+  had made the deck, and the settings in the backup do not know it. Anki would put both units
+  into one deck. So after the import, the restore compares the notes of decks with the same
+  name, and starts again with these decks kept apart (`backup_decks._mixed_decks()`). But a deck
+  in which the user has put cards of their own keeps its name.
 - A sync may have gone on with another deck since the backup was made (see the next point). If
   the former one is still here, or the backup has both, the restore goes back to the former
   one, and sets the present one aside, as that sync did (`backup_decks._go_back()`). What the

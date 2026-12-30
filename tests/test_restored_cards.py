@@ -484,6 +484,9 @@ class TestPlanning:
             made_card("S1#", "new in the former one", note_id=4, deck_id=10),
             made_card("S2#", "new", note_id=5, deck_id=30),
             made_card("S1#", "is not replaced", note_id=6, deck_id=20),
+            made_card("S1#", "Q?", note_id=7, deck_id=20, tags=[KEPT_TAG]),
+            made_card("S1#", "Q?", note_id=8, deck_id=20),
+            made_card("S1#", "Q 2?", note_id=9, deck_id=20, tags=[KEPT_TAG]),
         ]
         former = {"local_deck_id": 10, "local_deck_name": "Former"}
         stored = cm.complete_meta({"decks": {"S1": former}})
@@ -492,17 +495,20 @@ class TestPlanning:
         plan = types.SimpleNamespace(
             stored=stored,
             known=dict(enumerate(cards, 1)),
-            cards={1, 2, 3, 4, 5},
+            cards={1, 2, 3, 4, 5, 7, 8, 9},
             local_decks={"S1#": [20, 10]},
             other_decks_in_use={"S1#": {20, 21}},
         )
         start = backup_decks._Start(present, stored, {})
 
-        found = backup_decks._OtherDeck(plan, ["S1#"], {"guid 1"})
+        # A kept note may be a copy of one in the backup. Another one may only have the same
+        # question, because units share some.
+        rows = {("Ana_1", "Q?")}
+        found = backup_decks._OtherDeck(plan, ["S1#"], {"guid 1"}, rows)
         backup_decks._go_back(start, found)
 
         assert start.kept == backup_decks._Kept(
-            {2, 3}, separate={"S1#"}, aside={"S1#": {20, 21}}
+            {2, 3, 8, 9}, separate={"S1#"}, aside={"S1#": {20, 21}}
         )
         info = present["decks"]["S1"]
         assert (info["local_deck_id"], info["other_deck_ids"]) == (10, [])
@@ -673,6 +679,143 @@ FIRST, SECOND = made_card("S1#"), made_card("S2#")
 PERHAPS_FIRST = made_card("S1#", is_certain=False)
 PERHAPS_SECOND = made_card("S2#", is_certain=False)
 UNKNOWN, FOREIGN = made_card(None), made_card(None, is_foreign=True)
+
+
+class TestDecksWithTheSameName:
+    """
+    Whether a present deck got the notes of another one, only because that has the same name
+    in the backup.
+    """
+
+    @pytest.fixture
+    def place(self, col):
+        """Returns the deck where the add-on puts notes, below a local deck."""
+        levels = "Ana::Importance::Topic::Subtopic::Concept"
+        return lambda name: col.decks.id(f"Sheets2Anki::{name}::{levels}")
+
+    @pytest.mark.parametrize(
+        ("before", "gone", "came", "is_mixed"),
+        [
+            (range(12), [], range(20, 32), True),
+            (range(12), [], [], False),
+            # It only has what is in the backup now.
+            (range(12), range(12), range(20, 32), False),
+            (range(40), range(1, 40), {0, *range(50, 61)}, False),
+            # Some notes are in both.
+            (range(12), [], {0, *range(20, 31)}, True),
+            (range(12), [], {0, 1, *range(20, 30)}, False),
+            (range(40), [], {0, 1, *range(50, 60)}, False),
+            (range(12), [], {0, 1, *range(20, 58)}, False),
+        ],
+    )
+    def test_the_notes_tell_it(self, col, place, before, gone, came, is_mixed):
+        """
+        Args:
+            before: The notes that were in the deck.
+            gone: Those of them that did not stay there.
+            came: Those that the package has in a deck with its name.
+        """
+        deck_id, stay = place("Biology"), {*before} - {*gone}
+        now = {i: made_card("S1#", note_id=i, deck_id=deck_id) for i in {*came} | stay}
+        in_place = [made_card("S1#", note_id=i, deck_id=deck_id) for i in before]
+        main = col.decks.id("Sheets2Anki::Biology")
+        plan = types.SimpleNamespace(prefixes=("ana_",), in_place={main: in_place})
+        twins = {i: Twin(i, set(), deck_id, ("", "")) for i in stay & {*came}}
+
+        mixed = backup_decks._mixed_decks(
+            col, plan, now, Imported({*came}, twins, set(), set())
+        )
+
+        expected = {main: [now[i] for i in now if i in came]}
+        assert mixed == (expected if is_mixed else {})
+
+    def test_the_package_has_the_present_notes_elsewhere(self, col, place):
+        """They stay all the same, so they do not tell what came into their deck."""
+        deck_id, other = place("Biology"), place("Biology_2")
+        now = {i: made_card("S1#", note_id=i, deck_id=deck_id) for i in range(24)}
+        main = col.decks.id("Sheets2Anki::Biology")
+        in_place = [now[i] for i in range(12)]
+        plan = types.SimpleNamespace(prefixes=("ana_",), in_place={main: in_place})
+        twins = {i: Twin(i, set(), other, ("", "")) for i in range(12)}
+
+        mixed = backup_decks._mixed_decks(
+            col, plan, now, Imported({*now}, twins, set(), set())
+        )
+
+        assert mixed == {main: [now[i] for i in range(12, 24)]}
+
+    @pytest.mark.parametrize("has_own_cards", [False, True])
+    def test_which_notes_tell_about_a_deck(self, col, place, add_basic, has_own_cards):
+        """
+        Those that the add-on has put there. It is another matter if a deck is one of the
+        user's own.
+        """
+        names = "Used", "Aside", "No tab"
+        used, aside, no_tab = map(place, names)
+        mains = [col.decks.id(f"Sheets2Anki::{name}") for name in names]
+        users = {mains[0]: "S1#", col.decks.id("Sheets2Anki::Another"): "S2#"}
+        cards = [
+            made_card("S1#", "a", deck_id=used),
+            made_card("S1#", "kept", deck_id=used, tags=[KEPT_TAG]),
+            made_card("S2#", "moved", deck_id=used, is_at_home=False),
+            made_card("S3#", "has no other deck", deck_id=used, is_at_home=False),
+            made_card("S1#", "set aside", deck_id=aside, is_at_home=False),
+            made_card("S2#", "moved", deck_id=aside, is_at_home=False),
+            made_card(None, "foreign", deck_id=no_tab, is_at_home=False),
+            made_card("S1#", "moved", deck_id=no_tab, is_at_home=False),
+            made_card("S1#", "elsewhere", deck_id=col.decks.id("Mine")),
+        ]
+        if has_own_cards:
+            for name in names:
+                add_basic(f"Sheets2Anki::{name}")
+
+        found = backup_decks._cards_in_place(
+            col,
+            dict(enumerate(cards)),
+            users,
+            {aside: "S1#", mains[1]: "S1#"},
+            ("ana_",),
+        )
+
+        expected = {mains[0]: [cards[0], cards[3]], mains[1]: [cards[4]]}
+        assert found == expected | ({} if has_own_cards else {mains[2]: [cards[6]]})
+
+    @pytest.mark.parametrize(
+        ("tab", "names", "count", "kept"),
+        [
+            # The settings in the backup do not know the deck that the tab had.
+            ("S1#", {}, 3, "tab"),
+            ("S1#", {}, 2, None),  # They are too few to tell something.
+            ("S1#", {"S1#": "Another"}, 3, "deck"),
+            (None, {}, 1, "deck"),
+        ],
+    )
+    def test_what_is_kept_apart(self, col, tab, names, count, kept):
+        users = {5: tab} if tab else {}
+        its = [made_card("S1#", f"a{n}", note_id=n) for n in range(count)]
+        came = [made_card("S1#", f"b{n}", note_id=20 + n) for n in range(12)]
+        plan = types.SimpleNamespace(users=users, in_place={5: its}, names=names)
+        found = {None: None, "tab": backup_decks._OtherNotes}
+        expected = found.get(kept, backup_decks._NotInBackup)
+
+        with pytest.raises(expected) if kept else contextlib.nullcontext() as raised:
+            backup_decks._keep_decks_apart(col, plan, {5: came}, set())
+
+        if kept == "tab":
+            assert raised.value.tabs == [tab]
+        elif kept:
+            assert raised.value.found == backup_decks._Kept(decks={5})
+
+    def test_a_part_of_the_rows_is_the_same(self, col):
+        """Then it is the deck of that tab, although most of its rows are others now."""
+        its = [made_card("S1#", f"a{n}", note_id=n) for n in range(12)]
+        came = [
+            *its[:3],
+            *(made_card("S1#", f"b{n}", note_id=20 + n) for n in range(9)),
+        ]
+        plan = types.SimpleNamespace(users={5: "S1#"}, in_place={5: its}, names={})
+
+        backup_decks._keep_decks_apart(col, plan, {5: came}, set())
 
 
 @pytest.mark.parametrize(
