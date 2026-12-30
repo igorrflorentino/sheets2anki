@@ -24,6 +24,7 @@ from tests.tabs import sync
 pytestmark = pytest.mark.integration
 
 FIRST, SECOND = "Sheets2Anki::Biology", "Sheets2Anki::Biology_2"
+HAS_OTHERS = "But you already have notes with these, in another deck."
 
 
 @pytest.fixture
@@ -114,6 +115,13 @@ def move_all(col):
 def connected_deck(deck_key="S1"):
     """Returns the name of the deck that a spreadsheet goes on with."""
     return cm.get_remote_decks()[deck_key]["local_deck_name"]
+
+
+def intervals_in(col, deck_name):
+    """Yields the questions of the add-on's notes in a deck, each with its interval."""
+    for note_id in col.find_notes(f'"deck:{deck_name}" "note:Sheets2Anki - *"'):
+        note = col.get_note(note_id)
+        yield note["QUESTION"], note.cards()[0].ivl
 
 
 def places(col):
@@ -672,17 +680,28 @@ def test_few_of_the_former_rows_are_back(publish, restore, intervals, by_hand):
 
 @pytest.mark.parametrize("by_hand", [False, True])
 @pytest.mark.parametrize(("of_first", "deck"), [(7, FIRST), (6, SECOND)])
-def test_some_rows_of_each_unit(publish, restore, intervals, by_hand, of_first, deck):
+def test_some_rows_of_each_unit(
+    publish, restore, intervals, dialogs, by_hand, of_first, deck
+):
     """They have the same IDs. Most reviews stay with their questions in the fitting deck."""
     first, second = rows("unit 1"), rows("unit 2")
     restore(first, second, by_hand=by_hand)
     mixed = {n: (first if n <= of_first else second)[n] for n in first}
-
     publish(mixed)
+    dialogs.answer(False)
 
-    assert sync() == {"updated": 12 - max(of_first, 6), "unchanged": max(of_first, 6)}
+    # Regression: nobody asked about the others.
+    assert sync() == {}
+    assert HAS_OTHERS in dialogs.text
     assert connected_deck() == deck
-    assert len(intervals()) == 24 - 12 + max(of_first, 6)
+    assert intervals() == history(first, second)
+
+    dialogs.answer(True)
+    same = max(of_first, 6)
+    assert sync() == {"updated": 12 - same, "unchanged": same}
+    assert connected_deck() == deck
+    assert len(intervals()) == 12 + same
+    assert sync() == {"unchanged": 12}
 
 
 @pytest.mark.parametrize("by_hand", [False, True])
@@ -848,6 +867,64 @@ def test_the_user_renamed_the_restored_deck(col, publish, restore, intervals, by
     assert sync() == {"unchanged": 12}
     assert connected_deck() == "Exam::Unit 1"
     assert intervals() == history(first, second)
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize("count", [12, 5])
+@pytest.mark.parametrize("renamed", [FIRST, SECOND])
+@pytest.mark.parametrize("subdeck", ["", "::Mine"])
+def test_a_card_of_the_user_in_a_renamed_deck(
+    col, publish, restore, intervals, add_basic, by_hand, count, renamed, subdeck
+):
+    """
+    The spreadsheet may also have another title now. All decks below "Sheets2Anki" are those
+    of the add-on.
+    """
+    first, second = rows("unit 1", count), rows("unit 2", count)
+    restore(first, second, gid="0", by_hand=by_hand)
+    names = {FIRST: FIRST, SECOND: SECOND, renamed: "Sheets2Anki::Last year"}
+    col.decks.rename(col.decks.id(renamed), names[renamed])
+    mine = add_basic(names[renamed] + subdeck)
+
+    for questions, deck in ((first, FIRST), (second, SECOND), (first, FIRST)):
+        publish(questions)
+        # Regression: there was a question, or a few notes got those of the others.
+        assert sync() == {"unchanged": count}
+        assert connected_deck() == names[deck]
+        found = {q: i for name in names.values() for q, i in intervals_in(col, name)}
+        assert found == history(first, second)
+
+    assert col.get_note(mine.id)["Front"] == "mine"
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize("count", [12, 5])
+@pytest.mark.parametrize("name", ["School::Ana", "School::Biology::Ana"])
+def test_a_card_of_the_user_next_to_the_subdecks(
+    col, publish, restore, dialogs, move_all, add_basic, by_hand, count, name
+):
+    """
+    The deck is not below "Sheets2Anki". So it may be one of their own, to which they have
+    moved the subdecks. Then it is not for the add-on to use it.
+    """
+    first, second = rows("unit 1", count), rows("unit 2", count)
+    restore(first, second, gid="0", by_hand=by_hand)
+    col.decks.rename(col.decks.id(f"{FIRST}::Ana"), name)
+    add_basic(name.removesuffix("::Ana"))
+    publish(first)
+    dialogs.answer(False)
+
+    # Regression: a few notes got the questions of the others, and nobody asked.
+    assert sync() == {}
+    assert HAS_OTHERS in dialogs.text
+    assert connected_deck() == SECOND
+
+    # The user does what the window says.
+    move_all(second.values(), "Mine")
+    for questions in (first, second, first):
+        publish(questions)
+        assert sync() == {"unchanged": count}
+        assert dict(intervals_in(col, "*")) == history(first, second)
 
 
 @pytest.mark.parametrize("by_hand", [False, True])

@@ -952,6 +952,29 @@ class TestARestoredBackup:
             col.remove_notes(col.find_notes('"QUESTION:one more"'))
         check_in_turns(publish_tab, order)
 
+    @pytest.mark.parametrize("order", ["AB", "BA"])
+    def test_some_rows_of_the_other_unit(
+        self, use, two_units, publish, content, asked, order
+    ):
+        """The second computer has gone on with that one, but the first one has not yet."""
+        publish_tab = two_units(None, None)
+        for name, text in zip(order, ("two", "one"), strict=True):
+            use(name)
+            publish_tab(text)
+            assert sync() == {"unchanged": 12}
+        before = content()
+        asked.clear()
+        asked.reply = False
+        publish("S1", rows("two") | {i: f"one {i}" for i in range(1, 6)})
+
+        use(order[0])
+
+        assert sync() == {}
+        [question] = asked
+        assert f"5 notes in '{SECOND}' have other questions" in question
+        assert "in another deck" in question
+        assert content() == before
+
     def test_one_unit_is_inside_of_the_other(self, col, two_units, check_in_turns):
         """The user has moved its deck there."""
         publish_tab = two_units(None, None)

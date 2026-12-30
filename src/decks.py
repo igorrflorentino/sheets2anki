@@ -310,6 +310,7 @@ def _can_adopt(
     remote_deck: RemoteDeck | None = None,
     may_be_mixed: bool = False,
     ignored: Iterable[int] = (),
+    has_known_name: bool = False,
 ) -> bool:
     """
     Checks whether an existing deck may become the local deck of a spreadsheet.
@@ -325,13 +326,14 @@ def _can_adopt(
             spreadsheet of this name will do.
         may_be_mixed: Even without the content, there may be other cards next to them.
         ignored: Notes whose questions tell nothing about the deck.
+        has_known_name: The name shows that it is a deck of the add-on, whatever the title is.
     """
     tree = anki_ops.deck_tree_ids(col, deck["id"])
     if not tree or deck["dyn"] or _claimed_deck_ids(col, deck_key) & set(tree):
         return False
     info = get_known_decks().get(deck_key)
     tab = _tab_of(deck_key)
-    is_original = _is_original_name(deck["name"], remote_name)
+    is_original = has_known_name or _is_original_name(deck["name"], remote_name)
     had_name = info is not None and info["local_deck_name"] == deck["name"]
     is_certain = _marks_allow(col, deck, tab, is_original or had_name)
     if is_certain is not None:
@@ -1091,13 +1093,24 @@ def _deck_next_to(
         return restored.intersection(anki_ops.note_ids_in_decks(col, tree))
 
     def is_fitting(deck: dict[str, Any]) -> bool:
-        notes = notes_in(deck)
+        notes, name = notes_in(deck), deck["name"]
         # The user may only have moved some subdecks of the present one there.
         is_another = notes.isdisjoint(own_notes)
+        # Even if it has a card of the user's own, and the title was another one then, or the
+        # user has renamed the deck.
+        is_below_root = name.casefold().startswith(f"{naming.ROOT_DECK.casefold()}::")
         return (
-            (is_another or _is_original_name(deck["name"], title))
+            (is_another or _is_original_name(name, title))
             and _is_source_of(col, remote_deck, notes)
-            and _can_adopt(col, deck, deck_key, title, remote_deck, ignored=present)
+            and _can_adopt(
+                col,
+                deck,
+                deck_key,
+                title,
+                remote_deck,
+                ignored=present,
+                has_known_name=is_below_root,
+            )
         )
 
     # The link in the backup may be of the other kind, so the restored ones may have a mark.

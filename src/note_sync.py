@@ -1066,9 +1066,12 @@ class NoteSync:
 
     def _of_other_notes(self, in_rows: list[KeyedNote]) -> int:
         """
-        Counts the notes that would get the question of another note, which the user has moved
-        to a deck of their own. So the rows may be those of an earlier unit of a course: a
-        restored backup has brought back its notes, or the user has kept them.
+        Counts the notes that would get the question of another note, which is in another deck.
+        So the rows may be those of an earlier unit of a course: the user has moved its notes
+        there, or a restore has put them next to the present ones.
+
+        Another computer may have made notes for the same rows, in a deck of its own. If the
+        user has corrected some questions, these may be up to date already. They do not count.
 
         Args:
             in_rows: The notes that a row asks for.
@@ -1076,13 +1079,19 @@ class NoteSync:
         changing = {key for key, note in in_rows if not self._is_source_of([note.id])}
         if len(changing) < FEW_NOTES:
             return 0
-        notes = self._anywhere_of_types(self.note_types.exclusive) - self._in_area
+        types = self.note_types
+        in_deck = {note.mid for _, note in in_rows if note.id in self._in_area}
+        restored = types.restored - types.foreign
+        if in_deck & restored:
+            # On another computer, the spreadsheet may go on with the other deck already.
+            restored |= types.exclusive
+        notes = {*anki_ops.note_ids_of_types(self.col, types.exclusive | restored)}
         found = {
             key
-            for note in map(self.col.get_note, notes)
+            for note in map(self.col.get_note, notes - self._in_area)
             if (key := self._key_of(note)) in changing
             and self._is_source_of([note.id])
-            and not self._is_in_place(note)
+            and (note.mid in in_deck | restored or not self._is_in_place(note))
         }
         return len(found) if len(found) >= FEW_NOTES else 0
 

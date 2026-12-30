@@ -8,6 +8,7 @@ from src.note_sync import OTHER_IDS
 from src.note_sync import OTHER_NOTES
 from src.note_sync import OTHER_QUESTIONS
 from src.note_sync import OTHER_ROWS
+from src.note_type_marks import flag_restored
 from src.note_type_marks import move_marks
 from src.note_type_marks import put_mark
 from src.note_type_marks import remove_mark
@@ -401,6 +402,41 @@ class TestOtherQuestions:
         assert confirm == [(self.DECK, 4, OTHER_NOTES)] * is_moved
         assert counts(stats) == ({} if is_moved else {"updated": 4, "unchanged": 8})
 
+    def test_a_note_of_another_computer_goes_on(
+        self, col, deck, confirm, made_elsewhere
+    ):
+        """
+        The user has deleted the one here, and moved that one. It does not tell that the
+        others are not from the deck of the other computer.
+        """
+        rows = self.rows("q")
+        deck.sync(*rows)
+        rows[:4] = self.rows("corrected", range(1, 5))
+        cards = made_elsewhere(*rows)
+        [moved] = (i for i in cards if col.get_card(i).note()["ID"] == "Ana_12")
+        col.set_deck([moved], col.decks.id("Mine"))
+        col.remove_notes([deck.notes()["Ana_12"].id])
+
+        stats = deck.sync(*rows, confirm_replacement=confirm)
+
+        assert confirm == []
+        assert counts(stats) == {"updated": 4, "unchanged": 8}
+        assert "Ana_12" not in deck.notes()
+
+    def test_rows_of_another_spreadsheet(self, col, connect, deck, confirm):
+        """Its notes do not count, also if a restore has removed all marks."""
+        rows, others = self.rows("q"), self.rows("other")
+        other = connect("SHEET2", "Chemistry")
+        deck.sync(*rows)
+        other.sync(*others)
+        without_marks(col)
+        flag_restored(col, (n.mid for d in (deck, other) for n in d.notes().values()))
+
+        stats = deck.sync(*others[:4], *rows[4:], confirm_replacement=confirm)
+
+        assert confirm == []
+        assert counts(stats) == {"updated": 4, "unchanged": 8}
+
     @pytest.mark.parametrize("place", ["Sheets2Anki::Biology", "Mine"])
     def test_some_notes_that_get_the_questions_of_others(
         self, col, deck, confirm, made_elsewhere, place
@@ -736,6 +772,28 @@ class TestOtherQuestions:
 
         assert not confirm
         assert counts(stats) == {"unchanged": 30, "updated": 3}
+
+    @pytest.mark.parametrize("gid", [None, "0"])
+    @pytest.mark.parametrize("name", ["Exam::Ana", "Sheets2Anki::Old::Ana", "Mine"])
+    def test_an_earlier_unit_in_another_place(
+        self, col, connect, students, confirm, gid, name
+    ):
+        """The user has dragged the subdeck of the student to another deck."""
+        students("Ana")
+        deck = connect(gid=gid)
+        rest = self.rows("rest", range(21, 41))
+        deck.sync(*self.rows("old"))
+        col.decks.rename(col.decks.id(f"{self.DECK}::Ana"), name)
+        deck.sync(*rest)
+        deck.sync(*self.rows("new"), *rest)
+        before = self.everything(col)
+
+        # Regression: nobody asked if its name still looks like that of a subdeck of the
+        # add-on. So the new notes got the questions of the old ones.
+        stats = deck.sync(*self.rows("old"), *rest, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, OTHER_NOTES)]
+        assert counts(stats) == {} and self.everything(col) == before
 
     @pytest.mark.parametrize("count", [2, 3, 9])
     def test_an_earlier_unit_is_back(self, col, connect, students, confirm, count):
