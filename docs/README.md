@@ -620,6 +620,12 @@ settings are put back if it fails (`config_manager.undone_on_failure()`).
   restored one, too, whatever its name is (`decks._deck_with_notes_of()`): its note types have
   no mark, but a sign that they are restored. If only a few of its rows are there, they get new
   notes, and the summary says that there is another deck with these questions.
+- In two cases, more stays than should, but nothing is lost. If a spreadsheet was connected, but
+  not synchronized since, no note types are registered for it yet. So its cards count as the
+  user's own, and may end up in the restored deck. And if the computers use both kinds of links
+  for a tab, there may be a deck for each of them. Then the next sync may go on with the new
+  cards in one of these instead of the restored ones. Once the user deletes that deck, it goes on
+  with the restored one.
 - Options groups that still exist keep their values, as whenever Anki imports a package: other
   decks of the user may have the same ones.
 - The settings take effect in the cards at once. There is one exception: mobile support stays
