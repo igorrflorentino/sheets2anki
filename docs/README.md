@@ -797,7 +797,7 @@ renamed to `debug_sheets2anki.log.old`, and a new one starts.
   **blocking** CI gates. The ruff config intentionally tolerates camelCase Anki-API names
   (`syncDecks`, `getRemoteDeck`) — see `[tool.ruff.lint]` in `pyproject.toml`. Run them (or
   the pre-commit hooks) before pushing.
-- **Version** is `3.0.3` in both `manifest.json` and `pyproject.toml`; keep them in sync
+- **Version** is `3.1.0` in both `manifest.json` and `pyproject.toml`; keep them in sync
   on release.
 
 ---

@@ -4,7 +4,7 @@
 
 ---
 
-## 🚧 **Unreleased**
+## 🚀 **v3.1.0** - December 2026
 
 A complete audit of the add-on. It corrects errors that could delete notes or reset their
 review history, and introduces automatic checks for every change to the code.
