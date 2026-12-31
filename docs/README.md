@@ -347,8 +347,9 @@ history:
     of the rows with new IDs, for example because a student gets rows of their own. This
     includes rows that are not synchronized any more, or are for another student now. Their
     notes stay in Anki, but a new row that has their former ID would change them. If no row
-    does that, and the student gets no new note for one of the questions, nobody is asked:
-    then the user may only have deleted rows whose questions are also in a draft.
+    does that, and the student gets new notes for none of the questions, or only for one or two
+    of many, nobody is asked: then the user may only have deleted rows whose questions are also
+    in a draft, or the next unit of a course repeats some words of the last one.
   - At least 3 notes would get the question of another note that is in another deck
     (`NoteSync._of_other_notes()`). The rows may be those of an earlier unit of a course: the
     user has moved its notes to a deck of their own, or a restored backup has put them next to
@@ -373,16 +374,23 @@ history:
      The concept or the topic may only be a number, such as "Lesson 3", which changes together
      with the IDs if the user inserts a lesson. But an answer that several rows have, or one
      like "yes" or "true", proves nothing.
-  2. The other texts on the back, if each of these rows has different ones.
+  2. The other texts on the back, if each of these rows has different ones. But if other cards
+     have them now, they are only something like the number of the row.
   3. What a row is about: the concept, or else the subtopic or the topic.
   4. Everything else in it.
+
+  Any of these may be another one now, for example because the user has filled in a column. So
+  the add-on compares all rows that still have the answer, the texts on the back or the concept
+  of a note (`row_identity._Places`). The one with its ID is its own, unless another one
+  certainly is. If the rows of a finished unit still exist, those of the next one that have the
+  same answers are other cards.
 
   The student may only have one row with such a question at a time. So one that asks the same
   about something else, with another answer, is another card, too. But if the topics of some
   rows are others now, and almost all of these rows still have their answers, the user has
-  only given the topics other names (`row_identity.with_other_topics()`). Whose a whole deck
-  is, and whether another tab is the first one now, only the questions tell: the user may have
-  changed all answers.
+  only given the topics other names (`row_identity.with_other_topics()`). A few answers like
+  "yes" only tell that if the former rows are gone. Whose a whole deck is, and whether another
+  tab is the first one now, only the questions tell: the user may have changed all answers.
 
   The user may also have corrected some rows, and kept their former versions as drafts, or for
   another student. So if a row has another question now, but still the answer, or the other
@@ -403,6 +411,14 @@ history:
   own. So they do not vouch for the notes in this deck, unless it has some with these, too:
   then the user has only moved a subdeck. Notes that are only known by their questions do not
   vouch for the others either (`NoteSync._witnesses()`): they may be those of an earlier unit.
+
+  All of this cannot tell everything. The add-on asks in vain if other rows get the answers of
+  many notes, for example because all atomic numbers in the spreadsheet were one too high, or
+  if the user corrects many rows of one student, while the others still have the former texts.
+  Then "SYNCHRONIZE ANYWAY" is right, and the question says so. And it does not ask if nothing
+  tells the rows apart, for example if all answers are like "yes", and only the number of the
+  lesson changes. Or if there was only one lesson, and the next one gets its questions and IDs:
+  then the user may just have corrected the answers.
 - If at least 10 notes and 30 % of a deck are about to be deleted, or more than 2 and almost
   none is left, the add-on asks first (`note_sync.is_mass_deletion()`). Those that the user
   moved to other decks do not count for this. After a "no" to this or to one of the questions
@@ -415,9 +431,11 @@ history:
   its own. If the row is back with the same question, the note goes on, and loses the tag. But
   if other rows ask the same, or if the concept may only be a number, the row has to have the
   answer of the note, too. Or at least half of the notes with this question, or about this
-  concept, must have the answers of their rows: then the user has only corrected the others
-  (`row_identity.of_other_rows()`). Notes that the user had moved to another deck before their
-  row was deleted get the tag, too, although nobody asked about them.
+  concept, must have the answers of their rows: then the user has only corrected the others.
+  If no other row asks the same, the concept may also have another name now. But a few answers
+  like "yes" do not tell that (`row_identity.of_other_rows()`). Notes that the user had moved
+  to another deck before their row was deleted get the tag, too, although nobody asked about
+  them.
 - **The rows of kept notes may be in another tab now.** If the user connects that one instead
   (only one of a spreadsheet can be connected at a time), and it gets a deck of its own, the
   notes go on there with their review history (`NoteSync._kept_in_other_tabs()`). They get the

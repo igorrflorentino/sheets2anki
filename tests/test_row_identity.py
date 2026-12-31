@@ -74,6 +74,16 @@ def lessons(*names, answer="{0} of {1}", info="", students="Ana") -> list[SheetR
     return rows
 
 
+def nouns(names, example="", first=1) -> list[SheetRow]:
+    """Asks for the gender of each noun. So only the concept tells the rows apart."""
+    rows = []
+    for number, name in enumerate(names, first):
+        [row] = sheet((number, "Gender?", *name.split()))
+        texts = {cols.example_1: example.format(name, number)}
+        rows.append(SheetRow({**row.row, **texts}))
+    return rows
+
+
 def content(question="q", answer="a", **texts) -> Content:
     """The other texts have the names of the constants for their columns."""
     row = {QUESTION: question, ANSWER: answer}
@@ -138,6 +148,26 @@ class TestContent:
         assert second.clozes == "Paris:{{c1::France}}"
         assert first.without_clozes.clozes == ""
         assert first.without_clozes.answer == "a"
+
+    @pytest.mark.parametrize(
+        ("before", "now", "expected"),
+        [
+            ({}, {}, True),
+            ({}, {"info_1": "x"}, True),
+            ({"info_1": "x"}, {"info_1": "x", "hierarchy_4": "Cell"}, True),
+            ({"info_1": "x"}, {"info_1": "y"}, False),
+            ({"info_1": "x"}, {}, False),
+            ({"answer": ""}, {}, True),
+            ({}, {"answer": ""}, False),
+            ({}, {"question": "q2"}, False),
+            ({}, {"question": "{{c1::q}}"}, True),
+            ({"question": "{{c1::q}}"}, {}, False),
+            ({"question": "{{c1::a}} b"}, {"question": "a {{c1::b}}"}, False),
+        ],
+    )
+    def test_texts_that_were_added(self, before, now, expected):
+        """If all others are still the same, this may be the row of the note."""
+        assert content(**before).is_extended_by(content(**now)) == expected
 
 
 class TestIdentity:
@@ -311,6 +341,49 @@ class TestIdentity:
 
         assert identities.certainty(notes[0], rows[0]) == expected
         assert identities.certainty(content("Risk?", before[0]), rows[0]) == 0
+
+    def test_several_ways_to_recognize_a_row(self):
+        """If the answer does not tell that, the user may have changed one of the others."""
+
+        def noun(concept, example):
+            return content("Gender?", "der", hierarchy_4=concept, example_1=example)
+
+        rows = [noun("Tisch", "first"), noun("Baum", "second"), noun("Hund", "")]
+        identities = Identities([[*enumerate(rows)]])
+
+        for note, expected in (
+            (rows[0], [0]),
+            (noun("Tisch", "better"), [0]),
+            (noun("table", "first"), [0]),
+            (noun("table", "better"), []),
+            (noun("Baum", "first"), [0, 1]),
+            (rows[2], [2]),
+            (noun("dog", ""), []),
+        ):
+            ways = identities.all_of(note)
+            found = [not identities.of_notes_for(row).isdisjoint(ways) for row in rows]
+            assert [i for i, is_found in enumerate(found) if is_found] == expected
+        # The text on the back comes first: the concept may only be a number.
+        assert identities.of(noun("Baum", "first")) == identities.of(rows[0])
+
+    @pytest.mark.parametrize(("others", "expected"), [(1, True), (2, False)])
+    def test_numbers_on_the_back(self, others, expected):
+        """A formula may write the one of each row there. So other cards have it later."""
+
+        def nouns_of(name, numbers, answer="der"):
+            return [
+                content("?", answer, hierarchy_4=f"{name} {i}", info_1=f"Card {i}")
+                for i in numbers
+            ]
+
+        rows = nouns_of("noun", range(10))
+        notes = nouns_of("other", range(others), "die") + rows[others:]
+        identities = Identities([[*enumerate(rows)]], [[*enumerate(notes)]])
+        assert identities.has_own_back(rows[-1])
+
+        identities.compare_backs(zip(notes, rows, strict=True))
+
+        assert identities.has_own_back(rows[-1]) == expected
 
     def test_a_text_next_to_the_only_answer(self):
         """It may be the same everywhere, such as the name of a book."""
@@ -520,6 +593,35 @@ class TestWithOtherTopics:
 
         assert len(self.find(notes, self.contents(["yes"] * 3, "new", name))) == 3
         assert not self.find(notes, self.contents(["yes"] * 3, "new", name, first=1))
+
+    @pytest.mark.parametrize(
+        ("answers", "has_other_texts", "expected"),
+        [
+            (["yes", "no"] * 4, False, True),
+            (["yes", "no"] * 3 + ["yes"], False, False),
+            (["yes"] * 3, True, True),
+            (["a", "b", "yes"], False, True),
+            (["a", "no", "yes"], False, False),
+            (["a", "b"], True, False),
+        ],
+    )
+    def test_notes_that_were_kept(self, answers, has_other_texts, expected):
+        """A few answers that are only "yes" or "no" may be the same ones by chance."""
+        notes, rows = (
+            [
+                content(
+                    f"q {i}", text, hierarchy_4=topic, info_1=has_other_texts * f"{i}"
+                )
+                for i, text in enumerate(answers)
+            ]
+            for topic in ("Influenza", "Measles")
+        )
+        identities = Identities([[*enumerate(rows)]], [[*enumerate(notes)]])
+        numbered = zip(range(len(notes)), notes, rows, strict=True)
+
+        # Regression: their reviews went on with the next disease.
+        found = with_other_topics(identities, numbered, at_least=3)
+        assert found == ({*range(len(notes))} if expected else set())
 
     def test_other_notes(self):
         """
@@ -898,6 +1000,142 @@ class TestRenumbered:
         notes = notes_for(lessons("a", "b", "c", answer="yes"))
         assert self.count(lessons("new", "a", "b", "c", answer="yes"), notes) == 0
 
+    @pytest.mark.parametrize("labels", ["numbers", "none", "one"])
+    @pytest.mark.parametrize("others", ["off", "Bia"])
+    def test_a_new_lesson_above_those_that_are_over(self, others, labels):
+        """They are not synchronized any more, but the new one gets their numbers and IDs."""
+        former, now = lessons("a", "b", "c"), lessons("new", "a", "b", "c")
+        for row in [] if labels == "numbers" else former + now:
+            row.content = SheetRow(
+                {**row.row, CONCEPT: "" if labels == "none" else "Physics"}
+            ).content
+        if others == "Bia":
+            for row in now[4:]:
+                row.students = ["Bia"]
+        off = range(5, 17) if others == "off" else ()
+
+        # Regression: nobody asked, and the reviews went on with the answers of the new one.
+        assert self.count(now, notes_for(former), "Ana", off=off) == 12
+
+    def test_a_new_lesson_above_the_only_one(self):
+        """Bia gets the former one. Now Ana has one row with each question, and so has Bia."""
+        now = lessons("new", "a")
+        for row in now[4:]:
+            row.students = ["Bia"]
+
+        assert self.count(now, notes_for(lessons("a")), "Ana") == 4
+        # If they have the same concept, each has rows of their own, and Ana has corrected hers.
+        for row in now[4:]:
+            row.content = SheetRow({**row.row, CONCEPT: "Lesson 1"}).content
+        assert self.count(now, notes_for(lessons("a")), "Ana") == 0
+
+    NOUNS = ("der Tisch", "die Lampe", "das Haus", "der Baum", "die Katze", "das Kind")
+
+    @pytest.mark.parametrize(
+        ("before", "now"),
+        [("", "{0} here"), ("{0} here", "{0} there"), ("Card {1}", "Card {1}")],
+    )
+    @pytest.mark.parametrize(
+        ("names", "expected"),
+        [(["die Milch", *NOUNS], 6), (NOUNS[::-1], 6), (NOUNS[1:], 5), (NOUNS, 0)],
+        ids=["a new one above", "sorted", "the first one deleted", "the same"],
+    )
+    def test_other_ids_and_other_texts_on_the_back(self, names, expected, before, now):
+        """The user fills in a column, and the IDs of the rows are only their numbers."""
+        notes = notes_for(nouns(self.NOUNS, before))
+
+        # Regression: nobody asked, and the reviews went on with other nouns.
+        assert self.count(nouns(names, now), notes) == expected
+
+    @pytest.mark.parametrize("others", ["off", "Bia"])
+    @pytest.mark.parametrize(("count", "expected"), [(3, 0), (5, 5)])
+    @pytest.mark.parametrize("question", ["Treatment?", "Treatment of {}?"])
+    def test_some_answers_of_the_next_unit(self, question, count, expected, others):
+        """The first unit is over. Some rows of the next one have the same answers."""
+        texts = [(question.format(i), f"answer {i}") for i in range(5)]
+        former = sheet(*((i, *t, f"a {i}") for i, t in enumerate(texts, 1)))
+        new = [(q, a if i < count else f"b {i}") for i, (q, a) in enumerate(texts)]
+        now = sheet(*((i, *t, f"b {i}") for i, t in enumerate(new, 11)))
+        for topic, rows in (("Unit 1", former), ("Unit 2", now)):
+            for row in rows:
+                row.content = SheetRow({**row.row, cols.hierarchy_2: topic}).content
+        notes = notes_for(former)
+        if others == "Bia":
+            for row in former:
+                row.students = ["Bia"]
+        off = range(1, 6) if others == "off" else ()
+
+        # Regression: three were enough to tell the user that they have other IDs. But if all
+        # have the same answers, these are copies of the rows, with a topic of their own.
+        assert self.count(former + now, notes, "Ana", off=off) == expected
+
+    @pytest.mark.parametrize("before", ["", "About {0}"])
+    def test_better_texts_on_the_back_and_an_old_copy(self, before):
+        """Several rows have the same question about one concept."""
+
+        def rows(example, first=1):
+            answers = ("fever", "cough", "headache")
+            names = [f"{a} {c}" for c in ("Flu", "Cold", "Malaria") for a in answers]
+            return nouns(names, example, first)
+
+        now = rows("More about {0}")[:3] + rows(before)[3:] + rows(before, 101)
+        found = self.count(now, notes_for(rows(before)), off=range(101, 110))
+
+        # Regression: the user was told that these three questions have other IDs now.
+        assert found == 0
+
+    @pytest.mark.parametrize("name", ["hierarchy_4", "info_1"])
+    def test_a_column_that_was_empty(self, name):
+        """Each student has rows of their own. The user has filled in one for Bia first."""
+
+        def rows(first, students, text=""):
+            names = {cols.hierarchy_2: "Topic {}", getattr(cols, name): text}
+            texts = [(i + first, "Name one", "ab"[i % 2]) for i in range(6)]
+            return [
+                SheetRow({**row.row, **{n: t.format(i // 2) for n, t in names.items()}})
+                for i, row in enumerate(sheet(*texts, students=students))
+            ]
+
+        ana = rows(1, "Ana")
+        notes = notes_for(ana + rows(11, "Bia"))
+
+        # That Ana still has the former version does not tell that these are other cards.
+        assert self.count(ana + rows(11, "Bia", "x {}"), notes) == 0
+
+    @pytest.mark.parametrize(
+        ("others", "count", "repeated", "expected"),
+        [("Bia", 12, 2, 0), ("Bia", 12, 3, 12), ("Bia", 4, 2, 4), ("off", 12, 3, 0)],
+    )
+    def test_the_rows_of_the_last_unit_got_other_ids(
+        self, others, count, repeated, expected
+    ):
+        """Its notes only stay. But the next unit has some of the same words."""
+        words = questions(range(count), 2)
+        former = sheet(*((*word, "Unit 1") for word in words))
+        now = sheet(*((*word, "Unit 1") for word in words), students=others)
+        new = questions([*range(repeated), *range(50, 60)], 101)
+        off = range(2, count + 2) if others == "off" else ()
+        for row in former:
+            row.row_id = str(int(row.row_id) - 1)
+        for row in now if others == "off" else []:
+            row.students = ["Ana"]
+
+        rows = now + sheet(*((*word, "Unit 2") for word in new))
+        # Regression: the user was told so because of a single word.
+        assert self.count(rows, notes_for(former), "Ana", off=off) == expected
+
+    def test_rows_that_are_there_twice_for_another_student_now(self):
+        """The IDs are still the same. That there are two of each does not tell anything."""
+        texts = questions(range(1, 5))
+        rows = sheet(*texts, *((i + 4, *text) for i, *text in texts))
+        notes = notes_for(rows)
+        for row in rows:
+            row.students = ["Bia"]
+        now = sheet(*questions(range(20, 25), 20)) + sheet((30, "q 1", "a 1"))
+
+        # Regression: the user was told that these questions have other IDs now.
+        assert self.count(rows + now, notes, "Ana") == 0
+
     @pytest.mark.parametrize("others", ["Bia", "off"])
     @pytest.mark.parametrize("text", ["q", "{{c1::q}}"])
     @pytest.mark.parametrize("answers", [("yes", "no"), ("yes",)])
@@ -938,6 +1176,49 @@ class TestRenumbered:
 
         # Regression: each sync asked again whether to go on with other IDs.
         assert self.count(rows, notes) == expected
+
+    @pytest.mark.parametrize("topic", ["", "Physics"])
+    @pytest.mark.parametrize("others", ["off", "Bia"])
+    @pytest.mark.parametrize("count", [3, 12])
+    def test_a_copy_from_before_a_correction(self, count, others, topic):
+        """The user has kept the former version of all rows, and changes many answers."""
+        before = [(*row, topic) for row in questions(range(1, 13))]
+        now = [(i, q, f"b {i}" if i <= count else a, t) for i, q, a, t in before]
+        former = [(i + 100, *texts) for i, *texts in before]
+        former = sheet(*former, students="Bia" if others == "Bia" else "Ana")
+        off = [row.row_id for row in former] if others == "off" else ()
+        notes = notes_for(sheet(*before))
+
+        # The next lesson may have the same questions, too. But if there is no topic that
+        # tells which one a card is about, nobody could answer it.
+        assert self.count(sheet(*now) + former, notes, "Ana", off=off) == 0
+
+    @pytest.mark.parametrize(
+        ("count", "total", "others", "expected"),
+        [
+            (4, 4, "off", 4),
+            (4, 4, "Bia", 4),
+            (4, 4, "gone", 0),
+            (8, 8, "off", 0),
+            (3, 12, "off", 0),
+        ],
+    )
+    def test_the_same_answers_by_chance(self, count, total, others, expected):
+        """The rows are about another disease now, but each has the same "yes" or "no"."""
+        texts = [(f"q {i}", "yes" if i % 4 < 2 else "no") for i in range(total)]
+        before = sheet(*((i, *t, "Flu") for i, t in enumerate(texts, 1)))
+        names = ("Measles" if i < count else "Flu" for i in range(total))
+        now = sheet(*((i, *t, next(names)) for i, t in enumerate(texts, 1)))
+        former = sheet(*((i, *t, "Flu") for i, t in enumerate(texts, 101)))
+        off = [row.row_id for row in former] if others == "off" else ()
+        if others == "Bia":
+            for row in former:
+                row.students = ["Bia"]
+        rows = now if others == "gone" else now + former
+
+        # If the former ones are still there, the user has hardly given the disease another
+        # name. Regression: nobody asked.
+        assert self.count(rows, notes_for(before), "Ana", off=off) == expected
 
     @pytest.mark.parametrize(("answer", "expected"), [("a", 4), ("other", 0)])
     def test_new_rows_with_the_former_questions(self, answer, expected):
@@ -1339,6 +1620,19 @@ class TestUnusedRows:
         assert not self.check(rows, [], notes_for(about("Asthma")))
         assert self.check(rows, [], notes_for(about("Gout")))
 
+    @pytest.mark.parametrize(
+        ("students", "unit", "expected"),
+        [("Bia", "Unit 2", False), ("Bia", "Unit 1", True), ("Ana", "Unit 2", True)],
+    )
+    def test_the_same_answers_about_something_else(self, students, unit, expected):
+        """If they are for the same student, perhaps the unit only has another name now."""
+        words = questions(range(1, 7))
+        rows = sheet(*((*word, unit) for word in words), students=students)
+        notes = notes_for(sheet(*((*word, "Unit 1") for word in words)))
+
+        # Regression: the user was asked before three rows of another unit were deleted.
+        assert self.check(rows, [], notes) == expected
+
 
 class TestOfOtherRows:
     """Notes that the user kept when their rows were gone. Now other rows may have the IDs."""
@@ -1415,15 +1709,33 @@ class TestOfOtherRows:
         # If there is just one, the user has corrected its answer.
         assert self.count(notes, rows) == 0
 
-    @pytest.mark.parametrize(("count", "expected"), [(3, 0), (2, 2)])
-    @pytest.mark.parametrize("answers", [("yes", "no"), ("a", "b", "c")])
+    @pytest.mark.parametrize(("count", "expected"), [(2, 1), (3, 3)])
+    def test_only_the_notes_have_the_same_question(self, count, expected):
+        """Two may come from one row that has had two IDs, and another concept. More do not."""
+        notes = nouns(["der Tisch", "der Baum", "der Hund"][:count])
+        rows = nouns(["der Vogel"]) + sheet(*questions(range(1, count), 2))
+
+        # Regression: the reviews of a kept note went on with another noun.
+        assert self.count(notes, rows) == expected
+
+    @pytest.mark.parametrize("others", [["Cold"], []])
+    def test_the_next_concept_has_the_same_answers(self, others):
+        """If other rows ask this, too, it is another one, or else it may be the same one."""
+        notes = about("Influenza")
+        rows = [SheetRow({**row.row, CONCEPT: "Influenza B"}) for row in notes]
+        rest = [row for name in others for row in about(name, 5)]
+
+        # Regression: the reviews of the kept notes went on with it.
+        assert self.count(notes, rows, rest) == 4 * len(others)
+
+    @pytest.mark.parametrize(
+        ("answers", "count", "expected"),
+        [(("yes", "no"), 8, 0), (("yes", "no"), 7, 7), (("a", "b", "c"), 2, 0)],
+    )
     def test_another_name_of_the_topic(self, answers, count, expected):
-        """An answer that several rows have only tells that together with others."""
+        """An answer that several rows have only tells that together with many others."""
         texts = [(i, f"q {i}", answers[i % len(answers)]) for i in range(count)]
         notes, rows = (sheet(*((*t, topic) for t in texts)) for topic in ("old", "new"))
-        if answers[0] == "a":
-            # Here, each row has one of its own.
-            expected = 0
 
         # Regression: they stayed next to the new notes of their rows.
         assert self.count(notes, rows) == expected

@@ -13,6 +13,8 @@ from tests.test_note_sync import deck_names
 
 pytestmark = pytest.mark.integration
 
+YES_NO = ("yes", "no")
+
 
 class TestKeptNotes:
     """The rows of three notes are gone, but the user refused to delete them."""
@@ -343,16 +345,25 @@ class TestKeptNotes:
         assert all(note.cards()[0].reps for note in deck.notes().values())
 
     @pytest.mark.parametrize("has_other_ids", [False, True])
-    @pytest.mark.parametrize("count", [2, 3])
-    def test_few_rows_of_another_topic(self, col, deck, study, count, has_other_ids):
-        """Two do not tell whether only its name is another one, also if they are shared."""
+    @pytest.mark.parametrize(
+        ("answers", "count", "is_enough"),
+        [("xy", 2, True), (YES_NO, 2, False), (YES_NO, 7, False), (YES_NO, 8, True)],
+        ids=lambda value: value[0] if isinstance(value, tuple) else None,
+    )
+    def test_few_rows_of_another_topic(
+        self, col, deck, study, answers, count, is_enough, has_other_ids
+    ):
+        """
+        Two different answers tell that only its name is another one. But a few like "yes" do
+        not, also if they are shared.
+        """
         headers = (*HEADERS, "TOPIC")
         rest = [[*row, ""] for row in self.ROWS]
         rows = [
             [
                 str(i),
                 f"Is {i} true?",
-                "yes" if i % 2 else "no",
+                answers[i % len(answers)],
                 "true",
                 "Ana, Bia",
                 "Heart",
@@ -370,11 +381,12 @@ class TestKeptNotes:
 
         stats = deck.sync(*rows, *rest, headers=headers)
 
-        go_on = count == 3 and not has_other_ids
+        # Regression: with three answers like "yes", the reviews went on with the next topic.
+        go_on = is_enough and not has_other_ids
         assert (stats.created, stats.updated)[go_on] == 2 * count
         assert (stats.created, stats.updated)[not go_on] == 0
         is_told = f"{2 * count} note(s) that you kept" in "".join(stats.warnings)
-        assert is_told == (count == 3 and has_other_ids)
+        assert is_told == (is_enough and has_other_ids)
 
     @pytest.mark.parametrize("change", ["topic", "answers"])
     def test_what_the_user_has_added_since(self, col, deck, change):
@@ -457,6 +469,39 @@ class TestKeptNotes:
 
         assert counts(stats) == {"created": 1, "unchanged": 10}
         assert ("that you kept (Ana_1) are in the" in stats.warnings[0]) == is_told
+
+    @pytest.mark.parametrize(
+        ("answer", "example", "concept", "is_told"),
+        [
+            ("der", "example 3", "concept 3", True),
+            ("der", "better", "concept 3", True),
+            ("der", "better", "another one", False),
+            ("It is {}", "better", "concept 3", True),
+            ("It is {}", "better", "another one", False),
+        ],
+    )
+    def test_the_same_question_with_another_id(
+        self, col, deck, study, answer, example, concept, is_told
+    ):
+        """Many rows have it. So the other texts have to tell whether it is the same row."""
+        headers = (*HEADERS, "TOPIC", "CONCEPT", "EXAMPLE 1")
+        rest = [[*row, "", "", ""] for row in self.ROWS]
+        rows = self.statements(range(1, 10), "Gender?", answer)
+        rows = [[*row, f"example {row[0]}"] for row in rows]
+        deck.sync(*rows, *rest, headers=headers)
+        notes = deck.notes()
+        study(notes["Ana_3"])
+        col.tags.bulk_add([notes[f"Ana_{row[0]}"].id for row in rows], cols.KEPT_TAG)
+        deck.sync(*rest, headers=headers)
+        assert len(self.tagged(col)) == 9
+        row = ["101", *rows[2][1:-2], concept, example]
+
+        # Regression: the user was told to give the row the ID of this one, although it is
+        # about something else.
+        stats = deck.sync(row, *rest, headers=headers)
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        assert ("that you kept (Ana_3) are in the" in stats.warnings[0]) == is_told
 
     @pytest.mark.parametrize(
         ("question", "is_told"),

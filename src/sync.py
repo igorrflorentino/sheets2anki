@@ -109,7 +109,8 @@ _REPLACEMENTS = {
         "Google Sheets, and synchronize again.\n\n"
         "If they are copies, keep the notes, too, and use the former rows again instead. If "
         "several students share a row, write all their names into its 'STUDENTS' cell.\n\n"
-        + _ANOTHER_TAB.format("keep the notes, too"),
+        "If each row still has its ID, and you only corrected the texts, synchronize anyway."
+        "\n\n" + _ANOTHER_TAB.format("keep the notes, too"),
         "SYNCHRONIZE ANYWAY",
         "KEEP NOTES",
     ),

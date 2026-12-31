@@ -993,6 +993,58 @@ class TestOtherQuestions:
         texts = {note["ID"]: note[headers[-1]] for note in deck.notes().values()}
         assert texts == {f"Ana_{row[0]}": row[-1] for row in rows}
 
+    @pytest.mark.parametrize(("column", "value"), [(3, "false"), (4, "Bia")])
+    def test_a_new_lesson_above_those_that_are_over(
+        self, col, deck, students, confirm, column, value
+    ):
+        """They are switched off, or for another student. The new one has their first IDs."""
+        students("Ana")
+        headers = (*HEADERS, "CONCEPT", "COMPLEMENTARY INFO")
+        deck.sync(*self.lessons(*"abc"), headers=headers)
+        before = self.everything(col)
+        rows = self.lessons(*"nabc")
+        for row in rows[4:]:
+            row[column] = value
+
+        # Regression: nobody asked, and the reviews went on with the new lesson.
+        stats = deck.sync(*rows, headers=headers, confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 12, OTHER_IDS)]
+        assert counts(stats) == {} and self.everything(col) == before
+
+    def test_a_noun_above_and_new_examples(self, col, deck, confirm):
+        """All have the same question, and few answers. The IDs are the numbers of the rows."""
+        headers = (*HEADERS, "CONCEPT", "EXAMPLE 1")
+        nouns = ["der Tisch", "die Lampe", "das Haus", "der Baum", "die Katze"]
+
+        def rows(nouns, example=""):
+            texts = [(*noun.split(), example.format(noun)) for noun in nouns]
+            return [
+                [str(i), "Gender?", answer, "true", "Ana", noun, text]
+                for i, (answer, noun, text) in enumerate(texts, 1)
+            ]
+
+        deck.sync(*rows(nouns), headers=headers)
+        before = self.everything(col)
+
+        # Regression: nobody asked, and the reviews went on with other nouns.
+        stats = deck.sync(
+            *rows(["die Milch", *nouns], "{} here"),
+            headers=headers,
+            confirm_replacement=confirm,
+        )
+
+        assert confirm == [(self.DECK, 5, OTHER_IDS)]
+        assert counts(stats) == {} and self.everything(col) == before
+        # Below the others, it changes none of their IDs.
+        stats = deck.sync(
+            *rows([*nouns, "die Milch"], "{} here"),
+            headers=headers,
+            confirm_replacement=confirm,
+        )
+        assert len(confirm) == 1
+        assert counts(stats) == {"created": 1, "updated": 5}
+
     @pytest.mark.parametrize("removes", [False, True])
     def test_copies_with_a_topic_of_their_own(
         self, col, deck, students, confirm, removes

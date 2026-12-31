@@ -810,7 +810,9 @@ class NoteSync:
             note = self.col.get_note(note_id)
             key, content = self._key_of(note), _content_of(note)
             parts = self._parts_of(key, note)
-            for row in rows.get(self._identities.of(content), ()):
+            identities = self._identities.all_of(content)
+            fitting = chain(*(rows.get(identity, ()) for identity in identities))
+            for row in {row.key: row for row in fitting}.values():
                 present = sum(map(_reviews_of, existing.get(row.key, ())))
                 if row.is_like(parts) and _reviews_of(note) > present:
                     yield key, content, row
@@ -821,8 +823,14 @@ class NoteSync:
         answer has to tell that, too, or the clozes.
         """
         row, identities = wanted.content, self._identities
-        return identities.has_question_of(note, row) and (
-            has_id or note.answer == row.answer or identities.certainty(note, row) > 0
+        return (
+            identities.has_question_of(note, row)
+            and not identities.is_about_another(note, row)
+            and (
+                has_id
+                or note.answer == row.answer
+                or identities.certainty(note, row) > 0
+            )
         )
 
     def _report_copies(self, created: Mapping[str, WantedNote]) -> None:
