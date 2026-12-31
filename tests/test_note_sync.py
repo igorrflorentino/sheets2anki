@@ -277,6 +277,15 @@ class TestClozes:
         assert note["ANSWER"] == "Paris"
         assert "Capital of France?" in note.cards()[0].question()
 
+    def test_a_cloze_in_the_question_and_in_the_answer(self, deck):
+        """It only works in the question. Below it, the user would see the markup."""
+        row = ["1", "The {{c1::cell}}", "a {{c1::unit::of}} of life", "true", "Ana"]
+        deck.sync(row)
+
+        note = deck.notes()["Ana_1"]
+        assert kind_of(note) == CLOZE
+        assert note["ANSWER"] == "a unit of life"
+
     def test_the_reverse_card_has_no_markup(self, deck):
         deck.sync(["1", "{{c1::DNA::acid}}", "", "true", "Ana", "Rev"], headers=FULL)
 

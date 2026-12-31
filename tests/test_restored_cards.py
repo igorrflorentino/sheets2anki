@@ -582,7 +582,7 @@ class TestPlanning:
 
     @pytest.mark.parametrize(
         ("before", "in_both", "since", "are_most"),
-        [(4, 2, 9, True), (4, 1, 9, False), (1, 1, 0, True), (0, 0, 9, False)],
+        [(4, 2, 9, True), (5, 2, 9, False), (1, 1, 0, True), (0, 0, 9, False)],
     )
     def test_whether_the_backup_has_the_notes(self, before, in_both, since, are_most):
         """It cannot have those that were created after it."""

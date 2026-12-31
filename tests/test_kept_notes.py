@@ -8,6 +8,7 @@ from src.note_type_marks import Marks
 from tests.conftest import FULL
 from tests.conftest import HEADERS
 from tests.conftest import counts
+from tests.conftest import without_marks
 from tests.test_backup_import import NoteType
 from tests.test_note_sync import deck_names
 
@@ -408,6 +409,27 @@ class TestKeptNotes:
         assert counts(stats) == {"updated": 10, "unchanged": 10}
         assert not stats.warnings and not self.tagged(col)
 
+    def test_their_note_type_has_another_title(self, col, deck, kept):
+        """
+        The settings and the marks do not know it. So only the questions tell whose it is, but
+        those of the kept notes are in no row any more. One of the others was corrected.
+        """
+        deck.sync(*self.ROWS[:3])
+        assert len(self.tagged(col)) == 10
+        before = {key: note.id for key, note in deck.notes().items()}
+        [note_type] = map(col.models.get, {note.mid for note in deck.notes().values()})
+        note_type["name"] = note_type["name"].replace("Biology", "Last year")
+        col.models.update_dict(note_type)
+        without_marks(col)
+        deck.as_in_303(note_types={})
+
+        rows = [*self.ROWS[:2], ["13", "corrected", "a", "true", "Ana"]]
+
+        assert counts(deck.sync(*rows)) == {"updated": 3}
+
+        assert {key: note.id for key, note in deck.notes().items()} == before
+        assert counts(deck.sync(*rows)) == {"unchanged": 3}
+
     def test_two_spreadsheets_have_their_note_type(self, deck, kept, connect):
         """Version 3.0.3 may have registered it for both. But they are in this deck."""
         connect("SHEET2", "Chemistry")
@@ -762,12 +784,16 @@ class TestKeptNotesOfAnotherTab:
         assert counts(stats) == {"unchanged": 4} and not stats.warnings
 
     @pytest.mark.parametrize(
-        ("others", "is_same"), [((3, 4), True), ((2, 3, 4), False)]
+        ("others", "count", "is_same"),
+        [((3, 4), 4, True), ((2, 3, 4), 4, False), ((1,), 1, False)],
     )
     def test_other_rows_with_the_same_numbers(
-        self, connect, students, remote_deck, others, is_same
+        self, connect, students, remote_deck, others, count, is_same
     ):
-        """Most units begin with number 1. So most questions have to be the same."""
+        """
+        Most units begin with number 1. So most questions have to be the same. The notes that
+        have no row in this tab do not count.
+        """
         students("Ana")
         rows = [[str(i), f"q {i}", "a", "true", "Ana"] for i in range(1, 5)]
         deck = connect(gid="0")
@@ -776,12 +802,13 @@ class TestKeptNotesOfAnotherTab:
         config_manager.disconnect_deck(deck.url)
         for i in others:
             rows[i - 1][1] = f"another {i}"
+        del rows[count:]
         deck = connect(gid="7", content=remote_deck(*rows))
         assert deck.info["local_deck_name"] == "Sheets2Anki::Biology_2"
 
         stats = deck.sync(*rows)
 
-        assert counts(stats) == {"created": len(others), "updated": 4 - len(others)}
+        assert (stats.created, stats.updated) == (len(others), count - len(others))
         assert len(stats.warnings) == is_same
 
     @pytest.mark.parametrize("names", [("Card 1", "Mine"), ("Study", "Card 1")])
