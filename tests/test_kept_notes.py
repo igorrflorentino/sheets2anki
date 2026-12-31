@@ -567,6 +567,26 @@ class TestKeptNotes:
         assert counts(stats) == {"created": 1, "unchanged": 10}
         assert ("that you kept (Ana_1) are in the" in stats.warnings[0]) == is_told
 
+    @pytest.mark.parametrize(
+        ("info", "is_told"), [("Fish have two", True), ("", False)]
+    )
+    def test_a_corrected_answer_with_another_id(self, col, deck, study, info, is_told):
+        """Only the other texts on the back tell whether it is the same row."""
+        headers = (*HEADERS, "COMPLEMENTARY INFO")
+        rest = [[*row, ""] for row in self.ROWS]
+        rest[0][1] = question = "Are there four chambers?"
+        deck.sync(["1", question, "yes", "true", "Ana", info], *rest, headers=headers)
+        study(deck.notes()["Ana_1"])
+        col.tags.bulk_add([deck.notes()["Ana_1"].id], cols.KEPT_TAG)
+        deck.sync(*rest, headers=headers)
+        assert self.tagged(col) == ["Ana_1"]
+
+        row = ["101", question, "no", "true", "Ana", info]
+        stats = deck.sync(row, *rest, headers=headers)
+
+        assert counts(stats) == {"created": 1, "unchanged": 10}
+        assert ("that you kept (Ana_1) are in the" in stats.warnings[0]) == is_told
+
     def test_their_rows_are_back_twice(self, deck, kept, study):
         """The note goes on with the row that has its ID, so it is not left behind."""
         study(kept["Ana_1"])

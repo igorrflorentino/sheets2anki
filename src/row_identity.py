@@ -131,6 +131,11 @@ class Content:
         return next(filter(None, self.subjects), "")
 
     @property
+    def has_named_subject(self) -> bool:
+        """Something like "Lesson 3" is another one if the user inserts a lesson."""
+        return not any(map(str.isdigit, self.subject)) and self.subject != ""
+
+    @property
     def topic(self) -> str:
         """The most general one that is there."""
         return next(filter(None, reversed(self.subjects)), "")
@@ -594,8 +599,6 @@ class _Located(NamedTuple):
     is_adapted: bool = False  # Its row may be a later version of the former one.
     is_asked_for: bool = True  # The row with its ID leads to the note.
     is_repeated: bool = False  # Another row leads to one with the content.
-    is_unused: bool = False  # Its row is there, but leads to no note.
-    has_former: bool = False  # Another row still is what the one with its ID was.
     copy: Content | None = None  # Another row that leads to one has its answer.
 
 
@@ -644,7 +647,7 @@ def _with_other_topics(identities: Identities, notes: list[_Located]) -> list[_L
     """
     rows = [(i, note.content, note.row) for i, note in enumerate(notes) if note.row]
     renamed = with_other_topics(identities, rows)
-    doubtful = {i for i in renamed if notes[i].has_former}
+    doubtful = {i for i in renamed if notes[i].is_in_own or notes[i].is_in_others}
     if doubtful:
         doubtful -= with_other_topics(identities, rows, FEW_NOTES)
     return [
@@ -662,7 +665,7 @@ def _with_corrected_texts(notes: list[_Located]) -> list[_Located]:
     Marks the notes as those of their rows if the user has only corrected the texts next to the
     answers for this student, or the question that several rows have. Then almost all of these
     rows still have the answers of their notes. That proves nothing if all rows with the same
-    question had the same one ("see below"), or if each had a question of its own: the words
+    question had the same one ("see below"), or if most had a question of their own: the words
     may be those of another language now.
     """
     adapted = [note for note in notes if note.is_adapted and not note.is_in_place]
@@ -671,14 +674,18 @@ def _with_corrected_texts(notes: list[_Located]) -> list[_Located]:
         for note in adapted
         if note.row and note.content.is_same_card(note.row)
     ]
-    answers = {(content.question, content.answer) for content in same}
+    cards = {(content.question, content.answer) for content in same}
+    count = Counter(question for question, _ in cards)
+    several: list[Identity] = [
+        (content.answer,) for content in same if count[content.question] > 1
+    ]
     if (
         _are_almost_all(same, adapted)
-        and len(answers) > len({question for question, _ in answers})
-        and _are_no_coincidence([(content.answer,) for content in same])
+        and 2 * len(several) > len(same)
+        and _are_no_coincidence(several)
     ):
         return [
-            note._replace(is_in_place=note.is_in_place or note.is_adapted)
+            note._replace(is_in_place=True) if note.is_adapted else note
             for note in notes
         ]
     return notes
@@ -693,7 +700,7 @@ def _with_renamed_copies(
     """
     unused: dict[str, list[_Located]] = defaultdict(list)
     for note in notes:
-        if note.is_unused:
+        if not note.row:
             unused[note.content.topic].append(note)
     copied = {
         topic
@@ -703,7 +710,7 @@ def _with_renamed_copies(
     return [
         (
             note._replace(is_in_place=False, is_in_own=True, is_repeated=True)
-            if note.is_unused and note.copy and note.content.topic in copied
+            if not note.row and note.content.topic in copied
             else note
         )
         for note in notes
@@ -719,15 +726,23 @@ def _are_copied(
     Then almost all new rows with the other topic must be copies.
     """
     copies = [(note.content, note.copy) for note in notes if note.copy]
-    if len(copies) < FEW_NOTES or not _are_almost_all(copies, notes):
-        return False
     topics = {copy.topic for _, copy in copies}
     new = [row for row in new_rows if row.topic in topics]
+    # An answer like "yes" does not tell which row is the copy. But there must be as many.
+    unclear = Counter(
+        (note.content.question, note.content.answer) for note in notes if not note.copy
+    )
+    unclear &= Counter((row.question, row.answer) for row in new) - Counter(
+        (copy.question, copy.answer) for _, copy in copies
+    )
+    found = [*copies, *unclear.elements()]
+    if len(found) < FEW_NOTES or not _are_almost_all(found, notes):
+        return False
     own = [note for note, _ in copies if not identities.is_common_question(note)]
     return (
         len(own) >= FEW_NOTES
         or len(copies) >= _NO_COINCIDENCE
-        or _are_almost_all(copies, new)
+        or _are_almost_all(found, new)
     )
 
 
@@ -840,7 +855,6 @@ class _Places:
             is_in_others=len(elsewhere) > len(own),
             is_asked_for=self._wanted.asks_for(note),
             is_repeated=bool(new),
-            has_former=any(content.is_same_card(rows.content) for rows in elsewhere),
         )
         if row and identities.is_reworded(content, row):
             is_in_place = not _have_copy(identities, content, elsewhere)
@@ -861,13 +875,14 @@ class _Places:
                 content.is_same_card(rows.content) for rows in of_others
             )
             return located._replace(is_in_place=is_in_place, is_adapted=is_adapted)
-        # The row is not synchronized any more, or is gone.
+        # The row is not synchronized any more, or is gone. Its topic may have another name now.
         with_its_id = [rows for rows in found if note.row_id in rows.ids]
         is_there = any(rows.student == note.student for rows in with_its_id)
+        now = (content, *(rows.content for rows in with_its_id))
         copies = (rows.content for rows in all_new)
         return located._replace(
-            is_in_place=is_there and not _have_copy(identities, content, new),
-            is_unused=bool(with_its_id) and not new,
+            is_in_place=is_there
+            and not any(_have_copy(identities, c, new) for c in now),
             copy=next((c for c in copies if identities.certainty(content, c)), None),
         )
 
@@ -902,36 +917,21 @@ def _what_counts(
         found: Rows with the question of the note, perhaps for other students.
     """
     content = note.content
+    own = [rows for rows in found if rows.student == note.student]
+    its_rows = [rows for rows in (own if row else found) if note.row_id in rows.ids]
+    names = [content, *(rows.content for rows in its_rows)]
 
-    def is_its_row(rows: _Found) -> bool:
-        return note.row_id in rows.ids and (rows.student == note.student or not row)
-
-    its_rows = [rows.content for rows in found if is_its_row(rows)]
-    renamed = [
-        now for now in its_rows if not row and identities.certainty(content, now) > 1
-    ]
-
-    def are_about_the_same(rows: _Found) -> bool:
-        names = (content, *renamed)
+    def is_about_the_same(rows: _Found) -> bool:
         return not all(now.is_about_something_else(rows.content) for now in names)
 
-    def have_its_question(rows: _Found) -> bool:
-        return identities.has_question_of(content, rows.content)
-
-    same = [
-        rows
-        for rows in found
-        if content.is_same_card(rows.content)
-        and (rows.student == note.student or is_its_row(rows))
-    ]
-    candidates = filter(have_its_question, found) if its_rows else found
-    if identities.has_own_back(content) and any(
-        rows.content.back == content.back for rows in candidates
+    if (its_rows and not row) or any(
+        content.is_same_card(rows.content) and content.back == rows.content.back
+        for rows in own
     ):
-        same = [rows for rows in same if rows.content.back == content.back]
-    if same or renamed:
-        return are_about_the_same
-    return have_its_question if its_rows else lambda _: True
+        return is_about_the_same
+    if its_rows:
+        return lambda rows: identities.has_question_of(content, rows.content)
+    return lambda _: True
 
 
 def _is_in_place(
@@ -949,10 +949,17 @@ def _is_in_place(
         in_use: Those that are synchronized for the same student.
     """
     content = note.content
+    if content.is_extended_by(row) and not any(
+        content.is_extended_by(rows.content) for rows in in_use
+    ):
+        return True
     certainty = identities.certainty(content, row)
-    # If a former version of its own row is still there, only those in use tell more.
+    # If a former version of its own row is still there, only those in use tell more. But if
+    # another student has it, the concept may only be a number, and the user may have inserted
+    # a lesson for one of both.
     is_there = any(
-        rows.student == note.student and content.is_same_card(rows.content)
+        content.is_same_card(rows.content)
+        and (rows.student == note.student or content.has_named_subject)
         for rows in elsewhere
     )
     better = in_use if is_there else in_use + elsewhere
@@ -960,12 +967,8 @@ def _is_in_place(
         # Another one has its answer. The concept, or what is on the back, may only be a
         # number, or tell the position of the row.
         return False
-    is_extended = content.is_extended_by(row) and not any(
-        content.is_extended_by(rows.content) for rows in in_use
-    )
     return (
-        is_extended
-        or certainty > 0
+        certainty > 0
         or identities.is_of(content, row)
         or identities.is_only_one_about(content, row)
         or (
@@ -981,9 +984,7 @@ def _is_proof(identities: Identities, note: Content, row: Content) -> bool:
     many rows have the question, it does not matter whose they are. But if each student only
     has one, the user may have corrected the one of this student.
     """
-    return identities.is_common_question(note) or (
-        identities.certainty(note, row) > 1 and note.is_about_something_else(row)
-    )
+    return identities.is_common_question(note) or note.is_about_something_else(row)
 
 
 def _have_copy(identities: Identities, note: Content, found: list[_Found]) -> bool:
@@ -1198,7 +1199,10 @@ def _with_other_concepts[T: Hashable](
     same = [note for _, note, row in others if note.answer == row.answer]
     subjects = {note.subjects for note in same}
     answers = {note.answer for note in same if not is_yes_or_no(note.answer)}
-    if min(len(subjects), len(answers)) >= FEW_NOTES and _are_almost_all(same, others):
+    are_different = (
+        min(len(subjects), len(answers)) >= FEW_NOTES or len(answers) >= _NO_COINCIDENCE
+    )
+    if are_different and _are_almost_all(same, others):
         return {key for key, _, _ in others}
     return set()
 

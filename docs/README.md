@@ -399,9 +399,10 @@ history:
   another student. So if a row has another question now, but still the answer, or the other
   way round, and this tells it from the other rows of the student, it still counts as the one
   of its note. But if there are more such notes than those that still fit their rows, these
-  may be other cards, such as the same words in another language. If several rows had the same
-  question, their answers tell whether they still are the same cards
-  (`row_identity._with_corrected_texts()`).
+  may be other cards, such as the same words in another language. If most of them shared the
+  question with others, their answers tell whether they still are the same cards
+  (`row_identity._with_corrected_texts()`). And if only the answers are others, and the concept
+  has a name, the user has corrected them. If it only is a number, there may be a new lesson.
 
   Each student only has the rows with their name. The others may have rows of their own with
   the same questions, and even with the same IDs, and some rows may be drafts. So these only
@@ -419,12 +420,13 @@ history:
   vouch for the others either (`NoteSync._witnesses()`): they may be those of an earlier unit.
 
   All of this cannot tell everything. The add-on asks in vain if other rows get the answers of
-  many notes, for example because all atomic numbers in the spreadsheet were one too high, or
-  if the user corrects many rows of one student, while the others still have the former texts.
-  Then "SYNCHRONIZE ANYWAY" is right, and the question says so. And it does not ask if nothing
-  tells the rows apart, for example if all answers are like "yes", and only the number of the
-  lesson changes. Or if there was only one lesson, and the next one gets its questions and IDs:
-  then the user may just have corrected the answers.
+  many notes, for example because all atomic numbers in the spreadsheet were one too high. Or
+  if the user corrects most questions of one student, or most answers in numbered lessons,
+  while the others still have the former ones. Then "SYNCHRONIZE ANYWAY" is right, and the
+  question says so. And it does not ask if nothing tells the rows apart, for example if all
+  answers are like "yes", and only the number of the lesson changes. Or if there was only one
+  lesson, and the next one gets its questions and IDs: then the user may just have corrected
+  the answers.
 - If at least 10 notes and 30 % of a deck are about to be deleted, or more than 2 and almost
   none is left, the add-on asks first (`note_sync.is_mass_deletion()`). Those that the user
   moved to other decks do not count for this. After a "no" to this or to one of the questions
@@ -439,11 +441,11 @@ history:
   the note. Otherwise, these must be true for at least half of the notes with this question,
   or about this concept: then the user has only corrected the others. The concepts may also
   have other names now. But two of them may have the same answer, such as the same treatment.
-  So this must be so for at least 3, with different answers. An answer like "yes" tells
-  nothing: such a note goes on if the others about its concept do. If in doubt, the row gets a
-  note of its own: that does no harm, while the reviews of a note must not go on with another
-  card. Notes that the user had moved to another deck before their row was deleted get the
-  tag, too, although nobody asked about them.
+  So this must be so for at least 3, with different answers, or for at least 8 different
+  answers. One like "yes" tells nothing: such a note goes on if the others about its concept
+  do. If in doubt, the row gets a note of its own: that does no harm, while the reviews of a
+  note must not go on with another card. Notes that the user had moved to another deck before
+  their row was deleted get the tag, too, although nobody asked about them.
 - **The rows of kept notes may be in another tab now.** If the user connects that one instead
   (only one of a spreadsheet can be connected at a time), and it gets a deck of its own, the
   notes go on there with their review history (`NoteSync._kept_in_other_tabs()`). They get the
