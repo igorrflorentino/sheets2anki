@@ -199,6 +199,15 @@ class TestKeptNotes:
             for i in numbers
         ]
 
+    @staticmethod
+    def keep(col, notes, is_moved):
+        """The user has moved them to a deck of their own, or has refused to delete them."""
+        if is_moved:
+            cards = [card_id for note in notes for card_id in note.card_ids()]
+            col.set_deck(cards, col.decks.id("Mine"))
+        else:
+            col.tags.bulk_add([note.id for note in notes], cols.KEPT_TAG)
+
     @pytest.mark.parametrize("is_moved", [False, True])
     @pytest.mark.parametrize("back", [1, 4])
     def test_a_new_row_about_another_concept(self, col, deck, is_moved, back):
@@ -209,12 +218,7 @@ class TestKeptNotes:
         deck.sync(*rows, *rest, headers=headers)
         notes = deck.notes()
         key = f"Ana_{back + 1}"
-        theirs = [notes[f"Ana_{row[0]}"] for row in rows]
-        if is_moved:
-            cards = [note.cards()[0].id for note in theirs]
-            col.set_deck(cards, col.decks.id("Mine"))
-        else:
-            col.tags.bulk_add([note.id for note in theirs], cols.KEPT_TAG)
+        self.keep(col, [notes[f"Ana_{row[0]}"] for row in rows], is_moved)
         deck.sync(*rest, headers=headers)
         rows[-1][2], rows[-1][-1] = "It is new", "another concept"
 
@@ -232,17 +236,41 @@ class TestKeptNotes:
         assert self.tagged(col) == [key]
 
     @pytest.mark.parametrize("is_moved", [False, True])
+    @pytest.mark.parametrize(("back", "goes_on"), [(0, False), (3, True)])
+    def test_the_same_answer_for_another_concept(
+        self, col, deck, is_moved, back, goes_on
+    ):
+        """The treatment of two diseases may be the same."""
+        headers = (*HEADERS, "TOPIC", "CONCEPT")
+        rest = self.statements(range(20, 30), "Example {}?")
+        rows = self.statements(range(1, 5), "Treatment?")
+        deck.sync(*rows, *rest, headers=headers)
+        notes = deck.notes()
+        self.keep(col, [notes[f"Ana_{row[0]}"] for row in rows], is_moved)
+        deck.sync(*rest, headers=headers)
+        rows[0][-1] = "another concept"
+
+        # Regression: the reviews of the kept note went on with the other concept, although
+        # none of the others was there to tell that it only has another name.
+        stats = deck.sync(*rows[: back + 1], *rest, headers=headers)
+
+        assert (stats.created, stats.updated) == ((0, 1) if goes_on else (1, 0))
+        concept = col.get_note(notes["Ana_1"].id)["CONCEPT"]
+        assert concept == ("another concept" if goes_on else "concept 1")
+
+    @pytest.mark.parametrize("info", ["", "Slides of lesson {}"])
+    @pytest.mark.parametrize("is_moved", [False, True])
     @pytest.mark.parametrize(("others", "new"), [(4, 4), (3, 3), (2, 0)])
     def test_a_new_lesson_with_the_number_of_a_deleted_one(
-        self, col, deck, others, new, is_moved
+        self, col, deck, others, new, is_moved, info
     ):
         """All have the same questions, and their concept is only a number."""
-        headers = (*HEADERS, "CONCEPT")
+        headers = (*HEADERS, "CONCEPT", "COMPLEMENTARY INFO")
 
         def lesson(number, name):
             return [
                 [str(4 * number + i), f"{part}?", f"{part} of {name}", "true", "Ana"]
-                + [f"Lesson {number}"]
+                + [f"Lesson {number}", info.format(number)]
                 for i, part in enumerate(("Idea", "Formula", "Mistake", "Example"))
             ]
 
@@ -250,11 +278,7 @@ class TestKeptNotes:
         rows = first + lesson(2, "waves") + third
         deck.sync(*rows, headers=headers)
         theirs = [deck.notes()[f"Ana_{i}"] for i in range(8, 12)]
-        if is_moved:
-            cards = [note.cards()[0].id for note in theirs]
-            col.set_deck(cards, col.decks.id("Mine"))
-        else:
-            col.tags.bulk_add([note.id for note in theirs], cols.KEPT_TAG)
+        self.keep(col, theirs, is_moved)
         deck.sync(*first, *third, headers=headers)
         assert len(self.tagged(col)) == 4
 

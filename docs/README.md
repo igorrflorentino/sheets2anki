@@ -375,7 +375,7 @@ history:
      with the IDs if the user inserts a lesson. But an answer that several rows have, or one
      like "yes" or "true", proves nothing.
   2. The other texts on the back, if each of these rows has different ones. But if other cards
-     have them now, they are only something like the number of the row.
+     have them now, they are only something like the number of the row or of the lesson.
   3. What a row is about: the concept, or else the subtopic or the topic.
   4. Everything else in it.
 
@@ -383,7 +383,10 @@ history:
   the add-on compares all rows that still have the answer, the texts on the back or the concept
   of a note (`row_identity._Places`). The one with its ID is its own, unless another one
   certainly is. If the rows of a finished unit still exist, those of the next one that have the
-  same answers are other cards.
+  same answers are other cards. But the user may also have copied the unit, with a topic of its
+  own. Then almost all of its rows are there again. If it only has a few, and other cards have
+  their questions, too, almost all rows that are new have to be such copies
+  (`row_identity._are_copied()`).
 
   The student may only have one row with such a question at a time. So one that asks the same
   about something else, with another answer, is another card, too. But if the topics of some
@@ -396,12 +399,15 @@ history:
   another student. So if a row has another question now, but still the answer, or the other
   way round, and this tells it from the other rows of the student, it still counts as the one
   of its note. But if there are more such notes than those that still fit their rows, these
-  may be other cards, such as the same words in another language.
+  may be other cards, such as the same words in another language. If several rows had the same
+  question, their answers tell whether they still are the same cards
+  (`row_identity._with_corrected_texts()`).
 
   Each student only has the rows with their name. The others may have rows of their own with
-  the same questions, and some rows may be drafts. So these only tell something if the student
-  has none with the same content any more. And if the student still has at least half of the
-  questions that are in the rows of others, too, the user has only corrected the rest.
+  the same questions, and even with the same IDs, and some rows may be drafts. So these only
+  tell something if the student has none with the same content any more. And if the student
+  still has at least half of the questions that are in the rows of others, too, the user has
+  only corrected the rest.
 
   Some notes stay as they are although no row asks for them: the user has moved them to
   another deck, or their row lost the name of the student. They may be outdated for long, so
@@ -427,15 +433,17 @@ history:
 - **The notes that the user kept get the tag `sheets2anki::kept`** (`KEPT_TAG`). It is in the
   collection, so other computers ask before they delete them, too, and so does this one if its
   settings are lost. New rows often get the number of a deleted one. So a row that has the ID
-  of such a note, but another question, or the same one about another concept, gets a note of
-  its own. If the row is back with the same question, the note goes on, and loses the tag. But
-  if other rows ask the same, or if the concept may only be a number, the row has to have the
-  answer of the note, too. Or at least half of the notes with this question, or about this
-  concept, must have the answers of their rows: then the user has only corrected the others.
-  If no other row asks the same, the concept may also have another name now. But a few answers
-  like "yes" do not tell that (`row_identity.of_other_rows()`). Notes that the user had moved
-  to another deck before their row was deleted get the tag, too, although nobody asked about
-  them.
+  of such a note, but another question, gets a note of its own. If the row is back with the
+  same question, the note goes on, and loses the tag (`row_identity.of_other_rows()`). But if
+  other rows ask the same, the row must also be about the same concept, and have the answer of
+  the note. Otherwise, these must be true for at least half of the notes with this question,
+  or about this concept: then the user has only corrected the others. The concepts may also
+  have other names now. But two of them may have the same answer, such as the same treatment.
+  So this must be so for at least 3, with different answers. An answer like "yes" tells
+  nothing: such a note goes on if the others about its concept do. If in doubt, the row gets a
+  note of its own: that does no harm, while the reviews of a note must not go on with another
+  card. Notes that the user had moved to another deck before their row was deleted get the
+  tag, too, although nobody asked about them.
 - **The rows of kept notes may be in another tab now.** If the user connects that one instead
   (only one of a spreadsheet can be connected at a time), and it gets a deck of its own, the
   notes go on there with their review history (`NoteSync._kept_in_other_tabs()`). They get the

@@ -956,7 +956,9 @@ class NoteSync:
             # for "Ana - Silva", are the same. Older versions confused them.
             student, _ = self.note_types.owners.get(note.mid, (None, ""))
             is_certain = are_ours and student in (None, wanted[key].student)
-            if is_certain or self._is_its_row(wanted[key], note):
+            if is_certain or (
+                note_id not in self._kept and self._is_its_row(wanted[key], note)
+            ):
                 found.setdefault(key, []).append(note)
                 self.note_types.settle(note_id)
                 if not is_certain:
