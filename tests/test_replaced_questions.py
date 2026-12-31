@@ -341,15 +341,29 @@ class TestOtherQuestions:
         their own, and their note types have the same marks.
         """
 
-        def make(*rows):
-            other = connect("OTHER", "Another title")
+        def make(*rows, title="Another title"):
+            other = connect("OTHER", title)
             other.sync(*rows)
             note_types = map(int, other.info["note_types"])
             config_manager.forget_deck(config_manager.disconnect_deck(other.url))
             for note_type_id in note_types:
                 kind = kind_of_type(col, note_type_id)
                 put_mark(col, note_type_id, "SHEET1#", "Ana", kind)
-            return col.find_cards('"deck:Sheets2Anki::Another title"')
+            return col.find_cards(f'"deck:Sheets2Anki::{title}"')
+
+        return make
+
+    @pytest.fixture
+    def restored_elsewhere(self, col, made_elsewhere):
+        """
+        Makes notes as if a restore on another computer had put the deck of an earlier unit
+        next to that of the present one. The settings here do not know it.
+        """
+
+        def make(*rows):
+            cards = made_elsewhere(*rows, title="Earlier")
+            remove_mark(col, col.get_card(cards[0]).note_type()["id"])
+            return cards
 
         return make
 
@@ -389,12 +403,25 @@ class TestOtherQuestions:
         assert bool(counts(stats)) == is_moved
 
     @pytest.mark.parametrize("is_moved", [False, True])
+    @pytest.mark.parametrize("has_earlier_unit", [False, True])
     def test_another_computer_was_the_first(
-        self, col, deck, confirm, made_elsewhere, is_moved
+        self,
+        col,
+        deck,
+        confirm,
+        made_elsewhere,
+        restored_elsewhere,
+        is_moved,
+        has_earlier_unit,
     ):
-        """It has a deck of its own, where the notes have the corrected questions."""
+        """
+        It has a deck of its own, where the notes have the corrected questions. That of an
+        earlier unit does not matter.
+        """
         rows = self.rows("q")
         deck.sync(*rows)
+        if has_earlier_unit:
+            restored_elsewhere(*self.rows("earlier"))
         rows[:4] = self.rows("corrected", range(1, 5))
         cards = made_elsewhere(*rows)
         if is_moved:
@@ -405,6 +432,20 @@ class TestOtherQuestions:
         # Nobody knows that those in a deck of the user's own come from there.
         assert confirm == [(self.DECK, 4, OTHER_NOTES)] * is_moved
         assert counts(stats) == ({} if is_moved else {"updated": 4, "unchanged": 8})
+
+    @pytest.mark.parametrize("place", ["Sheets2Anki::Earlier", "Mine"])
+    def test_some_rows_of_an_earlier_unit(
+        self, col, deck, confirm, restored_elsewhere, place
+    ):
+        """These notes have the questions of its rows, so the others must not get them."""
+        rows, earlier = self.rows("q"), self.rows("earlier")
+        deck.sync(*rows)
+        col.set_deck(restored_elsewhere(*earlier), col.decks.id(place))
+
+        stats = deck.sync(*earlier[:4], *rows[4:], confirm_replacement=confirm)
+
+        assert confirm == [(self.DECK, 4, OTHER_NOTES)]
+        assert counts(stats) == {}
 
     def test_a_note_of_another_computer_goes_on(
         self, col, deck, confirm, made_elsewhere

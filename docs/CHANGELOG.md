@@ -126,8 +126,8 @@ first one. If you say no, nothing in the deck changes, and you can correct the s
 - Notes with some accented letters were updated in every sync, and cards in a filtered deck
   became inconsistent.
 - The numbers of notes and students in the summary included rows that are not synchronized.
-- A sync is faster now. In a test with 6000 notes, it took about 0.5 instead of 2 seconds if
-  nothing had changed, and about 2 instead of 5.5 seconds if all notes were new. The time of
+- A sync is faster now. In a test with 6000 notes, it took about 1.5 instead of 3 seconds if
+  nothing had changed, and about 3 instead of 7 seconds if all notes were new. The time of
   the download is the same as before, and not included.
 
 **Settings**
