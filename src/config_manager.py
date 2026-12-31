@@ -1,2392 +1,1122 @@
 """
 Configuration manager for the Sheets2Anki addon.
 
-This module implements a hierarchical configuration system that uses:
-- config.json: Addon default settings
-- meta.json: User settings and remote deck data (source of truth)
+``meta.json`` is the source of truth for user settings and connected decks. All access
+goes through ``get_meta`` / ``save_meta`` (see ``meta_store`` for the storage itself).
+Defaults live in ``DEFAULT_CONFIG`` and are merged in on every read, so a getter returns
+the same value whether or not the user ever opened the matching dialog.
 
-Features:
-- Loading and saving configurations
-- Migrating old configurations
-- User preference management
-- Remote deck control
+Writers must change only the fields they own on a freshly read ``meta``: writing back a
+copy read earlier undoes whatever other steps of a sync stored in the meantime.
 """
 
+import contextlib
 import copy
-import json
 import os
 import time
+from collections.abc import Container
+from collections.abc import Iterable
+from contextlib import AbstractContextManager
+from pathlib import Path
+from typing import Any
+
+from . import meta_store
+from . import naming
+from .ai_prompts import AI_ASK_PROMPTS
+from .ai_prompts import AI_CHECKER_PROMPTS
+from .ai_prompts import AI_HELP_PROMPTS
+from .ai_prompts import custom_prompt
+from .ai_prompts import default_prompt
+from .meta_store import MetaStoreError
 
 try:
-    from .compat import mw
-    from .styled_messages import StyledMessageBox
-    from .utils import add_debug_message
-    from .utils import get_spreadsheet_id_from_url
-except ImportError:
-    # For standalone tests
-    from compat import mw
-    from utils import add_debug_message
-    from utils import get_spreadsheet_id_from_url
+    from .debug import add_debug_message
+    from .sheet_url import extract_spreadsheet_id_from_url
+    from .sheet_url import get_spreadsheet_id_from_url
+    from .sheet_url import link_to
+except ImportError:  # pragma: no cover - direct import
+    from debug import add_debug_message
+    from sheet_url import extract_spreadsheet_id_from_url
+    from sheet_url import get_spreadsheet_id_from_url
+    from sheet_url import link_to
+
+DECK_OPTIONS_MODES = ("shared", "individual", "manual")
+ANKIWEB_SYNC_MODES = ("none", "sync")
+TIMER_POSITIONS = ("top_middle", "between_sections", "hidden")
+BACKUP_TYPES = ("simple", "complete")
+AI_SERVICES = ("gemini", "claude", "openai")
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "config": {
+        "debug": False,
+        "accumulate_logs": True,
+        # Downloads from Google Sheets
+        "max_sync_retries": 3,
+        "sync_timeout_seconds": 60,
+        "deck_options_mode": "shared",  # one of DECK_OPTIONS_MODES
+        "ankiweb_sync_mode": "none",  # one of ANKIWEB_SYNC_MODES
+        "timer_position": "between_sections",  # one of TIMER_POSITIONS
+        # Automatic backup before each sync
+        "auto_backup_enabled": True,
+        "auto_backup_directory": "",  # empty = Documents/Sheets2Anki/AutoBackups
+        "auto_backup_max_files": 50,
+        "auto_backup_type": "simple",  # one of BACKUP_TYPES
+        # AI Assistance (an empty prompt means "use the default for the language")
+        "ai_assistance_enabled": False,
+        "ai_assistance_service": "gemini",  # one of AI_SERVICES
+        "ai_assistance_model": "",
+        "ai_assistance_api_keys": {},  # one key per service
+        "ai_help_prompt": "",
+        "ai_ask_prompt": "",
+        "ai_checker_prompt": "",
+        "ai_assistance_mobile_enabled": False,  # embeds the API key in the cards
+        "ai_assistance_language": "en_us",
+        # Image processor
+        "image_processor_enabled": False,
+        "image_processor_imgbb_key": "",
+        "image_processor_webapp_url": "",
+    },
+    "students": {
+        "available_students": [],
+        "enabled_students": [],
+        # Off by default: turning it on lets a sync delete notes.
+        "auto_remove_disabled_students": False,
+        "sync_missing_students_notes": True,
+        # {student: {"first_sync": ts, "last_sync": ts, "total_syncs": n}}
+        "sync_history": {},
+    },
+    "decks": {},
+    # Decks disconnected without deleting their notes, by tab (see ``tab_key``). Connecting
+    # the tab again continues with the same local deck and note types.
+    "disconnected_decks": {},
+    # {purpose: [ids]} of the options groups the add-on created (see ``options_groups``).
+    # Each profile of Anki has its own.
+    "options_groups": {},
+}
+
+DEFAULT_META = DEFAULT_CONFIG
+
+# What is kept of a disconnected deck, in case the spreadsheet is connected again
+_REMEMBERED = (
+    "local_deck_id",
+    "local_deck_name",
+    "other_deck_ids",
+    "sheet_gid",
+    "remote_deck_url",
+    "remote_deck_name",
+    "note_types",
+    "unclear_notes",
+    "deletion_declined",
+)
+
+# ``unclear_notes`` has the ids of note types as keys. This one is for notes a restored
+# backup brought back that are from another spreadsheet, whatever their note types are.
+ANY_NOTE_TYPE = "0"
+
+# Settings that are one of several values
+_CHOICES: dict[str, tuple[str, ...]] = {
+    "deck_options_mode": DECK_OPTIONS_MODES,
+    "ankiweb_sync_mode": ANKIWEB_SYNC_MODES,
+    "timer_position": TIMER_POSITIONS,
+    "auto_backup_type": BACKUP_TYPES,
+    "ai_assistance_service": AI_SERVICES,
+}
+
+# Settings that give access to the user's accounts. They stay in meta.json: backups leave
+# them out.
+SECRET_SETTINGS = ("ai_assistance_api_keys", "image_processor_imgbb_key")
+
+# The largest number Anki accepts as an id
+_MAX_ID = 2**63 - 1
 
 
-def add_debug_msg(message, category="CONFIG"):
+def add_debug_msg(message: str, category: str = "CONFIG") -> None:
     """Local helper for debug messages."""
     add_debug_message(message, category)
 
 
 # =============================================================================
-# UTILITY FUNCTIONS FOR SPREADSHEET ID
+# META ACCESS
 # =============================================================================
 
 
-def get_deck_id(url):
-    """
-    Gets the spreadsheet ID to identify a deck.
-
-    Args:
-        url (str): Remote deck edit URL
-
-    Returns:
-        str: Google Sheets spreadsheet ID
-
-    Raises:
-        ValueError: If the URL is not a valid edit URL
-    """
+def get_deck_id(url: str) -> str:
+    """Returns the spreadsheet id, which keys a deck in ``meta["decks"]``."""
     return get_spreadsheet_id_from_url(url)
 
 
-# =============================================================================
-# CONFIGURATION CONSTANTS
-# =============================================================================
-
-DEFAULT_CONFIG = {
-    "config": {
-        "debug": False,
-        "auto_sync_on_startup": False,
-        "max_sync_retries": 3,
-        "sync_timeout_seconds": 60,
-        "deck_options_mode": "individual",  # "shared", "individual", "manual"
-        "ankiweb_sync_mode": "sync",  # "none", "sync"
-        # Automatic backup settings
-        "auto_backup_enabled": True,  # enable automatic configuration backup
-        "auto_backup_directory": "",  # directory to save automatic backups (empty = use default)
-        "auto_backup_max_files": 50,  # maximum backup files to keep
-        "auto_backup_type": "simple",  # "simple" or "full"
-        "accumulate_logs": True,  # whether to keep logs between sessions
-        # AI Assistance settings
-        "ai_assistance_enabled": False,  # whether AI assistance is enabled
-        "ai_assistance_service": "gemini",  # gemini, claude, openai
-        "ai_assistance_model": "",  # specific model ID
-        "ai_assistance_api_key": "",  # user's API key
-        "ai_help_prompt": "",  # custom prompt for AI Help (empty = use default for language)
-        "ai_ask_prompt": "",  # custom prompt for AI Ask (empty = use default for language)
-        "ai_checker_prompt": "",  # custom prompt for AI Checker (empty = use default for language)
-        "ai_assistance_mobile_enabled": False,  # whether to embed key in cards for mobile
-        "ai_assistance_language": "en_us",  # default language
-        # Image processor settings
-        "image_processor_enabled": False,  # enable automatic image processing
-        "image_processor_imgbb_key": "",  # ImgBB API key for image hosting
-        "image_processor_webapp_url": "",  # Google Apps Script Web App URL
-        "image_processor_auto_process": True,  # process images automatically during sync
-    },
-    "students": {
-        "available_students": [],
-        "enabled_students": [],
-        "auto_remove_disabled_students": True,
-        "sync_missing_students_notes": True,
-        # Persistent history of students who have already been synchronized
-        "sync_history": {},  # format: "student_name": {"first_sync": timestamp, "last_sync": timestamp, "total_syncs": count}
-    },
-    "decks": {},
-}
-
-DEFAULT_META = copy.deepcopy(DEFAULT_CONFIG)
-
-# =============================================================================
-# MAIN FUNCTIONS
-# =============================================================================
-
-
-def get_config():
+def tab_key(deck_key: str, gid: str | None) -> str:
     """
-    Loads default configuration from config.json.
+    Returns the key of a tab in ``meta["disconnected_decks"]``.
 
-    Returns:
-        dict: Addon default configuration
-    """
-    config_path = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "config.json"
-    )
-
-    try:
-        if os.path.exists(config_path):
-            with open(config_path, encoding="utf-8") as f:
-                config = json.load(f)
-
-            # Merge with defaults to ensure compatibility
-            merged_config = copy.deepcopy(DEFAULT_CONFIG)
-            merged_config.update(config)
-            return merged_config
-        else:
-            return copy.deepcopy(DEFAULT_CONFIG)
-    except Exception as e:
-        if mw:
-            StyledMessageBox.warning(
-                mw,
-                "Config Load Error",
-                f"Error loading config.json: {str(e)}",
-                detailed_text="Using default configuration.",
-            )
-        return copy.deepcopy(DEFAULT_CONFIG)
-
-
-def get_meta():
-    """
-    Loads user metadata from meta.json (source of truth).
-    If meta.json doesn't exist, allows initialization from config.json.
-
-    Returns:
-        dict: User metadata including preferences and remote decks
-    """
-    try:
-        import json
-        import os
-
-        # Paths
-        addon_path = os.path.dirname(os.path.dirname(__file__))
-        meta_path = os.path.join(addon_path, "meta.json")
-        config_path = os.path.join(addon_path, "config.json")
-
-        # 1. Try to load meta.json (User settings)
-        if os.path.exists(meta_path):
-            with open(meta_path, encoding="utf-8") as f:
-                meta = json.load(f)
-
-        # 2. If meta.json doesn't exist, try config.json (Defaults)
-        elif os.path.exists(config_path):
-            with open(config_path, encoding="utf-8") as f:
-                meta = json.load(f)
-
-        # 3. Fallback to hardcoded defaults
-        else:
-            meta = copy.deepcopy(DEFAULT_META)
-
-        # Ensure proper structure
-        meta = _ensure_meta_structure(meta)
-
-        return meta
-    except Exception as e:
-        if mw:
-            StyledMessageBox.warning(
-                mw,
-                "Meta Load Error",
-                f"Error loading meta.json: {str(e)}",
-                detailed_text="Using default configuration.",
-            )
-        return copy.deepcopy(DEFAULT_META)
-
-
-def save_meta(meta):
-    """
-    Saves user metadata to meta.json.
+    Only one tab of a spreadsheet can be connected, but each that ever was has a deck of its
+    own. A link that names no tab leads to the first one, and does not tell which one that
+    is. So this counts as another tab.
 
     Args:
-        meta (dict): Metadata to save
+        deck_key: The key of any deck of the spreadsheet, connected or not.
     """
-    try:
-        import json
-        import os
-
-        # Save directly to meta.json file
-        addon_path = os.path.dirname(os.path.dirname(__file__))
-        meta_path = os.path.join(addon_path, "meta.json")
-
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=4, ensure_ascii=False)
-    except Exception as e:
-        if mw:
-            StyledMessageBox.warning(
-                mw, "Meta Save Error", f"Error saving meta.json: {str(e)}"
-            )
+    return f"{spreadsheet_of(deck_key)}#{gid or ''}"
 
 
-def get_remote_decks():
+def tab_of(deck_key: str, deck_info: dict[str, Any]) -> str:
+    """Returns the ``tab_key`` of a deck, connected or not."""
+    return tab_key(deck_key, deck_info.get("sheet_gid"))
+
+
+def tab_in_use(deck_key: str, deck_info: dict[str, Any]) -> str:
     """
-    Gets configured remote decks with hash-based structure.
-
-    Returns:
-        dict: Dictionary {hash_key: deck_info} where deck_info contains:
-            - local_deck_id: Deck ID in Anki
-            - local_deck_name: Deck name in Anki
-            - remote_deck_url: Remote deck URL
-            - remote_deck_name: Remote file name
-            - note_types: Dict {note_type_id: expected_name}
+    Returns the ``tab_key`` of the tab that a connected deck is synchronized with. If the
+    link here does not name it, the one on another computer may (see ``decks.choose_tab``).
     """
-    meta = get_meta()
-    return meta.get("decks", {})
+    return tab_key(deck_key, deck_info["sheet_gid"] or deck_info.get("followed_gid"))
 
 
-def save_remote_decks(remote_decks):
+def spreadsheet_of(deck_key: str) -> str:
+    """Returns the spreadsheet id of a deck, connected or not."""
+    return deck_key.partition("#")[0]
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _complete_section(stored: Any, defaults: dict[str, Any]) -> dict[str, Any]:
+    """Gives every setting that is missing, or that cannot be used, its default."""
+    section = _as_dict(stored)
+    for key, default in defaults.items():
+        value = section.get(key)
+        if type(value) is not type(default) or value not in _CHOICES.get(key, (value,)):
+            section[key] = copy.deepcopy(default)
+    return section
+
+
+def _is_id(value: Any) -> bool:
+    return type(value) is int and 0 < value <= _MAX_ID
+
+
+def _ids(stored: Any) -> list[int]:
+    return [value for value in stored if _is_id(value)] if type(stored) is list else []
+
+
+def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
     """
-    Saves remote decks to the configuration using hash-based structure.
+    Returns the usable entries of a dictionary of decks.
 
-    Args:
-        remote_decks (dict): Dictionary {hash_key: deck_info}
+    One that is damaged must not keep the other decks from being synchronized.
     """
-    # Debug: Log what is being saved
-    from .utils import add_debug_message
-
-    add_debug_message("=== SAVING DECK INFO TO META.JSON ===", "Config Manager")
-    for hash_key, deck_info in remote_decks.items():
-        local_deck_id = deck_info.get("local_deck_id", "N/A")
-        local_deck_name = deck_info.get("local_deck_name", "N/A")
-        add_debug_message(
-            f"Hash {hash_key}: local_deck_id={local_deck_id}, local_deck_name='{local_deck_name}'",
-            "Config Manager",
-        )
-
-    meta = get_meta()
-    meta["decks"] = remote_decks
-    save_meta(meta)
-
-    add_debug_message("✓ Deck info successfully saved to meta.json", "Config Manager")
-
-
-def add_remote_deck(url, deck_info):
-    """
-    Adds a remote deck to the configuration using hash as key.
-
-    Args:
-        url (str): Remote deck URL
-        deck_info (dict): Deck information in the new structure
-    """
-    # Generate hash for the spreadsheet ID
-    spreadsheet_id = get_deck_id(url)
-
-    remote_decks = get_remote_decks()
-    remote_decks[spreadsheet_id] = deck_info
-    save_remote_decks(remote_decks)
-
-
-def create_deck_info(
-    url, local_deck_id, local_deck_name, remote_deck_name=None, **additional_info
-):
-    """
-    Creates a deck info dictionary with the new structure.
-
-    Args:
-        url (str): Remote deck URL
-        local_deck_id (int): Deck ID in Anki
-        local_deck_name (str): Deck name in Anki
-        remote_deck_name (str, optional): Remote file name
-        **additional_info: Additional fields
-
-    Returns:
-        dict: Full deck structure
-    """
-    # Resolve remote_deck_name conflicts using DeckNameManager
-    import time
-
-    from .deck_manager import DeckNameManager
-
-    resolved_remote_name = DeckNameManager.resolve_remote_name_conflict(
-        url, remote_deck_name or ""
-    )
-
-    # Determine options group name based on current mode
-    deck_options_mode = get_deck_options_mode()
-    if deck_options_mode == "individual":
-        options_group_name = f"Sheets2Anki - {resolved_remote_name}"
-    elif deck_options_mode == "shared":
-        options_group_name = "Sheets2Anki - Default Options"
-    else:  # manual
-        options_group_name = None
-
-    # Ensure created_at always exists
-    current_timestamp = int(time.time())
-    created_at = additional_info.pop("created_at", current_timestamp)
-
-    deck_info = {
-        "remote_deck_url": url,
-        "local_deck_id": local_deck_id,
-        "local_deck_name": local_deck_name,
-        "remote_deck_name": resolved_remote_name,
-        "note_types": {},
-        "is_test_deck": False,
-        "is_sync": True,
-        "local_deck_configurations_package_name": options_group_name,
-        "created_at": created_at,
-        "last_sync": None,  # null = never synchronized (NEW)
-        "first_sync": None,  # First synchronization timestamp
-        "sync_count": 0,  # Synchronization counter
-    }
-
-    # Add extra fields if provided
-    deck_info.update(additional_info)
-
-    return deck_info
-
-
-def add_remote_deck_simple(
-    url, local_deck_id, local_deck_name, remote_deck_name=None, **additional_info
-):
-    """
-    Simplified version to add remote deck with clean structure.
-
-    Args:
-        url (str): Remote deck URL
-        local_deck_id (int): Deck ID in Anki
-        local_deck_name (str): Deck name in Anki
-        remote_deck_name (str, optional): Remote file name
-        **additional_info: Additional fields
-    """
-    deck_info = create_deck_info(
-        url, local_deck_id, local_deck_name, remote_deck_name, **additional_info
-    )
-    add_remote_deck(url, deck_info)
-
-
-def update_deck_sync_status(deck_url, success=True):
-    """
-    Updates synchronization fields for a deck after a sync.
-
-    Args:
-        deck_url (str): Synchronized deck URL
-        success (bool): Whether the sync was successful
-
-    Returns:
-        bool: True if deck was new (never synchronized), False otherwise
-    """
-    import time
-
-    meta = get_meta()
-    decks = meta.get("decks", {})
-
-    # Find deck by URL
-    deck_hash = None
-    deck_info = None
-
-    for hash_key, info in decks.items():
-        if info.get("remote_deck_url") == deck_url:
-            deck_hash = hash_key
-            deck_info = info
-            break
-
-    if not deck_info:
-        add_debug_msg(f"[SYNC_STATUS] Deck not found for URL: {deck_url}")
-        return False
-
-    # Check if it's a new deck (never synchronized)
-    was_new_deck = deck_info.get("last_sync") is None
-
-    if success:
-        current_timestamp = int(time.time())
-
-        # If it's the first successful sync, set first_sync
-        if deck_info.get("first_sync") is None:
-            deck_info["first_sync"] = current_timestamp
-
-        # Update last_sync
-        deck_info["last_sync"] = current_timestamp
-
-        # Increment counter
-        deck_info["sync_count"] = deck_info.get("sync_count", 0) + 1
-
-        # Save changes
-        save_meta(meta)
-
-        add_debug_msg(f"[SYNC_STATUS] Deck {deck_hash} synced (new: {was_new_deck})")
-
-    return was_new_deck
-
-
-def get_deck_local_name(url):
-    """
-    Gets the local name of a deck from its URL.
-
-    Args:
-        url (str): Deck URL
-
-    Returns:
-        str: Local deck name or None if not found
-    """
-    # Generate spreadsheet ID
-    spreadsheet_id = get_deck_id(url)
-
-    remote_decks = get_remote_decks()
-    deck_info = remote_decks.get(spreadsheet_id, {})
-
-    return deck_info.get("local_deck_name")
-
-
-def get_deck_remote_name(url):
-    """
-    Gets the remote name of a deck from its URL.
-
-    Args:
-        url (str): Deck URL
-
-    Returns:
-        str: Remote deck name or None if not found
-    """
-    # Generate hash for the spreadsheet ID
-    spreadsheet_id = get_deck_id(url)
-
-    remote_decks = get_remote_decks()
-    deck_info = remote_decks.get(spreadsheet_id, {})
-
-    # If it exists in the new structure, use it
-    if "remote_deck_name" in deck_info:
-        return deck_info["remote_deck_name"]
-
-    # Fallback: extract from URL if it doesn't exist
-    if url:
-        # If prefix changed, re-extract from URL to keep consistency
-        from .deck_manager import DeckNameManager
-
-        return DeckNameManager.extract_remote_name_from_url(url)
-
-    return None
-
-
-def remove_remote_deck(url):
-    """
-    Removes a remote deck from the configuration.
-
-    Args:
-        url (str): Remote deck URL to be removed
-    """
-    # Generate hash for the spreadsheet ID
-    spreadsheet_id = get_deck_id(url)
-
-    remote_decks = get_remote_decks()
-    if spreadsheet_id in remote_decks:
-        del remote_decks[spreadsheet_id]
-        save_remote_decks(remote_decks)
-
-
-def disconnect_deck(url):
-    """
-    Completely removes a remote deck from the system.
-    This action is irreversible - the deck can only be reconnected if it's re-registered.
-
-    Args:
-        url (str): Deck URL to be disconnected
-    """
-    # Generate hash for the spreadsheet ID
-    spreadsheet_id = get_deck_id(url)
-
-    meta = get_meta()
-    remote_decks = meta.get("decks", {})
-
-    # Completely remove deck from remote decks list
-    if spreadsheet_id in remote_decks:
-        del remote_decks[spreadsheet_id]
-        meta["decks"] = remote_decks  # type: ignore
-        save_meta(meta)
-
-
-def is_deck_disconnected(url):
-    """
-    Checks if a deck is disconnected (no longer in the configuration).
-
-    Args:
-        url (str): Deck URL
-
-    Returns:
-        bool: True if disconnected (doesn't exist), False if it exists
-    """
-    # Generate hash for the spreadsheet ID
-    spreadsheet_id = get_deck_id(url)
-
-    remote_decks = get_remote_decks()
-    return spreadsheet_id not in remote_decks
-
-
-def get_active_decks():
-    """
-    Gets all active remote decks.
-    In the new logic, all decks in 'decks' are considered active.
-
-    Returns:
-        dict: Dictionary with URLs as keys and deck data as values
-    """
-    meta = get_meta()
-    return meta.get("decks", {})
-
-
-# =============================================================================
-# HELPER FUNCTIONS
-# =============================================================================
-
-
-def verify_and_update_deck_info(url, local_deck_id, local_deck_name, silent=False):
-    """
-    Verifies and updates deck info in the configuration using the new structure.
-
-    This function ensures that:
-    1. local_deck_id is updated in the configuration
-    2. local_deck_name is updated in the configuration
-    3. remote_deck_name is synchronized with current URL
-    4. Information matches Anki's current state
-
-    Args:
-        url (str): Remote deck URL
-        local_deck_id (int): Current deck ID in Anki
-        local_deck_name (str): Current local deck name in Anki
-        silent (bool): If True, doesn't show notifications
-
-    Returns:
-        bool: True if there were updates, False otherwise
-    """
-    # Generate hash for the spreadsheet ID
-    spreadsheet_id = get_deck_id(url)
-
-    remote_decks = get_remote_decks()
-
-    # Check if deck exists in the configuration
-    if spreadsheet_id not in remote_decks:
-        return False
-
-    deck_info = remote_decks[spreadsheet_id]
-    updated = False
-
-    # Check if local_deck_id needs update
-    current_local_deck_id = deck_info.get("local_deck_id")
-    if current_local_deck_id != local_deck_id:
-        deck_info["local_deck_id"] = local_deck_id
-        updated = True
-    # Check if local_deck_name needs update
-    current_local_deck_name = deck_info.get("local_deck_name")
-    if current_local_deck_name != local_deck_name:
-        deck_info["local_deck_name"] = local_deck_name
-        updated = True
-
-    # Check if remote_deck_name needs update using DeckNameManager
-    from .deck_manager import DeckNameManager
-
-    current_remote_name = DeckNameManager.extract_remote_name_from_url(url)
-    stored_remote_name = deck_info.get("remote_deck_name")
-    if stored_remote_name != current_remote_name:
-        resolved_remote_name = DeckNameManager.resolve_remote_name_conflict(
-            url, current_remote_name
-        )
-        deck_info["remote_deck_name"] = resolved_remote_name
-
-        # Also update local_deck_configurations_package_name for consistency
-        deck_options_mode = get_deck_options_mode()
-        if deck_options_mode == "individual":
-            new_package_name = f"Sheets2Anki - {resolved_remote_name}"
-            deck_info["local_deck_configurations_package_name"] = new_package_name
-            add_debug_msg(f"[Sheets2Anki] Package name updated to '{new_package_name}'")
-        elif deck_options_mode == "shared":
-            deck_info["local_deck_configurations_package_name"] = (
-                "Sheets2Anki - Default Options"
-            )
-        else:  # manual
-            deck_info["local_deck_configurations_package_name"] = None
-
-        updated = True
-        if not silent:
-            add_debug_msg(
-                f"[Sheets2Anki] Remote deck name updated from '{stored_remote_name}' to '{resolved_remote_name}'"
-            )
-
-    # Save changes if there were updates
-    if updated:
-        save_remote_decks(remote_decks)
-        return True
-
-    return False
-
-
-def detect_deck_name_changes(skip_deleted=False):
-    """
-    Detects changes in local deck names and updates the configuration.
-
-    This function checks all configured remote decks and updates
-    their information if the deck name was changed in Anki.
-
-    Args:
-        skip_deleted: If True, doesn't update names of deleted decks
-
-    Returns:
-        list: List of hash keys for the updated decks
-    """
-    from .compat import mw
-
-    remote_decks = get_remote_decks()
-    updated_hashes = []
-
-    for url_hash, deck_info in remote_decks.items():
-        local_deck_id = deck_info.get("local_deck_id")
-        if not local_deck_id:
-            continue
-
-        # Get current deck from Anki
-        if not mw.col or not mw.col.decks:
-            continue  # Collection or decks not available
-
-        deck = mw.col.decks.get(local_deck_id)
-
-        # If deck was deleted and skip_deleted=True, skip
-        if not deck and skip_deleted:
-            continue
-
-        # If deck exists, update name
-        if deck:
-            current_name = deck.get("name", "")
-            saved_name = deck_info.get("local_deck_name", "")
-
-            # Check if name changed
-            if current_name and current_name != saved_name:
-                # Update name in configuration
-                deck_info["local_deck_name"] = current_name
-                updated_hashes.append(url_hash)
-
-    # Save changes if there were updates
-    if updated_hashes:
-        save_remote_decks(remote_decks)
-
-    return updated_hashes
-
-
-def get_sync_selection():
-    """
-    Gets persistent selection of decks for synchronization.
-
-    Returns:
-        dict: Dictionary with URLs as keys and bool as values
-    """
-    remote_decks = get_remote_decks()
-    selection = {}
-
-    for url, deck_info in remote_decks.items():
-        # Use is_sync attribute from deck data, default True if doesn't exist
-        selection[url] = deck_info.get("is_sync", True)
-
-    return selection
-
-
-def save_sync_selection(selection):
-    """
-    Saves the persistent deck selection for synchronization.
-
-    Args:
-        selection (dict): Dictionary with URLs as keys and bool as values
-    """
-    remote_decks = get_remote_decks()
-
-    # Update is_sync attribute in each deck
-    for url, is_selected in selection.items():
-        if url in remote_decks:
-            remote_decks[url]["is_sync"] = is_selected
-
-    save_remote_decks(remote_decks)
-
-
-def update_sync_selection(url, selected):
-    """
-    Updates selection for a specific deck.
-
-    Args:
-        url (str): Deck URL
-        selected (bool): Whether the deck is selected
-    """
-    remote_decks = get_remote_decks()
-
-    if url in remote_decks:
-        remote_decks[url]["is_sync"] = selected
-        save_remote_decks(remote_decks)
-
-
-def clear_sync_selection():
-    """
-    Clears all persistent selection (sets all as unselected).
-    """
-    remote_decks = get_remote_decks()
-
-    for url in remote_decks:
-        remote_decks[url]["is_sync"] = False
-
-    save_remote_decks(remote_decks)
-
-
-def set_all_sync_selection(selected=True):
-    """
-    Sets all decks as selected or unselected.
-
-    Args:
-        selected (bool): True to select all, False to unselect all
-    """
-    remote_decks = get_remote_decks()
-
-    for url in remote_decks:
-        remote_decks[url]["is_sync"] = selected
-
-    save_remote_decks(remote_decks)
-
-
-def _ensure_meta_structure(meta):
-    """
-    Ensures that meta.json structure is correct.
-
-    Args:
-        meta (dict): Metadata to be checked
-
-    Returns:
-        dict: Metadata with corrected structure
-    """
-    # Ensure main keys
-    if "decks" not in meta:
-        meta["decks"] = {}
-
-    # Migrate remote_decks data to decks if necessary
-    if "remote_decks" in meta and meta["remote_decks"] and not meta.get("decks"):
-        meta["decks"] = meta["remote_decks"]
-
-    # Remove unnecessary old keys
-    if "remote_decks" in meta:
-        del meta["remote_decks"]
-    if "user_preferencies" in meta:
-        del meta["user_preferencies"]
-
-    # Ensure all decks have is_sync attribute
-    for url, deck_info in meta["decks"].items():
-        if "is_sync" not in deck_info:
-            deck_info["is_sync"] = True  # Default: selected for synchronization
-
-    # Ensure students structure
-    if "students" not in meta:
-        meta["students"] = {
-            "enabled_students": [],
-            "student_sync_enabled": False,
+    entries = {k: v for k, v in _as_dict(stored).items() if isinstance(v, dict)}
+    for deck_info in entries.values():
+        deck_info["note_types"] = {
+            note_type_id: str(name)
+            for note_type_id, name in _as_dict(deck_info.get("note_types")).items()
+            if note_type_id.isdecimal() and _is_id(int(note_type_id))
         }
+        is_old = "other_deck_ids" not in deck_info
+        # Version 3.0.3 sometimes lost ``last_sync``, but only a synchronization gave a deck
+        # its note types.
+        is_new = deck_info.get("last_sync", 0) is None and not deck_info["note_types"]
+        if is_old and is_new:
+            # That version connected it to the deck with its title. That deck may have the
+            # notes of another spreadsheet, so the next synchronization looks for the right
+            # one.
+            deck_info["local_deck_id"] = None
+        deck_info["unclear_notes"] = {
+            note_type_id: _ids(note_ids)
+            for note_type_id, note_ids in _as_dict(
+                deck_info.get("unclear_notes")
+            ).items()
+            if note_type_id in deck_info["note_types"] or note_type_id == ANY_NOTE_TYPE
+        }
+        if not _is_id(deck_info.get("local_deck_id")):
+            deck_info["local_deck_id"] = None
+        for name in ("note_types_checked", "deletion_declined"):
+            deck_info[name] = deck_info.get(name) is True
+        deck_info["other_deck_ids"] = _ids(deck_info.get("other_deck_ids"))
+        for name in ("sheet_gid", "followed_gid"):
+            gid = str(deck_info.get(name))
+            deck_info[name] = gid if gid.isdecimal() else None
+        if type(deck_info.get("sync_count", 0)) is not int:
+            deck_info["sync_count"] = 0
+        for name in ("remote_deck_name", "local_deck_name", "remote_deck_url"):
+            deck_info[name] = str(deck_info.get(name) or "")
+    return entries
 
+
+def _complete_decks(stored: Any) -> dict[str, dict[str, Any]]:
+    """Returns the connected decks, each under the id of its spreadsheet."""
+    decks: dict[str, dict[str, Any]] = {}
+    for stored_key, deck_info in _deck_entries(stored).items():
+        url = deck_info["remote_deck_url"]
+        # Old versions had keys that say nothing about the spreadsheet.
+        key = extract_spreadsheet_id_from_url(url)
+        if key is None:
+            key, url = stored_key, link_to(stored_key)
+        if key != stored_key and key in decks:
+            continue
+        name = deck_info["remote_deck_name"] or key
+        local_name = deck_info["local_deck_name"] or naming.local_deck_name(name)
+        deck_info["remote_deck_url"] = url
+        deck_info["remote_deck_name"] = name
+        deck_info["local_deck_name"] = local_name
+        deck_info.setdefault("is_sync", True)
+        decks[key] = deck_info
+    return decks
+
+
+def _complete_disconnected_decks(stored: Any) -> dict[str, dict[str, Any]]:
+    """Returns what is remembered of disconnected decks, each under the key of its tab."""
+    entries = _deck_entries(stored)
+    return {tab_of(key, deck_info): deck_info for key, deck_info in entries.items()}
+
+
+def _complete_students(stored: Any) -> dict[str, Any]:
+    students = _complete_section(stored, DEFAULT_CONFIG["students"])
+    for key in ("available_students", "enabled_students"):
+        students[key] = [name for name in students[key] if isinstance(name, str)]
+    students["sync_history"] = {
+        name: {k: v for k, v in _as_dict(entry).items() if type(v) is int}
+        for name, entry in students["sync_history"].items()
+    }
+    students.pop("student_sync_enabled", None)
+    return students
+
+
+def _complete_config(stored: Any) -> dict[str, Any]:
+    config = _complete_section(stored, DEFAULT_CONFIG["config"])
+    keys = {
+        service: key
+        for service, key in config["ai_assistance_api_keys"].items()
+        if key and isinstance(key, str)
+    }
+    # Older versions had a single key, which belongs to the service selected then. It
+    # must never go to another service. If there are others, too, the user went back to
+    # such a version for a while, and this one is newer.
+    if single_key := config.pop("ai_assistance_api_key", None):
+        keys[config["ai_assistance_service"]] = str(single_key)
+    config["ai_assistance_api_keys"] = keys
+    # The same setting had this name once. Nothing has read it since.
+    config.pop("ai_help_api_key", None)
+    # A second switch, without which the first one had no effect
+    if config.pop("image_processor_auto_process", True) is False:
+        config["image_processor_enabled"] = False
+    return config
+
+
+def _complete_options_groups(stored: Any) -> dict[str, list[int]]:
+    # 1 is the group Anki itself comes with.
+    groups = {
+        name: [group_id for group_id in _ids(ids) if group_id != 1]
+        for name, ids in _as_dict(stored).items()
+    }
+    return {name: ids for name, ids in groups.items() if ids}
+
+
+def complete_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    """
+    Converts what older versions stored, and fills in defaults.
+
+    Changes ``meta`` itself, and returns it.
+    """
+    legacy_decks = meta.pop("remote_decks", None)
+    meta.pop("user_preferencies", None)
+    meta["decks"] = _complete_decks(meta.get("decks") or legacy_decks)
+    disconnected = _complete_disconnected_decks(meta.get("disconnected_decks"))
+    for deck_key, deck_info in meta["decks"].items():
+        disconnected.pop(tab_of(deck_key, deck_info), None)
+    meta["disconnected_decks"] = disconnected
+    meta["students"] = _complete_students(meta.get("students"))
+    meta["config"] = _complete_config(meta.get("config"))
+    meta["options_groups"] = _complete_options_groups(meta.get("options_groups"))
     return meta
 
 
-# =============================================================================
-# GLOBAL STUDENT MANAGEMENT FUNCTIONS
-# =============================================================================
-
-
-def get_global_student_config():
+def check_meta() -> None:
     """
-    Gets global student configuration.
+    Makes sure that ``meta.json`` is not damaged, before Anki writes to it.
+
+    If it is damaged beyond repair, every function that needs it says so.
+    """
+    with contextlib.suppress(MetaStoreError):
+        meta_store.check()
+
+
+def get_meta() -> dict[str, Any]:
+    """
+    Loads user settings and connected decks, with defaults filled in.
+
+    Raises:
+        MetaStoreError: ``meta.json`` is damaged beyond automatic recovery. Defaults are
+            deliberately not returned: acting on them would treat every connected deck
+            as gone.
+    """
+    return complete_meta(meta_store.load() or {})
+
+
+def save_meta(meta: dict[str, Any]) -> None:
+    """
+    Saves ``meta.json``.
+
+    Raises:
+        MetaStoreError: Nothing was written.
+    """
+    meta_store.save(meta)
+
+
+def get_meta_or_defaults() -> dict[str, Any]:
+    """
+    Like ``get_meta``, but returns the defaults when ``meta.json`` is damaged.
+
+    Only for finding and restoring a backup, which has to work in exactly that case.
+    """
+    try:
+        return get_meta()
+    except MetaStoreError as e:
+        add_debug_msg(f"Settings are not readable: {e}")
+        return complete_meta({})
+
+
+def undone_on_failure() -> AbstractContextManager[None]:
+    """Puts the settings back exactly as they were if the block raises."""
+    return meta_store.undone_on_failure()
+
+
+def restore_meta(complete: dict[str, Any]) -> None:
+    """
+    Replaces the add-on's own sections of ``meta.json``, the keys of ``DEFAULT_CONFIG``.
+
+    Anki keeps data of its own in the file, such as the installed version. That
+    describes this installation, so it stays.
+
+    Args:
+        complete: Data that went through ``complete_meta``.
+
+    Raises:
+        MetaStoreError: Nothing was written.
+    """
+    meta = get_meta_or_defaults()
+    meta.update({section: complete[section] for section in DEFAULT_CONFIG})
+    meta_store.save(meta, replace_damaged=True)
+
+
+def _setting(key: str) -> Any:
+    return get_meta()["config"][key]
+
+
+def update_settings(**values: Any) -> None:
+    """Writes settings to ``meta["config"]``, leaving everything else as it is."""
+    meta = get_meta()
+    meta["config"].update(values)
+    save_meta(meta)
+
+
+def _try_update_settings(values: dict[str, Any]) -> bool:
+    """Writes settings and reports failure as False, for dialogs that show it."""
+    try:
+        update_settings(**values)
+        return True
+    except MetaStoreError as e:
+        add_debug_msg(f"Error saving settings: {e}")
+        return False
+
+
+# =============================================================================
+# CONNECTED DECKS
+# =============================================================================
+
+
+def get_remote_decks() -> dict[str, dict[str, Any]]:
+    """Returns the connected decks as ``{spreadsheet_id: deck_info}``."""
+    decks: dict[str, dict[str, Any]] = get_meta()["decks"]
+    return decks
+
+
+def get_deck_info(url: str) -> dict[str, Any] | None:
+    """Returns the stored information of a deck, or None if it is not connected."""
+    return get_remote_decks().get(get_deck_id(url))
+
+
+def update_deck_info(deck_key: str, **fields: Any) -> bool:
+    """
+    Changes some fields of one connected deck, on freshly read data.
 
     Returns:
-        dict: Student configuration with keys:
-            - available_students: list of all known students
-            - enabled_students: list of enabled students
-            - student_sync_enabled: if student filter is active
-            - auto_remove_disabled_students: if disabled students' data should be removed
-            - sync_missing_students_notes: if notes without specific students should be synced
-            - sync_history: detailed synchronization history per student
+        False if the deck is not connected (any more).
     """
     meta = get_meta()
-    return meta.get(
-        "students",
-        {
-            "available_students": [],
-            "enabled_students": [],
-            "auto_remove_disabled_students": False,
-            "sync_missing_students_notes": False,
-        },
-    )
+    deck_info = meta["decks"].get(deck_key)
+    if deck_info is None:
+        return False
+    deck_info.update(fields)
+    save_meta(meta)
+    return True
+
+
+def set_local_deck(
+    deck_info: dict[str, Any], deck_id: int | None, deck_name: str
+) -> None:
+    """
+    Changes the local deck in what is known of a spreadsheet.
+
+    All profiles of Anki share these settings, but each has decks of its own. So the one
+    before is remembered: it is the local deck in the profile where it exists.
+    """
+    before = deck_info["local_deck_id"]
+    others = {before, *deck_info["other_deck_ids"]}
+    deck_info["other_deck_ids"] = sorted(others - {deck_id, None})
+    deck_info["local_deck_id"] = deck_id
+    deck_info["local_deck_name"] = deck_name
+    if deck_id != before:
+        deck_info["note_types_checked"] = False  # Each profile has some of its own.
+
+
+def link_local_deck(deck_key: str, deck_id: int, deck_name: str) -> None:
+    """
+    Stores which deck in Anki is the local deck of a spreadsheet, connected or not (see
+    ``known_decks`` for the key).
+
+    It cannot be the one of another spreadsheet any more: each of them would overwrite the
+    notes of the other.
+    """
+    meta = get_meta()
+    decks = known_decks(meta)
+    own = decks.pop(deck_key)
+    set_local_deck(own, deck_id, deck_name)
+    for deck_info in decks.values():
+        remove_local_decks(deck_info, {deck_id})
+    save_meta(meta)
+
+
+def remove_local_decks(deck_info: dict[str, Any], deck_ids: Container[int]) -> None:
+    """Forgets that some decks are the local deck of a spreadsheet."""
+    if deck_info["local_deck_id"] in deck_ids:
+        deck_info["local_deck_id"] = None
+    others = deck_info["other_deck_ids"]
+    deck_info["other_deck_ids"] = [i for i in others if i not in deck_ids]
+
+
+def local_deck_candidates(deck_info: dict[str, Any]) -> list[int]:
+    """
+    Returns the ids a local deck may have. The first one that exists in a collection is in
+    use there (see ``set_local_deck``).
+    """
+    ids = (deck_info["local_deck_id"], *reversed(deck_info["other_deck_ids"]))
+    return [deck_id for deck_id in ids if deck_id]
+
+
+def add_knowledge(deck_info: dict[str, Any], other: dict[str, Any]) -> None:
+    """
+    Adds the local decks and note types of another entry to those known of a spreadsheet.
+    What it has itself comes first.
+    """
+    ids = {*local_deck_candidates(deck_info), *local_deck_candidates(other)}
+    deck_info["other_deck_ids"] = sorted(ids - {deck_info["local_deck_id"]})
+    added = other["note_types"].keys() - deck_info["note_types"].keys()
+    for name in ("note_types", "unclear_notes"):
+        new = {i: value for i, value in other[name].items() if i in added}
+        deck_info[name] = {**deck_info[name], **new}
+    if added:
+        add_foreign_notes(deck_info, foreign_notes(other))
+
+
+def unclear_notes(deck_info: dict[str, Any]) -> set[int]:
+    """Returns the notes that may be from another spreadsheet, whatever the reason is."""
+    return {i for note_ids in deck_info["unclear_notes"].values() for i in note_ids}
+
+
+def foreign_notes(deck_info: dict[str, Any]) -> set[int]:
+    """Returns those that a restored backup brought back (see ``ANY_NOTE_TYPE``)."""
+    return {*deck_info["unclear_notes"].get(ANY_NOTE_TYPE, ())}
+
+
+def add_foreign_notes(deck_info: dict[str, Any], note_ids: Iterable[int]) -> None:
+    """Remembers more of the ``foreign_notes``."""
+    if notes := foreign_notes(deck_info).union(note_ids):
+        deck_info["unclear_notes"][ANY_NOTE_TYPE] = sorted(notes)
+
+
+def save_sync_selection(deck_keys: Iterable[str]) -> None:
+    """Remembers which connected decks the user selected for synchronization."""
+    selected = set(deck_keys)
+    meta = get_meta()
+    for deck_key, deck_info in meta["decks"].items():
+        deck_info["is_sync"] = deck_key in selected
+    save_meta(meta)
+
+
+def add_remote_deck(url: str, deck_info: dict[str, Any], before: str = "") -> None:
+    """
+    Connects a deck.
+
+    Args:
+        before: The key of the disconnected deck it continues, if that was another tab.
+            What is remembered of the same tab goes anyway (see ``complete_meta``).
+    """
+    meta = get_meta()
+    meta["decks"][get_deck_id(url)] = deck_info
+    meta["disconnected_decks"].pop(before, None)
+    save_meta(meta)
+
+
+def create_deck_info(
+    url: str,
+    local_deck_id: int | None,
+    local_deck_name: str,
+    remote_deck_name: str,
+    **additional_info: Any,
+) -> dict[str, Any]:
+    """Builds the entry stored in ``meta["decks"]`` for a new deck."""
+    deck_info: dict[str, Any] = {
+        "remote_deck_url": url,
+        # The tab that is synchronized although the link does not name it: the one on
+        # another computer does (see ``decks.choose_tab``)
+        "followed_gid": None,
+        "local_deck_id": local_deck_id,
+        "local_deck_name": local_deck_name,
+        "other_deck_ids": [],  # see ``set_local_deck``
+        "remote_deck_name": remote_deck_name,
+        "note_types": {},
+        # Notes with these note types that may come from another spreadsheet, by note type.
+        # One that is missing here was not examined yet (see ``note_sync``).
+        "unclear_notes": {},
+        # This version has synchronized the local deck, so nothing is left of what version
+        # 3.0.3 stored of note types (see ``decks.check_note_types``).
+        "note_types_checked": False,
+        # The user refused to delete notes that are not in the spreadsheet any more, or to
+        # replace their questions. So the next deletion needs their consent, too.
+        "deletion_declined": False,
+        "is_test_deck": False,
+        "is_sync": True,
+        "local_deck_configurations_package_name": naming.options_group_name(
+            get_deck_options_mode(), remote_deck_name
+        ),
+        "created_at": int(time.time()),
+        "last_sync": None,  # None = never synchronized
+        "first_sync": None,
+        "sync_count": 0,
+    }
+    deck_info.update(additional_info)
+    return deck_info
+
+
+def update_deck_sync_status(deck_url: str, success: bool = True) -> bool:
+    """
+    Records a finished synchronization.
+
+    Returns:
+        True if the deck had never been synchronized before.
+    """
+    meta = get_meta()
+    deck_info = meta["decks"].get(get_deck_id(deck_url))
+    if deck_info is None:
+        return False
+    was_new = deck_info.get("last_sync") is None
+    if success:
+        now = int(time.time())
+        if deck_info.get("first_sync") is None:
+            deck_info["first_sync"] = now
+        deck_info["last_sync"] = now
+        deck_info["sync_count"] = deck_info.get("sync_count", 0) + 1
+        save_meta(meta)
+    return was_new
+
+
+def get_deck_local_name(url: str) -> str | None:
+    """Returns the stored local deck name."""
+    return (get_deck_info(url) or {}).get("local_deck_name")
+
+
+def disconnect_deck(url: str) -> str:
+    """
+    Disconnects a deck. Local notes are not touched.
+
+    Which local deck and note types belong to the tab is remembered, so that connecting it
+    again does not start from zero.
+
+    Returns:
+        The key of the disconnected deck.
+    """
+    meta = get_meta()
+    deck_key = get_deck_id(url)
+    deck_info = meta["decks"].pop(deck_key, {})
+    tab = tab_of(deck_key, deck_info)
+    if deck_info:
+        meta["disconnected_decks"][tab] = what_is_remembered(deck_info)
+        save_meta(meta)
+    return tab
+
+
+def forget_deck(deck_key: str) -> None:
+    """Forgets a disconnected deck, for example because its notes were deleted."""
+    meta = get_meta()
+    meta["disconnected_decks"].pop(deck_key, None)
+    spreadsheet = spreadsheet_of(deck_key)
+    if spreadsheet not in map(spreadsheet_of, known_decks(meta)):
+        meta["options_groups"].pop(spreadsheet, None)
+    save_meta(meta)
+
+
+def what_is_remembered(deck_info: dict[str, Any]) -> dict[str, Any]:
+    """Returns what is kept of a deck when it is disconnected."""
+    return {name: deck_info.get(name) for name in _REMEMBERED}
+
+
+def get_disconnected_decks() -> dict[str, dict[str, Any]]:
+    """Returns what is remembered of disconnected decks, by tab (see ``tab_key``)."""
+    decks: dict[str, dict[str, Any]] = get_meta()["disconnected_decks"]
+    return decks
+
+
+def known_decks(meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """
+    Returns the decks of all spreadsheets in these settings: the connected ones by
+    spreadsheet id, the others by tab.
+    """
+    return {**meta["disconnected_decks"], **meta["decks"]}
+
+
+def get_known_decks() -> dict[str, dict[str, Any]]:
+    """Returns the decks of all spreadsheets, connected or not."""
+    return known_decks(get_meta())
+
+
+def keys_by_tab(meta: dict[str, Any]) -> dict[str, str]:
+    """
+    Returns the keys of ``known_decks`` by tab (see ``tab_key``), those of connected decks
+    last. The key of a connected deck does not tell which tab it is.
+    """
+    return {tab_of(key, info): key for key, info in known_decks(meta).items()}
+
+
+def decks_by_tab(meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Returns the decks of all spreadsheets like ``known_decks``, but all by tab."""
+    decks = known_decks(meta)
+    return {tab: decks[key] for tab, key in keys_by_tab(meta).items()}
+
+
+# =============================================================================
+# NOTE TYPE IDS
+# =============================================================================
+
+
+def register_note_types(
+    url: str,
+    note_types: dict[Any, str],
+    unclear_notes: dict[str, list[int]] | None = None,
+) -> None:
+    """
+    Adds or renames note types registered for a deck.
+
+    Args:
+        unclear_notes: The new value of this setting, which belongs to all its note types. By
+            default, it stays as it is.
+    """
+    meta = get_meta()
+    deck_info = meta["decks"].get(get_deck_id(url))
+    if deck_info is None:
+        return
+    deck_info["note_types"].update({str(i): name for i, name in note_types.items()})
+    if unclear_notes is not None:
+        deck_info["unclear_notes"] = unclear_notes
+    save_meta(meta)
+
+
+def unregister_note_types(
+    note_type_ids: Iterable[int], deck_key: str | None = None
+) -> None:
+    """
+    Forgets note types.
+
+    Args:
+        deck_key: The deck they do not belong to, connected or not. By default, they are
+            forgotten in every deck, because they were removed from Anki.
+    """
+    gone = {str(i) for i in note_type_ids}
+    meta = get_meta()
+    for key, deck_info in known_decks(meta).items():
+        for note_type_id in gone & deck_info["note_types"].keys():
+            if deck_key in (None, key):
+                del deck_info["note_types"][note_type_id]
+    save_meta(meta)
+
+
+# =============================================================================
+# STUDENTS
+# =============================================================================
+
+
+def get_global_student_config() -> dict[str, Any]:
+    """Returns the ``students`` section (see ``DEFAULT_CONFIG`` for its keys)."""
+    students: dict[str, Any] = get_meta()["students"]
+    return students
+
+
+def unique_names(names: Iterable[str]) -> list[str]:
+    """Returns each name once, in the Unicode form Anki and the spreadsheets use."""
+    return list(dict.fromkeys(naming.nfc(name) for name in names))
 
 
 def save_global_student_config(
-    enabled_students,
-    available_students=None,
-    auto_remove_disabled_students=None,
-    sync_missing_students_notes=None,
-):
-    """
-    Saves global student configuration.
-
-    Args:
-        enabled_students (list): List of students enabled for synchronization
-        available_students (list): List of all known students (optional)
-        auto_remove_disabled_students (bool): Whether to automatically remove disabled students' data (optional)
-        sync_missing_students_notes (bool): Whether to synchronize notes without specific students (optional)
-    """
-
+    enabled_students: list[str],
+    available_students: list[str] | None = None,
+    auto_remove_disabled_students: bool | None = None,
+    sync_missing_students_notes: bool | None = None,
+) -> None:
+    """Saves the student selection. Arguments left as None keep their stored value."""
     meta = get_meta()
-
-    # Get current configuration
-    current_config = meta.get("students", {})
-    current_available = current_config.get("available_students", [])
-
-    # Remove duplicates from student lists (case-sensitive)
-    final_enabled = list(dict.fromkeys(enabled_students)) if enabled_students else []
-
-    if available_students is not None:
-        final_available = list(dict.fromkeys(available_students))
-    else:
-        # If not provided, keep current list and add enabled ones
-        all_students = list(current_available) + final_enabled
-        final_available = list(dict.fromkeys(all_students))
-
-    # Determine value for auto_remove_disabled_students
+    students = meta["students"]
+    enabled = unique_names(enabled_students)
+    if available_students is None:
+        available_students = [*students["available_students"], *enabled]
+    students["enabled_students"] = enabled
+    students["available_students"] = unique_names(available_students)
     if auto_remove_disabled_students is not None:
-        final_auto_remove = bool(auto_remove_disabled_students)
-    else:
-        final_auto_remove = current_config.get("auto_remove_disabled_students", False)
-
-    # Determine value for sync_missing_students_notes
+        students["auto_remove_disabled_students"] = bool(auto_remove_disabled_students)
     if sync_missing_students_notes is not None:
-        final_sync_missing = bool(sync_missing_students_notes)
-    else:
-        final_sync_missing = current_config.get("sync_missing_students_notes", False)
-
-    # ⚠️ PRESERVE existing keys like sync_history
-    # Instead of overwriting the whole "students" section, update only necessary keys
-    if "students" not in meta:
-        meta["students"] = {}
-
-    meta["students"]["available_students"] = final_available
-    meta["students"]["enabled_students"] = final_enabled
-    meta["students"]["auto_remove_disabled_students"] = final_auto_remove
-    meta["students"]["sync_missing_students_notes"] = final_sync_missing
-
-    # sync_history and other keys are preserved automatically
-
+        students["sync_missing_students_notes"] = bool(sync_missing_students_notes)
     save_meta(meta)
 
 
-def get_enabled_students():
-    """
-    Gets the list of students enabled for synchronization.
-
-    Returns:
-        list: List of enabled student names
-    """
-    config = get_global_student_config()
-    return config.get("enabled_students", [])
+def get_enabled_students() -> list[str]:
+    """Returns the students whose notes are synchronized."""
+    return unique_names(get_global_student_config()["enabled_students"])
 
 
-def is_student_filter_active():
-    """
-    Checks if student filter is active based on enabled students list.
-
-    Returns:
-        bool: True if there are specific students selected (filter active), False otherwise
-    """
-    config = get_global_student_config()
-    enabled_students = config.get("enabled_students", [])
-    return len(enabled_students) > 0
+def is_auto_remove_disabled_students() -> bool:
+    """Checks whether a sync removes the notes of disabled students."""
+    return bool(get_global_student_config()["auto_remove_disabled_students"])
 
 
-def add_enabled_student(student_name):
-    """
-    Adds a student to the enabled list.
-
-    Args:
-        student_name (str): Student name to be added
-    """
-    config = get_global_student_config()
-    enabled = set(config.get("enabled_students", []))
-    enabled.add(student_name)
-    save_global_student_config(list(enabled), config.get("available_students", []))
+def is_sync_missing_students_notes() -> bool:
+    """Checks whether rows with an empty STUDENTS column are synchronized."""
+    return bool(get_global_student_config()["sync_missing_students_notes"])
 
 
-def remove_enabled_student(student_name):
-    """
-    Removes a student from the enabled list.
-
-    Args:
-        student_name (str): Student name to be removed
-    """
-    config = get_global_student_config()
-    enabled = set(config.get("enabled_students", []))
-    enabled.discard(student_name)
-    save_global_student_config(list(enabled), config.get("available_students", []))
-
-
-def is_auto_remove_disabled_students():
-    """
-    Checks if auto-removal of disabled students is enabled.
-
-    Returns:
-        bool: True if disabled students' data should be automatically removed
-    """
-    config = get_global_student_config()
-    return config.get("auto_remove_disabled_students", False)
-
-
-def set_auto_remove_disabled_students(enabled):
-    """
-    Enables or disables auto-removal of disabled students.
-
-    Args:
-        enabled (bool): Whether to automatically remove disabled students' data
-    """
-    config = get_global_student_config()
-    save_global_student_config(
-        config.get("enabled_students", []),
-        config.get("available_students", []),
-        enabled,
-        config.get("sync_missing_students_notes", False),
-    )
-
-
-def is_sync_missing_students_notes():
-    """
-    Checks if synchronization of notes without specific students is enabled.
-
-    Returns:
-        bool: True if notes with empty STUDENTS column should be synced for [MISSING STUDENT] deck
-    """
-    config = get_global_student_config()
-    return config.get("sync_missing_students_notes", False)
-
-
-def set_sync_missing_students_notes(enabled):
-    """
-    Enables or disables synchronization of notes without specific students.
-
-    Args:
-        enabled (bool): Whether to synchronize notes with empty STUDENTS column
-    """
-    config = get_global_student_config()
-    save_global_student_config(
-        config.get("enabled_students", []),
-        config.get("available_students", []),
-        config.get("auto_remove_disabled_students", False),
-        enabled,
-    )
-
-
-# =============================================================================
-# STUDENT SYNCHRONIZATION HISTORY MANAGEMENT (NEW)
-# =============================================================================
-
-
-def get_student_sync_history():
-    """
-    Gets full student synchronization history.
-
-    Returns:
-        dict: History in format {
-            "student_name": {
-                "first_sync": timestamp,
-                "last_sync": timestamp,
-                "total_syncs": count
-            }
-        }
-    """
+def update_student_sync_history(students_synced: set[str]) -> None:
+    """Records that these students were synchronized just now."""
+    if not students_synced:
+        return
     meta = get_meta()
-    return meta.get("students", {}).get("sync_history", {})
-
-
-def update_student_sync_history(students_synced):
-    """
-    Updates synchronization history for specified students.
-
-    This function should be called EVERY TIME a synchronization is completed
-    successfully, regardless of manual note type renames.
-
-    Args:
-        students_synced (set): Set of students that were synchronized
-    """
-    meta = get_meta()
-    current_time = int(time.time())
-
-    # Ensure structure
-    if "students" not in meta:
-        meta["students"] = {}
-    if "sync_history" not in meta["students"]:
-        meta["students"]["sync_history"] = {}
-
-    sync_history = meta["students"]["sync_history"]
-
+    history = meta["students"]["sync_history"]
+    now = int(time.time())
     for student in students_synced:
-        if student in sync_history:
-            # Student already exists in history - update
-            sync_history[student]["last_sync"] = current_time
-            sync_history[student]["total_syncs"] = (
-                sync_history[student].get("total_syncs", 0) + 1
-            )
-        else:
-            # New student - create entry
-            sync_history[student] = {
-                "first_sync": current_time,
-                "last_sync": current_time,
-                "total_syncs": 1,
-            }
-
-    # Save changes
+        entry = history.setdefault(student, {"first_sync": now, "total_syncs": 0})
+        entry["last_sync"] = now
+        entry["total_syncs"] = entry.get("total_syncs", 0) + 1
     save_meta(meta)
-    add_debug_msg(
-        f"📝 HISTORY: History updated for {len(students_synced)} students: {sorted(students_synced)}"
-    )
 
 
-def get_students_with_sync_history():
-    """
-    Returns set of all students who have ever been synchronized.
-
-    This is the definitive source of truth to know which students existed,
-    regardless of manual renames or other modifications.
-
-    Returns:
-        set: Set of students that have been synchronized
-    """
-    sync_history = get_student_sync_history()
-    historical_students = set(sync_history.keys())
-
-    try:
-        from .utils import add_debug_message
-
-        add_debug_message(
-            f"📚 HISTORY: Found {len(historical_students)} students in history: {sorted(historical_students)}",
-            "CLEANUP",
-        )
-    except Exception:
-        add_debug_msg(
-            f"📚 HISTORY: Found {len(historical_students)} students in history: {sorted(historical_students)}"
-        )
-
-    return historical_students
+def get_students_with_sync_history() -> set[str]:
+    """Returns every student that was ever synchronized and not cleaned up since."""
+    return set(unique_names(get_global_student_config()["sync_history"]))
 
 
-def remove_student_from_sync_history(student_name):
-    """
-    Removes a student from synchronization history.
-
-    Should be called ONLY after confirmation that the user wants
-    to permanently delete all student data.
-
-    Args:
-        student_name (str): Student name to be removed from history
-    """
+def remove_students_from_sync_history(students: set[str]) -> None:
+    """Forgets students after their data was removed."""
     meta = get_meta()
-    sync_history = meta.get("students", {}).get("sync_history", {})
-
-    if student_name in sync_history:
-        del sync_history[student_name]
-        save_meta(meta)
-        add_debug_msg(f"🗑️ HISTORY: Student '{student_name}' removed from sync history")
-    else:
-        add_debug_msg(f"ℹ️ HISTORY: Student '{student_name}' not found in history")
-
-
-def discover_all_students_from_remote_decks():
-    """
-    Discovers all unique students from all configured remote decks.
-
-    Returns:
-        list: List of student names found (normalized)
-    """
-    from .student_manager import discover_students_from_tsv_url
-
-    all_students = set()
-    remote_decks = get_remote_decks()
-
-    add_debug_msg("🔍 DEBUG: Starting student discovery...")
-    add_debug_msg(f"📋 DEBUG: Found {len(remote_decks)} remote decks for analysis")
-
-    for i, (hash_key, deck_info) in enumerate(remote_decks.items(), 1):
-        deck_name = deck_info.get("remote_deck_name", f"Deck {i}")
-        url = deck_info.get("remote_deck_url")
-
-        if not url:
-            add_debug_msg(f"   ⚠️ Deck {deck_name} has no URL configured, skipping...")
-            continue
-
-        add_debug_msg(f"🔍 DEBUG: Analyzing deck {i}/{len(remote_decks)}: {deck_name}")
-        add_debug_msg(f"🌐 DEBUG: URL: {url}")
-
-        try:
-            students = discover_students_from_tsv_url(url)
-            add_debug_msg(f"   ✓ Found {len(students)} students: {sorted(students)}")
-
-            # Add discovered students (case-sensitive)
-            for student in students:
-                if student and student.strip():
-                    all_students.add(student.strip())
-
-            add_debug_msg(f"   ✓ Added {len(students)} valid students")
-
-        except Exception as e:
-            # In case of error, continue with next deck
-            add_debug_msg(
-                f"   ❌ Error discovering students from deck {deck_name}: {e}"
-            )
-            continue
-
-    final_students = sorted(all_students)
-    add_debug_msg(
-        f"✅ DEBUG: Discovery completed. Total unique students: {len(final_students)}"
-    )
-    add_debug_msg(f"📝 DEBUG: Final list: {final_students}")
-
-    return final_students
-
-
-def update_available_students_from_discovery():
-    """
-    Updates available students list by discovering from all remote decks.
-
-    Returns:
-        tuple: (students_found, new_students_count)
-    """
-    add_debug_msg("🔄 DEBUG: Starting discovery update for available students...")
-
-    config = get_global_student_config()
-    current_available = set(config.get("available_students", []))
-    add_debug_msg(
-        f"📋 DEBUG: Current available students: {len(current_available)} - {sorted(current_available)}"
-    )
-
-    discovered_students = set(discover_all_students_from_remote_decks())
-    add_debug_msg(
-        f"🔍 DEBUG: Discovered students: {len(discovered_students)} - {sorted(discovered_students)}"
-    )
-
-    # Combine discovered students with existing ones (case-sensitive)
-    all_available = current_available.union(discovered_students)
-    final_available = sorted(list(all_available))
-
-    # Count new students
-    new_count = len(discovered_students - current_available)
-    add_debug_msg(f"✨ DEBUG: New students found: {new_count}")
-    if new_count > 0:
-        new_students = sorted(discovered_students - current_available)
-        add_debug_msg(f"📝 DEBUG: New students list: {new_students}")
-
-    add_debug_msg(
-        f"💾 DEBUG: Saving configuration with {len(final_available)} available students..."
-    )
-
-    # Update configuration keeping enabled students
-    save_global_student_config(config.get("enabled_students", []), final_available)
-
-    add_debug_msg("✅ DEBUG: Update completed successfully!")
-    return final_available, new_count
+    section = meta["students"]
+    section["sync_history"] = {
+        student: entry
+        for student, entry in section["sync_history"].items()
+        if naming.nfc(student) not in students
+    }
+    save_meta(meta)
 
 
 # =============================================================================
-# NOTE TYPE IDS MANAGEMENT
+# DECK OPTIONS
 # =============================================================================
 
 
-def add_note_type_id_to_deck(
-    deck_url, note_type_id, expected_name=None, debug_messages=None
-):
-    """
-    Adds a note type ID to deck using new hash-based structure.
-
-    Args:
-        deck_url (str): Remote deck URL
-        note_type_id (int): Note type ID
-        expected_name (str, optional): Expected name of the note type
-        debug_messages (list, optional): List to accumulate debug messages
-    """
-
-    def add_debug_msg(message, category="CONFIG"):
-        """Helper to add debug messages with timestamp."""
-        from datetime import datetime
-
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        formatted_msg = f"[{timestamp}] [{category}] {message}"
-        if debug_messages is not None:
-            debug_messages.append(formatted_msg)
-
-    try:
-        add_debug_msg("add_note_type_id_to_deck CALL:")
-        add_debug_msg(f"  - URL: {deck_url}")
-        add_debug_msg(f"  - ID: {note_type_id}")
-        add_debug_msg(f"  - Expected name: {expected_name}")
-
-        # Generate spreadsheet ID
-        spreadsheet_id = get_deck_id(deck_url)
-        add_debug_msg(f"  - Spreadsheet ID: {spreadsheet_id}")
-
-        meta = get_meta()
-        add_debug_msg(f"Meta loaded: {len(meta.get('decks', {}))} decks in config")
-
-        if spreadsheet_id not in meta["decks"]:
-            add_debug_msg(f"ERROR: Deck {spreadsheet_id} not found in configuration")
-            add_debug_msg("Available decks:")
-            for key in meta.get("decks", {}).keys():
-                add_debug_msg(f"  - {key}")
-            return
-
-        deck_info = meta["decks"][spreadsheet_id]
-        add_debug_msg(f"Deck info found: {list(deck_info.keys())}")
-
-        # Ensure note_types structure exists
-        if "note_types" not in deck_info:
-            deck_info["note_types"] = {}
-            add_debug_msg("Initializing empty note_types dictionary")
-
-        note_type_id_str = str(note_type_id)
-
-        # Add or update current note type
-        if note_type_id_str not in deck_info["note_types"]:
-            # Add new note type with expected name
-            deck_info["note_types"][note_type_id_str] = (
-                expected_name or f"Note Type {note_type_id}"
-            )
-            add_debug_msg(f"Note type ID {note_type_id} added to dictionary")
-        else:
-            # Update expected name if provided and different
-            current_name = deck_info["note_types"][note_type_id_str]
-            if expected_name and current_name != expected_name:
-                old_name = current_name
-                deck_info["note_types"][note_type_id_str] = expected_name
-                add_debug_msg(
-                    f"Note type ID {note_type_id} name updated from '{old_name}' to '{expected_name}'"
-                )
-            else:
-                add_debug_msg(
-                    f"Note type ID {note_type_id} already registered with correct name"
-                )
-
-        # Save changes
-        save_meta(meta)
-        add_debug_msg("Meta successfully saved")
-
-        name_info = f" ({expected_name})" if expected_name else ""
-        add_debug_msg(f"✅ SUCCESS: Note type ID {note_type_id}{name_info} processed")
-
-    except Exception as e:
-        add_debug_msg(f"❌ ERROR adding note type ID: {e}")
-        import traceback
-
-        error_details = traceback.format_exc()
-        add_debug_msg(f"Error details: {error_details}")
-
-
-def get_deck_local_id(deck_url):
-    """
-    Gets the local deck ID from a remote deck using new structure.
-
-    Args:
-        deck_url (str): Remote deck URL
-
-    Returns:
-        int: Local deck ID or None if not found
-    """
-    try:
-        spreadsheet_id = get_deck_id(deck_url)
-
-        meta = get_meta()
-
-        if spreadsheet_id in meta.get("decks", {}):
-            return meta["decks"][spreadsheet_id].get("local_deck_id")
-        return None
-
-    except Exception as e:
-        add_debug_msg(f"[CONFIG] Error getting local deck ID: {e}")
-        return None
-
-
-def get_deck_note_type_ids(deck_url):
-    """
-    Gets note type IDs of a deck using new structure.
-
-    Args:
-        deck_url (str): Remote deck URL
-
-    Returns:
-        dict: {note_type_id: expected_name} dictionary
-    """
-    try:
-        spreadsheet_id = get_deck_id(deck_url)
-
-        meta = get_meta()
-
-        if spreadsheet_id in meta.get("decks", {}):
-            return meta["decks"][spreadsheet_id].get("note_types", {})
-        return {}
-
-    except Exception as e:
-        add_debug_msg(f"[NOTE_TYPE_IDS] Error getting note type IDs: {e}")
-        return {}
-
-
-def remove_note_type_id_from_deck(deck_url, note_type_id):
-    """
-    Removes a note type ID from a deck using new structure.
-
-    Args:
-        deck_url (str): Remote deck URL
-        note_type_id (int): Note type ID to be removed
-    """
-    try:
-        spreadsheet_id = get_deck_id(deck_url)
-
-        meta = get_meta()
-
-        if spreadsheet_id not in meta["decks"]:
-            return
-
-        deck_info = meta["decks"][spreadsheet_id]
-        note_type_id_str = str(note_type_id)
-
-        if "note_types" in deck_info and note_type_id_str in deck_info["note_types"]:
-            del deck_info["note_types"][note_type_id_str]
-            save_meta(meta)
-            add_debug_msg(
-                f"[NOTE_TYPE_IDS] Removed note type ID {note_type_id} from deck {spreadsheet_id}"
-            )
-
-    except Exception as e:
-        add_debug_msg(f"[NOTE_TYPE_IDS] Error removing note type ID: {e}")
-
-
-def cleanup_invalid_note_type_ids():
-    """
-    Removes note type IDs that no longer exist in Anki from all decks.
-
-    Returns:
-        int: Number of IDs removed
-    """
-    from .compat import mw
-
-    if not mw or not mw.col:
-        return 0
-
-    try:
-        # Get all valid note types from Anki
-        all_models = mw.col.models.all()
-        valid_ids = {str(model["id"]) for model in all_models}
-
-        meta = get_meta()
-
-        removed_count = 0
-
-        for deck_hash, deck_info in meta.get("decks", {}).items():
-            if "note_types" in deck_info:
-                invalid_ids = []
-                for note_type_id in deck_info["note_types"].keys():
-                    if note_type_id not in valid_ids:
-                        invalid_ids.append(note_type_id)
-
-                # Remove invalid IDs
-                for invalid_id in invalid_ids:
-                    del deck_info["note_types"][invalid_id]
-                    removed_count += 1
-
-        if removed_count > 0:
-            save_meta(meta)
-            add_debug_msg(f"[NOTE_TYPE_IDS] Removed {removed_count} invalid IDs")
-
-        return removed_count
-
-    except Exception as e:
-        add_debug_msg(f"[NOTE_TYPE_IDS] Error during cleanup of invalid IDs: {e}")
-        return 0
-
-
-def update_note_type_names_in_meta(url, new_remote_deck_name, enabled_students=None):
-    """
-    Updates note type names in meta.json when remote_deck_name changes.
-
-    Args:
-        url (str): Remote deck URL
-        new_remote_deck_name (str): New remote deck name
-        enabled_students (list, optional): List of enabled students
-    """
-    try:
-        from .utils import get_note_type_name
-
-        meta = get_meta()
-        spreadsheet_id = get_deck_id(url)
-
-        if "decks" not in meta or spreadsheet_id not in meta["decks"]:
-            return
-
-        deck_info = meta["decks"][spreadsheet_id]
-        note_types = deck_info.get("note_types", {})
-
-        if not note_types:
-            return
-
-        add_debug_msg(
-            f"[UPDATE_META] Updating note type names for deck: {new_remote_deck_name}"
-        )
-
-        # Update each note type ID with the new expected name
-        for note_type_id, old_name in note_types.items():
-            # Analyze old name to extract student and type
-            # IMPORTANT: deck_name may contain " - ", so parse from the END
-            if old_name.startswith("Sheets2Anki - "):
-                parts = old_name.split(" - ")
-
-                if len(parts) >= 4:
-                    # Format: "Sheets2Anki - remote_name - student - type"
-                    # Last part is the type (Basic/Cloze)
-                    note_type = parts[-1].strip()
-                    # Second-to-last part is the student name
-                    student = parts[-2].strip()
-                    is_cloze = note_type == "Cloze"
-                    is_reverse = note_type == "Reverse"
-
-                    new_name = get_note_type_name(
-                        url,
-                        new_remote_deck_name,
-                        student=student,
-                        is_cloze=is_cloze,
-                        is_reverse=is_reverse,
-                    )
-
-                elif len(parts) == 3:  # Format: "Sheets2Anki - remote_name - type"
-                    note_type = parts[-1].strip()
-                    is_cloze = note_type == "Cloze"
-                    is_reverse = note_type == "Reverse"
-
-                    new_name = get_note_type_name(
-                        url,
-                        new_remote_deck_name,
-                        student=None,
-                        is_cloze=is_cloze,
-                        is_reverse=is_reverse,
-                    )
-
-                else:
-                    # Unrecognized format, try to deduce
-                    is_cloze = "Cloze" in old_name
-                    is_reverse = "Reverse" in old_name
-                    student_candidates = enabled_students or []
-                    student = None
-
-                    for candidate in student_candidates:
-                        if candidate in old_name:
-                            student = candidate
-                            break
-
-                    new_name = get_note_type_name(
-                        url,
-                        new_remote_deck_name,
-                        student=student,
-                        is_cloze=is_cloze,
-                        is_reverse=is_reverse,
-                    )
-
-                # Update if name changed
-                if new_name != old_name:
-                    note_types[note_type_id] = new_name
-                    add_debug_msg(f"[UPDATE_META] ✅ Updated: {old_name} -> {new_name}")
-
-        # Save changes
-        save_meta(meta)
-        add_debug_msg("[UPDATE_META] ✅ Meta.json updated with new note type names")
-
-    except Exception as e:
-        add_debug_msg(f"[UPDATE_META] ❌ Error updating names in meta.json: {e}")
-        import traceback
-
-        traceback.print_exc()
-
-
-# =============================================================================
-# DECK OPTIONS SETTINGS MANAGEMENT
-# =============================================================================
-
-
-def get_deck_options_mode():
-    """
-    Gets the current deck options configuration mode.
-
-    Returns:
-        str: "shared", "individual", or "manual"
-    """
+def get_deck_options_mode() -> str:
+    """Returns "shared", "individual" or "manual"."""
+    return str(_setting("deck_options_mode"))
+
+
+def set_deck_options_mode(mode: str) -> None:
+    """Sets the deck options mode and the options group of every connected deck."""
+    if mode not in DECK_OPTIONS_MODES:
+        raise ValueError(f"Invalid mode: {mode}. Use one of {DECK_OPTIONS_MODES}")
     meta = get_meta()
-    config = meta.get("config", {})
-    return config.get("deck_options_mode", "shared")
-
-
-def set_deck_options_mode(mode):
-    """
-    Sets the deck options configuration mode.
-
-    Args:
-        mode (str): "shared", "individual", or "manual"
-    """
-    if mode not in ["shared", "individual", "manual"]:
-        raise ValueError(
-            f"Invalid mode: {mode}. Use 'shared', 'individual' or 'manual'"
-        )
-
-    meta = get_meta()
-    if "config" not in meta:
-        meta["config"] = {}
-
     meta["config"]["deck_options_mode"] = mode
+    _apply_options_mode(meta)
     save_meta(meta)
-    add_debug_msg(f"[DECK_OPTIONS_MODE] Mode changed to: {mode}")
-
-    # Update existing deck settings to reflect the new mode
-    update_deck_configurations_for_mode(mode)
 
 
-def update_deck_configurations_for_mode(mode):
+def ensure_deck_configurations_consistency() -> int:
     """
-    Updates existing deck settings when the options mode is changed.
-
-    Args:
-        mode (str): The new mode ("shared", "individual", or "manual")
-    """
-    meta = get_meta()
-    remote_decks = meta.get("decks", {})
-
-    for deck_hash, deck_info in remote_decks.items():
-        remote_deck_name = deck_info.get("remote_deck_name", "UnknownDeck")
-
-        if mode == "individual":
-            options_group_name = f"Sheets2Anki - {remote_deck_name}"
-        elif mode == "shared":
-            options_group_name = "Sheets2Anki - Default Options"
-        else:  # manual
-            options_group_name = None
-
-        deck_info["local_deck_configurations_package_name"] = options_group_name
-
-    save_meta(meta)
-    add_debug_msg(
-        f"[DECK_CONFIG_UPDATE] Updated {len(remote_decks)} decks' configurations to '{mode}' mode"
-    )
-
-
-def get_deck_configurations_package_name(url):
-    """
-    Gets the configured options group name for a specific deck.
-
-    Args:
-        url (str): Remote deck URL
+    Corrects options group names that do not match the mode and the remote name.
 
     Returns:
-        str or None: Options group name or None if manual mode
+        Number of decks corrected.
     """
-    remote_decks = get_remote_decks()
-    spreadsheet_id = get_deck_id(url)
-    deck_info = remote_decks.get(spreadsheet_id)
-
-    if deck_info:
-        return deck_info.get("local_deck_configurations_package_name")
-    return None
-
-
-def set_deck_configurations_package_name(url, package_name):
-    """
-    Sets the options group name for a specific deck.
-
-    Args:
-        url (str): Remote deck URL
-        package_name (str or None): Options group name
-    """
-    remote_decks = get_remote_decks()
-    spreadsheet_id = get_deck_id(url)
-    deck_info = remote_decks.get(spreadsheet_id)
-
-    if deck_info:
-        deck_info["local_deck_configurations_package_name"] = package_name
-        add_remote_deck(url, deck_info)
-        add_debug_msg(
-            f"[DECK_CONFIG] Options group '{package_name}' defined for deck {deck_info.get('remote_deck_name', 'Unknown')}"
-        )
-    else:
-        add_debug_msg(f"[DECK_CONFIG] Deck not found for URL: {url}")
-
-
-def ensure_deck_configurations_consistency():
-    """
-    Ensures that all decks have local_deck_configurations_package_name setting
-    based on the current mode and that it's consistent with remote_deck_name.
-    """
-    current_mode = get_deck_options_mode()
     meta = get_meta()
-    remote_decks = meta.get("decks", {})
-
-    added_count = 0
-    fixed_count = 0
-
-    for deck_hash, deck_info in remote_decks.items():
-        remote_deck_name = deck_info.get("remote_deck_name", "UnknownDeck")
-        current_package_name = deck_info.get("local_deck_configurations_package_name")
-
-        # Calculate what the correct name should be
-        if current_mode == "individual":
-            expected_package_name = f"Sheets2Anki - {remote_deck_name}"
-        elif current_mode == "shared":
-            expected_package_name = "Sheets2Anki - Default Options"
-        else:  # manual
-            expected_package_name = None
-
-        # If configuration doesn't exist, add it
-        if "local_deck_configurations_package_name" not in deck_info:
-            deck_info["local_deck_configurations_package_name"] = expected_package_name
-            added_count += 1
-        # If it exists but is inconsistent, fix it
-        elif current_package_name != expected_package_name:
-            deck_info["local_deck_configurations_package_name"] = expected_package_name
-            fixed_count += 1
-
-    total_changes = added_count + fixed_count
-    if total_changes > 0:
+    fixed = _apply_options_mode(meta)
+    if fixed:
         save_meta(meta)
-        if added_count > 0:
-            add_debug_msg(
-                f"[DECK_CONFIG_CONSISTENCY] Added local_deck_configurations_package_name configuration to {added_count} decks"
-            )
-        if fixed_count > 0:
-            add_debug_msg(
-                f"[DECK_CONFIG_CONSISTENCY] Fixed inconsistencies in {fixed_count} decks"
-            )
-
-    return total_changes
+    return fixed
 
 
-# =============================================================================
-# TIMER POSITION SETTINGS
-# =============================================================================
-
-
-def get_timer_position():
+def get_options_groups() -> dict[str, list[int]]:
     """
-    Gets the current timer position setting.
+    Returns the ids of the options groups the add-on created, by purpose.
 
-    Returns:
-        str: "top_middle", "between_sections", or "hidden"
+    The last one that exists in a collection is in use there.
     """
+    groups: dict[str, list[int]] = get_meta()["options_groups"]
+    return groups
+
+
+def save_options_groups(groups: dict[str, list[int]]) -> None:
+    """Replaces what ``get_options_groups`` returns."""
     meta = get_meta()
-    config = meta.get("config", {})
-    return config.get("timer_position", "between_sections")
-
-
-def set_timer_position(position):
-    """
-    Sets the timer position setting.
-
-    Args:
-        position (str): "top_middle", "between_sections", or "hidden"
-    """
-    valid_positions = ["top_middle", "between_sections", "hidden"]
-    if position not in valid_positions:
-        raise ValueError(f"Invalid position: {position}. Use one of: {valid_positions}")
-
-    meta = get_meta()
-    if "config" not in meta:
-        meta["config"] = {}
-
-    meta["config"]["timer_position"] = position
+    meta["options_groups"] = groups
     save_meta(meta)
-    add_debug_msg(f"[TIMER_POSITION] Timer position changed to: {position}")
+
+
+def _apply_options_mode(meta: dict[str, Any]) -> int:
+    mode = meta["config"]["deck_options_mode"]
+    key = "local_deck_configurations_package_name"
+    fixed = 0
+    for deck_info in meta["decks"].values():
+        expected = naming.options_group_name(mode, deck_info.get("remote_deck_name"))
+        if key not in deck_info or deck_info[key] != expected:
+            deck_info[key] = expected
+            fixed += 1
+    return fixed
 
 
 # =============================================================================
-# ANKIWEB SYNCHRONIZATION SETTINGS MANAGEMENT
+# SINGLE SETTINGS
 # =============================================================================
 
 
-def get_ankiweb_sync_mode():
-    """
-    Gets the current automatic AnkiWeb synchronization mode.
-
-    Returns:
-        str: "none" (do not synchronize), "sync" (normal synchronization)
-    """
-    meta = get_meta()
-    config = meta.get("config", {})
-    return config.get("ankiweb_sync_mode", "none")
+def get_timer_position() -> str:
+    """Returns "top_middle", "between_sections" or "hidden"."""
+    return str(_setting("timer_position"))
 
 
-def set_ankiweb_sync_mode(mode):
-    """
-    Sets the automatic AnkiWeb synchronization mode.
-
-    Args:
-        mode (str): "none" or "sync"
-    """
-    if mode not in ["none", "sync"]:
-        raise ValueError(f"Invalid mode: {mode}. Use 'none' or 'sync'")
-
-    meta = get_meta()
-    if "config" not in meta:
-        meta["config"] = {}
-
-    meta["config"]["ankiweb_sync_mode"] = mode
-    save_meta(meta)
-    add_debug_msg(f"[ANKIWEB_SYNC_MODE] Mode changed to: {mode}")
+def set_timer_position(position: str) -> None:
+    """Sets where the study timer is shown."""
+    if position not in TIMER_POSITIONS:
+        raise ValueError(
+            f"Invalid position: {position}. Use one of: {list(TIMER_POSITIONS)}"
+        )
+    update_settings(timer_position=position)
 
 
-def set_ankiweb_sync_config(mode):
-    """
-    Sets all AnkiWeb synchronization configuration at once.
+def get_ankiweb_sync_mode() -> str:
+    """Returns "none" or "sync"."""
+    return str(_setting("ankiweb_sync_mode"))
 
-    Args:
-        mode (str): "none" or "sync"
-    """
-    # Validation
-    if mode not in ["none", "sync"]:
+
+def set_ankiweb_sync_config(mode: str) -> None:
+    """Sets whether AnkiWeb is synchronized after the spreadsheets."""
+    if mode not in ANKIWEB_SYNC_MODES:
         raise ValueError(f"Invalid mode: {mode}")
-
-    meta = get_meta()
-    if "config" not in meta:
-        meta["config"] = {}
-
-    meta["config"]["ankiweb_sync_mode"] = mode
-
-    save_meta(meta)
-    add_debug_msg(f"[ANKIWEB_CONFIG] Updated: mode={mode}")
+    update_settings(ankiweb_sync_mode=mode)
 
 
-def sync_note_type_names_robustly(url, correct_remote_name, enabled_students):
+def set_debug_enabled(enabled: bool) -> None:
+    """Turns Debug Mode on or off."""
+    update_settings(debug=bool(enabled))
+
+
+def should_accumulate_logs() -> bool:
+    """Checks whether the debug log survives a new session."""
+    return bool(_setting("accumulate_logs"))
+
+
+def set_accumulate_logs(enabled: bool) -> None:
+    """Sets whether the debug log survives a new session."""
+    update_settings(accumulate_logs=bool(enabled))
+
+
+def get_download_settings() -> tuple[int, int]:
     """
-    Robust note_types synchronization: recreates names, detects changes,
-    renames in Anki and migrates notes if necessary.
+    Returns ``(timeout_in_seconds, attempts)`` for spreadsheet downloads.
 
-    This is the full implementation of the desired logic:
-    1. At each synchronization: Recreates note_type names following the correct pattern
-    2. Detects changes: Compares old vs. recreated string
-    3. Renames in Anki: Updates physical note type name in Anki
-    4. Checks notes: Ensures notes are in the correct note type
-
-    Args:
-        url (str): Remote deck URL
-        correct_remote_name (str): Current correct remote name
-        enabled_students (list): Enabled students list
-
-    Returns:
-        dict: Sync result with counters
+    They can only be changed in the file itself, so they may be anything.
     """
-    try:
-        from aqt import mw
-
-        from .utils import get_note_type_name
-
-        if not mw or not mw.col:
-            add_debug_msg("[NOTE_TYPE_SYNC] Anki is not available")
-            return {"updated_count": 0, "renamed_in_anki": 0, "updated_in_meta": 0}
-
-        meta = get_meta()
-        spreadsheet_id = get_deck_id(url)
-
-        if "decks" not in meta or spreadsheet_id not in meta["decks"]:
-            add_debug_msg(
-                f"[NOTE_TYPE_SYNC] Deck {spreadsheet_id} not found in meta.json"
-            )
-            return {"updated_count": 0, "renamed_in_anki": 0, "updated_in_meta": 0}
-
-        deck_info = meta["decks"][spreadsheet_id]
-        note_types = deck_info.get("note_types", {})
-
-        if not note_types:
-            add_debug_msg("[NOTE_TYPE_SYNC] No note_type found")
-            return {"updated_count": 0, "renamed_in_anki": 0, "updated_in_meta": 0}
-
-        def extract_student_and_type_from_name(old_name):
-            """Extracts student and type from old name."""
-            if not old_name.startswith("Sheets2Anki - "):
-                return None, None, False, False
-
-            parts = old_name.split(" - ")
-            # IMPORTANT: deck_name may contain " - ", so parse from the END
-            if len(parts) >= 4:  # "Sheets2Anki - remote_name - student - type"
-                # Last part is the type (Basic/Cloze)
-                note_type = parts[-1].strip()
-                # Second-to-last part is the student name
-                student = parts[-2].strip()
-                is_cloze = note_type == "Cloze"
-                is_reverse = note_type == "Reverse"
-                return student, note_type, is_cloze, is_reverse
-            elif len(parts) == 3:  # "Sheets2Anki - remote_name - type"
-                note_type = parts[-1].strip()
-                is_cloze = note_type == "Cloze"
-                is_reverse = note_type == "Reverse"
-                return None, note_type, is_cloze, is_reverse
-
-            return None, None, False, False
-
-        result = {
-            "updated_count": 0,
-            "renamed_in_anki": 0,
-            "updated_in_meta": 0,
-            "notes_migrated": 0,
-        }
-
-        add_debug_msg(
-            f"[NOTE_TYPE_SYNC] Starting robust synchronization for {len(note_types)} note_types"
-        )
-
-        # Process each note_type
-        for note_type_id, old_name in note_types.items():
-            try:
-                note_type_id_int = int(note_type_id)
-
-                # 1. RECREATE: Generate expected name based on correct pattern
-                student, note_type, is_cloze, is_reverse = (
-                    extract_student_and_type_from_name(old_name)
-                )
-
-                if student is None and note_type is None:
-                    add_debug_msg(
-                        f"[NOTE_TYPE_SYNC] Unrecognized format for {note_type_id}: '{old_name}'"
-                    )
-                    continue
-
-                expected_name = get_note_type_name(
-                    url,
-                    correct_remote_name,
-                    student=student,
-                    is_cloze=is_cloze,
-                    is_reverse=is_reverse,
-                )
-
-                # 2. DETECT: Compare old vs. recreated name
-                if expected_name == old_name:
-                    add_debug_msg(
-                        f"[NOTE_TYPE_SYNC] ✅ {note_type_id} is already correct: '{old_name}'"
-                    )
-                    continue
-
-                add_debug_msg(
-                    f"[NOTE_TYPE_SYNC] 🔄 {note_type_id} needs to be updated:"
-                )
-                add_debug_msg(f"[NOTE_TYPE_SYNC]    Old:      '{old_name}'")
-                add_debug_msg(f"[NOTE_TYPE_SYNC]    Expected: '{expected_name}'")
-
-                # 3. RENAME IN ANKI: Update physical note type name
-                from anki.models import NotetypeId
-
-                note_type_obj = mw.col.models.get(NotetypeId(note_type_id_int))
-                if note_type_obj:
-                    old_anki_name = note_type_obj.get("name", "")
-                    note_type_obj["name"] = expected_name
-                    mw.col.models.save(note_type_obj)
-
-                    add_debug_msg(
-                        f"[NOTE_TYPE_SYNC] ✅ Renamed in Anki: '{old_anki_name}' -> '{expected_name}'"
-                    )
-                    result["renamed_in_anki"] += 1
-                else:
-                    add_debug_msg(
-                        f"[NOTE_TYPE_SYNC] ⚠️ Note type {note_type_id} not found in Anki"
-                    )
-
-                # 4. UPDATE META.JSON: Update name in configuration
-                note_types[note_type_id] = expected_name
-                result["updated_in_meta"] += 1
-
-                # 5. CHECK NOTES: Ensure notes are in the correct note type
-                # (Normally notes automatically follow note_type in Anki)
-
-                result["updated_count"] += 1
-
-            except Exception as e:
-                add_debug_msg(
-                    f"[NOTE_TYPE_SYNC] ❌ Error processing {note_type_id}: {e}"
-                )
-                continue
-
-        # Save meta.json changes if there were updates
-        if result["updated_in_meta"] > 0:
-            save_meta(meta)
-            add_debug_msg(
-                f"[NOTE_TYPE_SYNC] ✅ Meta.json saved with {result['updated_in_meta']} updates"
-            )
-
-        # Save Anki changes
-        if result["renamed_in_anki"] > 0:
-            mw.col.save()
-            add_debug_msg(
-                f"[NOTE_TYPE_SYNC] ✅ Anki saved with {result['renamed_in_anki']} note_types renamed"
-            )
-
-        return result
-
-    except Exception as e:
-        add_debug_msg(
-            f"[NOTE_TYPE_SYNC] ❌ General error in robust synchronization: {e}"
-        )
-        import traceback
-
-        add_debug_msg(f"[NOTE_TYPE_SYNC] Traceback: {traceback.format_exc()}")
-        return {"updated_count": 0, "renamed_in_anki": 0, "updated_in_meta": 0}
+    config = get_meta()["config"]
+    timeout = min(max(1, config["sync_timeout_seconds"]), 600)
+    return timeout, min(max(1, config["max_sync_retries"]), 10)
 
 
 # =============================================================================
-# AUTOMATIC BACKUP CONFIGURATION FUNCTIONS
+# AUTOMATIC BACKUP
 # =============================================================================
 
 
-def get_auto_backup_config():
+def get_auto_backup_config() -> dict[str, Any]:
     """
-    Gets automatic backup settings.
+    Returns the automatic backup settings: enabled, directory, max_files, type.
 
-    Returns:
-        dict: Automatic backup settings including:
-            - enabled: Whether auto-backup is enabled
-            - directory: Directory to save backups
-            - max_files: Maximum number of backup files to keep
-            - type: Backup type ('simple' for config only, 'complete' for full backup)
+    They are the defaults if ``meta.json`` is damaged, which a backup can repair.
     """
-    meta = get_meta()
-    config = meta.get("config", {})
-
+    config = get_meta_or_defaults()["config"]
     return {
-        "enabled": config.get("auto_backup_enabled", True),
-        "directory": config.get("auto_backup_directory", ""),
-        "max_files": config.get("auto_backup_max_files", 50),
-        "type": config.get("auto_backup_type", "simple"),  # 'simple' or 'complete'
+        "enabled": config["auto_backup_enabled"],
+        "directory": config["auto_backup_directory"],
+        "max_files": config["auto_backup_max_files"],
+        "type": config["auto_backup_type"],
     }
 
 
 def set_auto_backup_config(
-    enabled=None, directory=None, max_files=None, backup_type=None
-):
+    enabled: bool | None = None,
+    directory: str | None = None,
+    max_files: int | None = None,
+    backup_type: str | None = None,
+) -> bool:
     """
-    Sets automatic backup settings.
-
-    Args:
-        enabled (bool, optional): Enable automatic backup
-        directory (str, optional): Directory to save backups
-        max_files (int, optional): Maximum files to keep
-        backup_type (str, optional): Backup type ('simple' or 'complete')
+    Saves automatic backup settings. None keeps the stored value; an empty directory
+    goes back to the default one.
 
     Returns:
-        bool: True if successfully saved
+        False if the settings could not be saved.
     """
-    try:
-        meta = get_meta()
-        config = meta.get("config", {})
-
-        if enabled is not None:
-            config["auto_backup_enabled"] = enabled
-        if directory is not None:
-            config["auto_backup_directory"] = directory
-        if max_files is not None:
-            config["auto_backup_max_files"] = max_files
-        if backup_type is not None:
-            if backup_type not in ["simple", "complete"]:
-                add_debug_msg(
-                    f"[AUTO_BACKUP] Invalid backup type: {backup_type}. Using 'simple'."
-                )
-                backup_type = "simple"
-            config["auto_backup_type"] = backup_type
-
-        meta["config"] = config
-        save_meta(meta)
-
-        add_debug_msg(
-            f"[AUTO_BACKUP] Settings updated: enabled={enabled}, directory={directory}, max_files={max_files}, type={backup_type}"
-        )
-        return True
-
-    except Exception as e:
-        add_debug_msg(f"[AUTO_BACKUP] Error saving settings: {e}")
-        return False
+    values = {
+        "auto_backup_enabled": enabled,
+        "auto_backup_directory": directory,
+        "auto_backup_max_files": max_files,
+        "auto_backup_type": backup_type,
+    }
+    return _try_update_settings({k: v for k, v in values.items() if v is not None})
 
 
-def get_auto_backup_directory():
+def get_auto_backup_directory() -> str:
     """
-    Gets the configured directory for automatic backup.
-    If not configured, returns a default directory.
+    Returns the folder for automatic backups, creating it if necessary.
 
-    Returns:
-        str: Automatic backup directory path
+    Raises:
+        OSError: The folder does not exist and cannot be created. There is no silent
+            fallback: a backup in a temporary folder is a backup the user will not find.
     """
-    from pathlib import Path
-
-    config = get_auto_backup_config()
-    directory = config.get("directory", "")
-
-    # If not configured, use default directory
-    if not directory:
-        # Use user/Documents/Sheets2Anki/AutoBackups directory
-        user_home = Path.home()
-        default_dir = user_home / "Documents" / "Sheets2Anki" / "AutoBackups"
-        directory = str(default_dir)
-
-    # Create directory if it doesn't exist
-    try:
-        Path(directory).mkdir(parents=True, exist_ok=True)
-    except Exception as e:
-        add_debug_msg(f"[AUTO_BACKUP] Error creating directory {directory}: {e}")
-        # Fallback to temporary directory
-        import tempfile
-
-        directory = tempfile.gettempdir()
-
-    return directory
+    configured = get_auto_backup_config()["directory"]
+    if configured:
+        # ``Path.expanduser`` would raise something else if there is no such user.
+        directory = Path(os.path.expanduser(configured))
+        if not directory.is_absolute():
+            # Such as a Windows folder on a Mac, after settings were restored there. It
+            # would become a folder somewhere below the current one.
+            raise OSError(f"'{configured}' is not a folder of this computer")
+    else:
+        directory = Path.home() / "Documents" / "Sheets2Anki" / "AutoBackups"
+    directory.mkdir(parents=True, exist_ok=True)
+    return str(directory)
 
 
 # =============================================================================
-# AI ASSISTANCE CONFIGURATION SETTINGS
+# AI ASSISTANCE
 # =============================================================================
 
-# Default prompt template for AI Help
-# --- Re-exported from ai_prompts (split out of this file) ---
-from .ai_prompts import AI_ASK_PROMPTS  # noqa: F401
-from .ai_prompts import AI_CHECKER_PROMPTS  # noqa: F401
-from .ai_prompts import AI_HELP_PROMPTS  # noqa: F401
-from .ai_prompts import DEFAULT_AI_HELP_PROMPT  # noqa: F401
 
-
-def get_ai_assistance_config():
+def get_ai_assistance_config() -> dict[str, Any]:
     """
-    Gets AI Assistance configuration settings.
+    Returns the AI Assistance settings.
 
-    Returns:
-        dict: AI Assistance settings including:
-            - enabled: Whether AI Assistance is enabled
-            - service: Selected service (gemini, claude, openai)
-            - model: Selected model for the service
-            - api_key: API key for the service
-            - prompt: Custom prompt template
-            - mobile_enabled: Whether to embed API key for mobile support
+    Empty prompts are replaced by the default prompt of the configured language.
     """
-    meta = get_meta()
-    config = meta.get("config", {})
+    config = get_meta()["config"]
+    language = config["ai_assistance_language"] or "en_us"
+    service = config["ai_assistance_service"]
+    api_keys = config["ai_assistance_api_keys"]
 
-    # Resolve language first so all prompts can use the same language-aware fallback.
-    # Using 'or' ensures empty strings ("") are treated the same as missing keys.
-    language = config.get("ai_assistance_language") or "en_us"
+    def prompt(setting: str, prompts: dict[str, str]) -> str:
+        stored = custom_prompt(prompts, config[setting])
+        return stored or default_prompt(prompts, language)
 
     return {
-        "enabled": config.get("ai_assistance_enabled", False),
-        "service": config.get("ai_assistance_service", "gemini"),
-        "model": config.get("ai_assistance_model", ""),
-        "api_key": config.get("ai_assistance_api_key", ""),
-        "prompt": config.get("ai_help_prompt")
-        or AI_HELP_PROMPTS.get(language, DEFAULT_AI_HELP_PROMPT),
-        "prompt_ask": config.get("ai_ask_prompt")
-        or AI_ASK_PROMPTS.get(language, AI_ASK_PROMPTS["en_us"]),
-        "prompt_checker": config.get("ai_checker_prompt")
-        or AI_CHECKER_PROMPTS.get(language, AI_CHECKER_PROMPTS["en_us"]),
-        "mobile_enabled": config.get("ai_assistance_mobile_enabled", False),
+        "enabled": config["ai_assistance_enabled"],
+        "service": service,
+        "model": config["ai_assistance_model"],
+        "api_key": api_keys.get(service, ""),
+        "api_keys": api_keys,
+        "prompt": prompt("ai_help_prompt", AI_HELP_PROMPTS),
+        "prompt_ask": prompt("ai_ask_prompt", AI_ASK_PROMPTS),
+        "prompt_checker": prompt("ai_checker_prompt", AI_CHECKER_PROMPTS),
+        "mobile_enabled": config["ai_assistance_mobile_enabled"],
         "language": language,
     }
 
 
 def set_ai_assistance_config(
-    enabled=None,
-    service=None,
-    model=None,
-    api_key=None,
-    prompt=None,
-    prompt_ask=None,
-    prompt_checker=None,
-    mobile_enabled=None,
-    language=None,
-):
+    enabled: bool | None = None,
+    service: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    api_keys: dict[str, str] | None = None,
+    prompt: str | None = None,
+    prompt_ask: str | None = None,
+    prompt_checker: str | None = None,
+    mobile_enabled: bool | None = None,
+    language: str | None = None,
+) -> bool:
     """
-    Sets AI Assistance configuration settings.
+    Saves AI Assistance settings. None keeps the stored value; an empty prompt goes
+    back to the default one.
 
     Args:
-        enabled (bool, optional): Whether AI Assistance is enabled
-        service (str, optional): Selected service (gemini, claude, openai)
-        model (str, optional): Selected model for the service
-        api_key (str, optional): API key for the service
-        prompt (str, optional): Custom prompt template for AI Help
-        prompt_ask (str, optional): Custom prompt template for AI Ask
-        prompt_checker (str, optional): Custom prompt template for AI Checker
-        mobile_enabled (bool, optional): Whether to embed API key for mobile support
+        api_key: The key of the selected service.
+        api_keys: The keys of all services.
 
     Returns:
-        bool: True if settings were saved successfully
+        False if the settings could not be saved.
     """
-    valid_services = ["gemini", "claude", "openai"]
-
+    values = {
+        "ai_assistance_enabled": enabled,
+        "ai_assistance_service": service,
+        "ai_assistance_model": model,
+        "ai_help_prompt": prompt,
+        "ai_ask_prompt": prompt_ask,
+        "ai_checker_prompt": prompt_checker,
+        "ai_assistance_mobile_enabled": mobile_enabled,
+        "ai_assistance_language": language,
+    }
+    changes = {k: v for k, v in values.items() if v is not None}
     try:
-        meta = get_meta()
-        config = meta.get("config", {})
-
-        if enabled is not None:
-            config["ai_assistance_enabled"] = bool(enabled)
-
-        if service is not None:
-            if service not in valid_services:
-                add_debug_msg(
-                    f"[AI_ASSISTANCE] Invalid service: {service}. Using 'gemini'."
-                )
-                service = "gemini"
-            config["ai_assistance_service"] = service
-
-        if model is not None:
-            config["ai_assistance_model"] = str(model)
-
+        current = get_ai_assistance_config()
+        target = service or current["service"]
+        keys = current["api_keys"] if api_keys is None else api_keys
         if api_key is not None:
-            config["ai_assistance_api_key"] = str(api_key)
-
-        if prompt is not None:
-            config["ai_help_prompt"] = str(prompt)
-
-        if prompt_ask is not None:
-            config["ai_ask_prompt"] = str(prompt_ask)
-
-        if prompt_checker is not None:
-            config["ai_checker_prompt"] = str(prompt_checker)
-
-        if mobile_enabled is not None:
-            config["ai_assistance_mobile_enabled"] = bool(mobile_enabled)
-
-        if language is not None:
-            config["ai_assistance_language"] = str(language)
-
-        meta["config"] = config
-        save_meta(meta)
-
-        add_debug_msg(
-            f"[AI_ASSISTANCE] Settings updated: enabled={enabled}, service={service}, model={model}, mobile={mobile_enabled}, language={language}"
-        )
+            keys = {**keys, target: api_key}
+        update_settings(ai_assistance_api_keys=keys, **changes)
         return True
-
-    except Exception as e:
-        add_debug_msg(f"[AI_ASSISTANCE] Error saving settings: {e}")
+    except MetaStoreError as e:
+        add_debug_msg(f"Error saving AI settings: {e}")
         return False
 
 
-def get_ai_assistance_enabled():
-    """
-    Gets whether AI Assistance is enabled.
-
-    Returns:
-        bool: True if AI Assistance is enabled
-    """
-    return get_ai_assistance_config().get("enabled", False)
-
-
-def set_ai_assistance_enabled(enabled):
-    """
-    Sets whether AI Assistance is enabled.
-
-    Args:
-        enabled (bool): True to enable AI Assistance
-    """
-    set_ai_assistance_config(enabled=enabled)
-
-
-def get_ai_assistance_service():
-    """
-    Gets the selected AI service.
-
-    Returns:
-        str: Service name (gemini, claude, openai)
-    """
-    return get_ai_assistance_config().get("service", "gemini")
-
-
-def set_ai_assistance_service(service):
-    """
-    Sets the AI service.
-
-    Args:
-        service (str): Service name (gemini, claude, openai)
-    """
-    set_ai_assistance_config(service=service)
-
-
-def get_ai_assistance_model():
-    """
-    Gets the selected AI model.
-
-    Returns:
-        str: Model name
-    """
-    return get_ai_assistance_config().get("model", "")
-
-
-def set_ai_assistance_model(model):
-    """
-    Sets the AI model.
-
-    Args:
-        model (str): Model name
-    """
-    set_ai_assistance_config(model=model)
-
-
-def get_ai_assistance_api_key():
-    """
-    Gets the API key for the AI service.
-
-    Returns:
-        str: API key
-    """
-    return get_ai_assistance_config().get("api_key", "")
-
-
-def set_ai_assistance_api_key(api_key):
-    """
-    Sets the API key for the AI service.
-
-    Args:
-        api_key (str): API key
-    """
-    set_ai_assistance_config(api_key=api_key)
-
-
 # =============================================================================
-# DEBUG LOG CONFIGURATION
+# IMAGE PROCESSOR
 # =============================================================================
 
 
-def should_accumulate_logs():
-    """Checks if logs should be accumulated over time."""
-    meta = get_meta()
-    return meta.get("config", {}).get("accumulate_logs", True)
-
-
-def set_accumulate_logs(enabled):
-    """Sets whether logs should be accumulated over time."""
-    meta = get_meta()
-    if "config" not in meta:
-        meta["config"] = {}
-    meta["config"]["accumulate_logs"] = enabled
-    save_meta(meta)
-
-
-# =============================================================================
-# IMAGE PROCESSOR CONFIGURATION
-# =============================================================================
-
-
-def get_image_processor_config():
-    """
-    Gets Image Processor configuration settings.
-
-    Returns:
-        dict: Configuration dictionary with:
-            - enabled: Whether Image Processor is enabled
-            - imgbb_api_key: ImgBB API key for image hosting
-            - webapp_url: Google Apps Script Web App URL
-            - auto_process: Whether to process images automatically during sync
-    """
-    meta = get_meta()
-    config = meta.get("config", {})
-
+def get_image_processor_config() -> dict[str, Any]:
+    """Returns the Image Processor settings."""
+    config = get_meta()["config"]
     return {
-        "enabled": config.get("image_processor_enabled", False),
-        "imgbb_api_key": config.get("image_processor_imgbb_key", ""),
-        "webapp_url": config.get("image_processor_webapp_url", ""),
-        "auto_process": config.get("image_processor_auto_process", True),
+        "enabled": config["image_processor_enabled"],
+        "imgbb_api_key": config["image_processor_imgbb_key"],
+        "webapp_url": config["image_processor_webapp_url"],
     }
 
 
 def set_image_processor_config(
-    enabled=None, imgbb_api_key=None, webapp_url=None, auto_process=None
-):
+    enabled: bool | None = None,
+    imgbb_api_key: str | None = None,
+    webapp_url: str | None = None,
+) -> bool:
     """
-    Sets Image Processor configuration settings.
-
-    Args:
-        enabled (bool, optional): Whether Image Processor is enabled
-        imgbb_api_key (str, optional): ImgBB API key for image hosting
-        webapp_url (str, optional): Google Apps Script Web App URL
-        auto_process (bool, optional): Whether to process images automatically during sync
+    Saves Image Processor settings. None keeps the stored value.
 
     Returns:
-        bool: True if settings were saved successfully
+        False if the settings could not be saved.
     """
-    try:
-        meta = get_meta()
-        config = meta.get("config", {})
-
-        if enabled is not None:
-            config["image_processor_enabled"] = bool(enabled)
-
-        if imgbb_api_key is not None:
-            config["image_processor_imgbb_key"] = str(imgbb_api_key)
-
-        if webapp_url is not None:
-            config["image_processor_webapp_url"] = str(webapp_url)
-
-        if auto_process is not None:
-            config["image_processor_auto_process"] = bool(auto_process)
-
-        meta["config"] = config
-        save_meta(meta)
-
-        add_debug_msg(
-            f"[IMAGE_PROCESSOR] Settings updated: enabled={enabled}, auto_process={auto_process}"
-        )
-        return True
-
-    except Exception as e:
-        add_debug_msg(f"[IMAGE_PROCESSOR] Error saving settings: {e}")
-        return False
-
-
-def get_image_processor_enabled():
-    """
-    Gets whether Image Processor is enabled.
-
-    Returns:
-        bool: True if Image Processor is enabled
-    """
-    return get_image_processor_config().get("enabled", False)
-
-
-def set_image_processor_enabled(enabled):
-    """
-    Sets whether Image Processor is enabled.
-
-    Args:
-        enabled (bool): True to enable Image Processor
-    """
-    set_image_processor_config(enabled=enabled)
-
-
-def get_image_processor_imgbb_key():
-    """
-    Gets the ImgBB API key.
-
-    Returns:
-        str: ImgBB API key
-    """
-    return get_image_processor_config().get("imgbb_api_key", "")
-
-
-def set_image_processor_imgbb_key(api_key):
-    """
-    Sets the ImgBB API key.
-
-    Args:
-        api_key (str): ImgBB API key
-    """
-    set_image_processor_config(imgbb_api_key=api_key)
-
-
-def get_image_processor_webapp_url():
-    """
-    Gets the Google Apps Script Web App URL.
-
-    Returns:
-        str: Web App URL
-    """
-    return get_image_processor_config().get("webapp_url", "")
-
-
-def set_image_processor_webapp_url(url):
-    """
-    Sets the Google Apps Script Web App URL.
-
-    Args:
-        url (str): Web App URL
-    """
-    set_image_processor_config(webapp_url=url)
-
-
-def get_image_processor_auto_process():
-    """
-    Gets whether to process images automatically during sync.
-
-    Returns:
-        bool: True if auto-processing is enabled
-    """
-    return get_image_processor_config().get("auto_process", True)
-
-
-def set_image_processor_auto_process(enabled):
-    """
-    Sets whether to process images automatically during sync.
-
-    Args:
-        enabled (bool): True to enable auto-processing
-    """
-    set_image_processor_config(auto_process=enabled)
+    values = {
+        "image_processor_enabled": enabled,
+        "image_processor_imgbb_key": imgbb_api_key,
+        "image_processor_webapp_url": webapp_url,
+    }
+    return _try_update_settings({k: v for k, v in values.items() if v is not None})

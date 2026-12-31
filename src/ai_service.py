@@ -1,476 +1,442 @@
-"""
-AI Service Module for Sheets2Anki.
+"""Client of the AI providers behind the buttons AI Help, AI Ask and AI Checker.
 
-This module provides integration with multiple AI providers:
-- Google Gemini
-- Anthropic Claude
-- OpenAI GPT
+It talks to the HTTP interfaces directly, because the libraries of the providers need
+compiled packages that an add-on cannot ship. On phones and in the browser the cards
+make the same calls themselves, in JavaScript (``_AI_JS_PROVIDERS`` in ``card_assets``):
+what changes here has to change there too, and ``test_ai_service`` tests both.
 
-Features:
-- Unified API for all providers
-- Model listing for each provider
-- Thread-safe API calls
-- Error handling with user-friendly messages
-- Token usage and cost tracking
+Nothing here reads settings or touches Anki, so it can run on a worker thread.
 """
 
-import atexit
+import http.client
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from concurrent.futures import Future
-from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+from typing import NamedTuple
 
-# =============================================================================
-# CONSTANTS
-# =============================================================================
+_GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
+_CLAUDE_API = "https://api.anthropic.com/v1"
+_OPENAI_API = "https://api.openai.com/v1"
 
-# API Endpoints
-GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
-CLAUDE_API_BASE = "https://api.anthropic.com/v1"
-OPENAI_API_BASE = "https://api.openai.com/v1"
+_USER_AGENT = "Sheets2Anki (Anki add-on)"
 
-# Default timeout in seconds
-DEFAULT_TIMEOUT = 30
+_LIST_TIMEOUT = 30
+# Nothing arrives until the whole answer is written, and models may think for minutes.
+_ANSWER_TIMEOUT = 300
+# Claude requires a limit, and what the model thinks counts towards it. The other
+# providers use the limit of the model itself when none is given.
+_CLAUDE_MAX_TOKENS = 16000
 
-# Default max tokens for AI responses
-DEFAULT_MAX_TOKENS = 4096
-
-# Thread pool for async API calls
-_executor = ThreadPoolExecutor(max_workers=2)
-# Ensure threads are cleaned up when Anki closes (wait=False avoids blocking shutdown)
-atexit.register(_executor.shutdown, wait=False)
-
-# Pricing per 1M tokens (approximate; update when providers change rates)
-# Format: {model_prefix: (input_cost_per_1m, output_cost_per_1m)}
-PRICING = {
-    # Gemini pricing
-    "gemini-2.0-flash": (0.10, 0.40),
-    "gemini-1.5-flash": (0.075, 0.30),
-    "gemini-1.5-pro": (1.25, 5.00),
-    "gemini-pro": (0.50, 1.50),
-    # Claude pricing
-    "claude-sonnet-4": (3.00, 15.00),
-    "claude-3-5-sonnet": (3.00, 15.00),
-    "claude-3-5-haiku": (0.80, 4.00),
-    "claude-3-opus": (15.00, 75.00),
-    "claude-3-haiku": (0.25, 1.25),
-    # OpenAI pricing
-    "gpt-4o": (2.50, 10.00),
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4-turbo": (10.00, 30.00),
-    "gpt-4": (30.00, 60.00),
-    "gpt-3.5-turbo": (0.50, 1.50),
-    "o1": (15.00, 60.00),
-    "o1-mini": (3.00, 12.00),
+AI_SETTINGS = "Tools → Sheets2Anki → Configure AI Assistance"
+_UNEXPECTED = "The reply is not in the expected format."
+_HINTS = {
+    401: f"Check the API key in {AI_SETTINGS}.",
+    403: f"Check the API key in {AI_SETTINGS}.",
+    404: f"Choose another model in {AI_SETTINGS}.",
 }
 
 
-def get_pricing(model: str) -> tuple[float, float]:
-    """Get pricing for a model (input, output) per 1M tokens."""
-    model_lower = model.lower()
-    for prefix, pricing in PRICING.items():
-        if prefix in model_lower:
-            return pricing
-    # Default fallback pricing
-    return (1.00, 3.00)
-
-
-def calculate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
-    """Calculate cost in USD for token usage."""
-    input_price, output_price = get_pricing(model)
-    cost = (input_tokens * input_price / 1_000_000) + (
-        output_tokens * output_price / 1_000_000
-    )
-    return cost
-
-
-# =============================================================================
-# PROVIDER IMPLEMENTATIONS
-# =============================================================================
-
-
-class AIProvider:
-    """Base class for AI providers."""
-
-    def __init__(self, api_key: str):
-        self.api_key = api_key
-
-    def get_models(self) -> list[dict[str, str]]:
-        """Returns list of available models."""
-        raise NotImplementedError
-
-    def call_api(self, model: str, prompt: str) -> dict:
-        """
-        Calls the API with the given prompt.
-
-        Returns:
-            Dict with keys: 'text', 'input_tokens', 'output_tokens', 'cost'
-        """
-        raise NotImplementedError
-
-    def _make_request(
-        self, url: str, headers: dict, data: dict | None = None, method: str = "GET"
-    ) -> dict:
-        """Makes an HTTP request and returns JSON response."""
-        try:
-            if data:
-                data_bytes = json.dumps(data).encode("utf-8")
-            else:
-                data_bytes = None
-
-            req = urllib.request.Request(
-                url, data=data_bytes, headers=headers, method=method
-            )
-
-            with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
-
-        except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
-            try:
-                error_json = json.loads(error_body)
-                error_msg = error_json.get("error", {}).get("message", error_body)
-            except json.JSONDecodeError:
-                error_msg = error_body
-            raise AIServiceError(f"API Error ({e.code}): {error_msg}")
-        except urllib.error.URLError as e:
-            raise AIServiceError(f"Connection error: {e.reason}")
-        except Exception as e:
-            raise AIServiceError(f"Request failed: {str(e)}")
-
-
-class GeminiProvider(AIProvider):
-    """Google Gemini API provider."""
-
-    def get_models(self) -> list[dict[str, str]]:
-        """Returns list of available Gemini models."""
-        url = f"{GEMINI_API_BASE}/models?key={self.api_key}"
-        headers = {"Content-Type": "application/json"}
-
-        response = self._make_request(url, headers)
-
-        models = []
-        for model in response.get("models", []):
-            name = model.get("name", "")
-            # Extract model ID from full path (e.g., "models/gemini-pro" -> "gemini-pro")
-            model_id = (
-                name.replace("models/", "") if name.startswith("models/") else name
-            )
-            display_name = model.get("displayName", model_id)
-
-            # Only include models that support generateContent
-            supported_methods = model.get("supportedGenerationMethods", [])
-            if "generateContent" in supported_methods:
-                models.append({"id": model_id, "name": display_name})
-
-        return models
-
-    def call_api(self, model: str, prompt: str) -> dict:
-        """Calls Gemini API with the given prompt."""
-        url = f"{GEMINI_API_BASE}/models/{model}:generateContent?key={self.api_key}"
-        headers = {"Content-Type": "application/json"}
-
-        data = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.7,
-                "maxOutputTokens": DEFAULT_MAX_TOKENS,
-            },
-        }
-
-        response = self._make_request(url, headers, data, method="POST")
-
-        # Extract text and usage from response
-        try:
-            text = ""
-            candidates = response.get("candidates", [])
-            if candidates:
-                content = candidates[0].get("content", {})
-                parts = content.get("parts", [])
-                if parts:
-                    text = parts[0].get("text", "")
-
-            # Extract token usage
-            usage = response.get("usageMetadata", {})
-            input_tokens = usage.get("promptTokenCount", 0)
-            output_tokens = usage.get("candidatesTokenCount", 0)
-
-            cost = calculate_cost(model, input_tokens, output_tokens)
-
-            return {
-                "text": text or "No response generated.",
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cost": cost,
-            }
-        except (KeyError, IndexError) as e:
-            raise AIServiceError(f"Failed to parse Gemini response: {e}")
-
-
-class ClaudeProvider(AIProvider):
-    """Anthropic Claude API provider."""
-
-    def get_models(self) -> list[dict[str, str]]:
-        """Returns list of available Claude models."""
-        # Claude doesn't have a public models endpoint, so we return known models
-        return [
-            {"id": "claude-sonnet-4-20250514", "name": "Claude Sonnet 4 (Latest)"},
-            {"id": "claude-3-5-sonnet-20241022", "name": "Claude 3.5 Sonnet"},
-            {"id": "claude-3-5-haiku-20241022", "name": "Claude 3.5 Haiku"},
-            {"id": "claude-3-opus-20240229", "name": "Claude 3 Opus"},
-            {"id": "claude-3-haiku-20240307", "name": "Claude 3 Haiku"},
-        ]
-
-    def call_api(self, model: str, prompt: str) -> dict:
-        """Calls Claude API with the given prompt."""
-        url = f"{CLAUDE_API_BASE}/messages"
-        headers = {
-            "Content-Type": "application/json",
-            "x-api-key": self.api_key,
-            "anthropic-version": "2023-06-01",
-        }
-
-        data = {
-            "model": model,
-            "max_tokens": DEFAULT_MAX_TOKENS,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-
-        response = self._make_request(url, headers, data, method="POST")
-
-        # Extract text and usage from response
-        try:
-            text = ""
-            content = response.get("content", [])
-            if content:
-                text = content[0].get("text", "")
-
-            # Extract token usage
-            usage = response.get("usage", {})
-            input_tokens = usage.get("input_tokens", 0)
-            output_tokens = usage.get("output_tokens", 0)
-
-            cost = calculate_cost(model, input_tokens, output_tokens)
-
-            return {
-                "text": text or "No response generated.",
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cost": cost,
-            }
-        except (KeyError, IndexError) as e:
-            raise AIServiceError(f"Failed to parse Claude response: {e}")
-
-
-class OpenAIProvider(AIProvider):
-    """OpenAI GPT API provider."""
-
-    def get_models(self) -> list[dict[str, str]]:
-        """Returns list of available OpenAI models."""
-        url = f"{OPENAI_API_BASE}/models"
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-
-        response = self._make_request(url, headers)
-
-        models = []
-        for model in response.get("data", []):
-            model_id = model.get("id", "")
-            # Filter to only include chat models
-            if any(prefix in model_id for prefix in ["gpt-4", "gpt-3.5", "o1", "o3"]):
-                models.append({"id": model_id, "name": model_id})
-
-        # Sort by name for better UX
-        models.sort(key=lambda x: x["name"], reverse=True)
-        return models
-
-    def call_api(self, model: str, prompt: str) -> dict:
-        """Calls OpenAI API with the given prompt."""
-        url = f"{OPENAI_API_BASE}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-
-        data = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": DEFAULT_MAX_TOKENS,
-            "temperature": 0.7,
-        }
-
-        response = self._make_request(url, headers, data, method="POST")
-
-        # Extract text and usage from response
-        try:
-            text = ""
-            choices = response.get("choices", [])
-            if choices:
-                message = choices[0].get("message", {})
-                text = message.get("content", "")
-
-            # Extract token usage
-            usage = response.get("usage", {})
-            input_tokens = usage.get("prompt_tokens", 0)
-            output_tokens = usage.get("completion_tokens", 0)
-
-            cost = calculate_cost(model, input_tokens, output_tokens)
-
-            return {
-                "text": text or "No response generated.",
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cost": cost,
-            }
-        except (KeyError, IndexError) as e:
-            raise AIServiceError(f"Failed to parse OpenAI response: {e}")
-
-
-# =============================================================================
-# EXCEPTIONS
-# =============================================================================
-
-
 class AIServiceError(Exception):
-    """Custom exception for AI service errors."""
+    """An AI provider did not answer. The message is meant for the user."""
 
-    pass
+
+# =============================================================================
+# PRICES
+# =============================================================================
+
+# US dollars per million tokens (input, output) for short prompts, as published in
+# December 2026. A model that is missing here is shown without a cost, not with a wrong
+# one.
+PRICING: dict[str, tuple[float, float]] = {
+    "gemini-3.6-flash": (1.50, 7.50),  # from January 2027 on
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-3.1-pro": (2.00, 12.00),
+    "gemini-3.1-flash-lite": (0.25, 1.50),
+    "gemini-3-flash": (0.50, 3.00),
+    "gemini-2.5-pro": (1.25, 10.00),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-flash-lite": (0.10, 0.40),
+    "claude-fable-5-2": (8.00, 40.00),
+    "claude-fable-5-1": (10.00, 50.00),
+    "claude-fable-5": (10.00, 50.00),
+    "claude-opus-5-6": (4.00, 20.00),
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-opus-5": (5.00, 25.00),
+    "claude-opus-4-8": (5.00, 25.00),
+    "claude-opus-4-7": (5.00, 25.00),
+    "claude-opus-4-6": (5.00, 25.00),
+    "claude-sonnet-5-6": (2.00, 10.00),
+    "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-sonnet-5": (2.00, 10.00),
+    "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-haiku-4-5": (1.00, 5.00),
+    "gpt-5.5": (5.00, 30.00),
+    "gpt-5.4": (2.50, 15.00),
+    "gpt-5.4-mini": (0.75, 4.50),
+    "gpt-5.4-nano": (0.20, 1.25),
+    "gpt-5.2": (1.75, 14.00),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4o-2024-05-13": (5.00, 15.00),
+    "gpt-4o-mini": (0.15, 0.60),
+}
+
+# What may follow the name of a model without making it another model
+_SNAPSHOT = re.compile(
+    r"(-latest|-preview|-\d{3}|-\d{8}|-\d{4}-\d{2}-\d{2}|-preview-\d{2}-(\d{2}|\d{4}))$"
+)
+
+
+def get_pricing(model: str) -> tuple[float, float] | None:
+    """Returns the price per million tokens (input, output), or None if unknown."""
+    name = model.lower()
+    return PRICING.get(name) or PRICING.get(_SNAPSHOT.sub("", name))
+
+
+def calculate_cost(model: str, input_tokens: int, output_tokens: int) -> float | None:
+    """Returns the cost of an answer in US dollars, or None if the price is unknown."""
+    price = get_pricing(model)
+    if price is None:
+        return None
+    return (input_tokens * price[0] + output_tokens * price[1]) / 1_000_000
+
+
+# =============================================================================
+# REQUESTS
+# =============================================================================
+
+
+def _at(data: Any, *path: str | int) -> Any:
+    """Returns what a JSON document has at a path of keys and positions, or None."""
+    for step in path:
+        try:
+            data = data[step]
+        except (KeyError, IndexError, TypeError):
+            return None
+    return data
+
+
+def _describe_http_error(error: urllib.error.HTTPError) -> str:
+    try:
+        body = error.read().decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException):
+        body = ""
+    try:
+        reply = json.loads(body)
+    except ValueError:
+        reply = None
+    # Gemini wraps some errors in a list.
+    reason = (
+        _at(reply, "error", "message")
+        or _at(reply, 0, "error", "message")
+        or error.reason
+    )
+    message = f"API error ({error.code})" + (f": {reason}" if reason else "")
+    return "\n".join(filter(None, [message, _HINTS.get(error.code)]))
+
+
+def _request_json(
+    url: str, headers: dict[str, str], timeout: int, payload: Any = None
+) -> Any:
+    """
+    Sends a request, with a JSON payload if there is one, and returns the JSON reply.
+
+    Raises:
+        AIServiceError: No usable reply.
+    """
+    request = urllib.request.Request(
+        url,
+        data=None if payload is None else json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": _USER_AGENT,
+            **headers,
+        },
+        method="GET" if payload is None else "POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        raise AIServiceError(_describe_http_error(e)) from e
+    except (OSError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, TimeoutError):
+            raise AIServiceError(
+                f"The AI service did not answer within {timeout} seconds."
+            ) from e
+        raise AIServiceError(
+            f"Connection error: {str(reason) or type(reason).__name__}"
+        ) from e
+    except ValueError as e:
+        raise AIServiceError(_UNEXPECTED) from e
+
+
+# =============================================================================
+# PROVIDERS
+# =============================================================================
+
+
+class _Answer(NamedTuple):
+    """What a model wrote."""
+
+    text: str
+    input_tokens: int
+    output_tokens: int
+    # The answer is incomplete, because the model reached its output limit
+    truncated: bool = False
+    # Why the model, or a filter of the provider, declined to answer; None if it did not
+    declined: str | None = None
+
+
+# Variants of the text models that speak or draw instead
+_MEDIA_MODEL = re.compile(r"-(audio|image|live|realtime|transcribe|tts)\b")
+
+
+def _gemini_headers(api_key: str) -> dict[str, str]:
+    # Not in the address, which ends up in logs and error messages.
+    return {"x-goog-api-key": api_key}
+
+
+def _gemini_models(api_key: str) -> list[dict[str, str]]:
+    url = f"{_GEMINI_API}/models?pageSize=1000"
+    reply = _request_json(url, _gemini_headers(api_key), _LIST_TIMEOUT)
+    models = []
+    for model in _at(reply, "models") or []:
+        model_id = model["name"].removeprefix("models/")
+        methods = model.get("supportedGenerationMethods") or []
+        if "generateContent" in methods and not _MEDIA_MODEL.search(model_id):
+            name = model.get("displayName") or model_id
+            models.append({"id": model_id, "name": name})
+    return models
+
+
+def _ask_gemini(model: str, api_key: str, prompt: str) -> _Answer:
+    url = f"{_GEMINI_API}/models/{urllib.parse.quote(model, safe='')}:generateContent"
+    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    reply = _request_json(url, _gemini_headers(api_key), _ANSWER_TIMEOUT, payload)
+
+    parts = _at(reply, "candidates", 0, "content", "parts") or []
+    stop = _at(reply, "candidates", 0, "finishReason") or "STOP"
+    declined = _at(reply, "promptFeedback", "blockReason")
+    if not declined and stop not in ("STOP", "MAX_TOKENS"):
+        declined = stop
+    return _Answer(
+        text="".join(p.get("text") or "" for p in parts if not p.get("thought")),
+        input_tokens=_at(reply, "usageMetadata", "promptTokenCount") or 0,
+        output_tokens=(_at(reply, "usageMetadata", "candidatesTokenCount") or 0)
+        + (_at(reply, "usageMetadata", "thoughtsTokenCount") or 0),
+        truncated=stop == "MAX_TOKENS",
+        declined=declined,
+    )
+
+
+def _claude_headers(api_key: str) -> dict[str, str]:
+    return {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+
+
+def _claude_models(api_key: str) -> list[dict[str, str]]:
+    url = f"{_CLAUDE_API}/models?limit=1000"
+    reply = _request_json(url, _claude_headers(api_key), _LIST_TIMEOUT)
+    return [
+        {"id": model["id"], "name": model.get("display_name") or model["id"]}
+        for model in _at(reply, "data") or []
+    ]
+
+
+def _ask_claude(model: str, api_key: str, prompt: str) -> _Answer:
+    payload = {
+        "model": model,
+        "max_tokens": _CLAUDE_MAX_TOKENS,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    url = f"{_CLAUDE_API}/messages"
+    reply = _request_json(url, _claude_headers(api_key), _ANSWER_TIMEOUT, payload)
+
+    blocks = _at(reply, "content") or []
+    stop = _at(reply, "stop_reason")
+    declined = None
+    if stop == "refusal":
+        declined = (
+            _at(reply, "stop_details", "explanation")
+            or _at(reply, "stop_details", "category")
+            or ""
+        )
+    return _Answer(
+        # Thinking blocks come before the text.
+        text="".join(b.get("text") or "" for b in blocks if b.get("type") == "text"),
+        input_tokens=_at(reply, "usage", "input_tokens") or 0,
+        output_tokens=_at(reply, "usage", "output_tokens") or 0,
+        truncated=stop in ("max_tokens", "model_context_window_exceeded"),
+        declined=declined,
+    )
+
+
+# Text models of OpenAI, among everything else the key gives access to
+_OPENAI_TEXT = re.compile(r"(ft:)?(gpt-|chatgpt-|o\d)")
+# These only answer through another interface.
+_OPENAI_OTHER = re.compile(r"-(codex|deep-research|instruct|pro)\b")
+
+
+def _openai_headers(api_key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key}"}
+
+
+def _openai_models(api_key: str) -> list[dict[str, str]]:
+    url = f"{_OPENAI_API}/models"
+    reply = _request_json(url, _openai_headers(api_key), _LIST_TIMEOUT)
+    models = [
+        model
+        for model in _at(reply, "data") or []
+        if _OPENAI_TEXT.match(model["id"])
+        and not _OPENAI_OTHER.search(model["id"])
+        and not _MEDIA_MODEL.search(model["id"])
+    ]
+    models.sort(key=lambda model: model.get("created") or 0, reverse=True)
+    return [{"id": model["id"], "name": model["id"]} for model in models]
+
+
+def _ask_openai(model: str, api_key: str, prompt: str) -> _Answer:
+    payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+    url = f"{_OPENAI_API}/chat/completions"
+    reply = _request_json(url, _openai_headers(api_key), _ANSWER_TIMEOUT, payload)
+
+    stop = _at(reply, "choices", 0, "finish_reason")
+    declined = _at(reply, "choices", 0, "message", "refusal")
+    if not declined and stop == "content_filter":
+        declined = stop
+    return _Answer(
+        text=_at(reply, "choices", 0, "message", "content") or "",
+        input_tokens=_at(reply, "usage", "prompt_tokens") or 0,
+        output_tokens=_at(reply, "usage", "completion_tokens") or 0,
+        truncated=stop == "length",
+        declined=declined or None,
+    )
+
+
+class _Provider(NamedTuple):
+    get_models: Callable[[str], list[dict[str, str]]]
+    ask: Callable[[str, str, str], _Answer]
+
+
+_PROVIDERS = {
+    "gemini": _Provider(_gemini_models, _ask_gemini),
+    "claude": _Provider(_claude_models, _ask_claude),
+    "openai": _Provider(_openai_models, _ask_openai),
+}
+
+
+def _provider(service: str, api_key: str) -> _Provider:
+    if service not in _PROVIDERS:
+        raise AIServiceError(f"Unknown AI service: {service}")
+    # Anything else cannot be sent, for example the "…" of a key that was shortened.
+    if not re.fullmatch(r"[\x21-\x7e]+", api_key):
+        raise AIServiceError(
+            "The API key is missing or contains characters no key has. "
+            f"Enter it again in {AI_SETTINGS}."
+        )
+    return _PROVIDERS[service]
+
+
+def _read(func: Callable[..., Any], *args: str) -> Any:
+    """Calls a function of a provider, whose reply may have any form."""
+    try:
+        return func(*args)
+    except (AttributeError, KeyError, TypeError) as e:
+        raise AIServiceError(_UNEXPECTED) from e
 
 
 # =============================================================================
 # PUBLIC API
 # =============================================================================
 
+_PLACEHOLDER = re.compile(
+    r"\{\{(card_content|question)\}\}|\{(card_content|question)\}"
+)
 
-def get_provider(service: str, api_key: str) -> AIProvider:
+
+def build_prompt(template: str, card_content: str, question: str | None = None) -> str:
     """
-    Factory function to get the appropriate AI provider.
+    Fills in a prompt template.
+
+    ``{card_content}`` and ``{question}`` may also be written with double braces. What
+    the template does not mention is added at its end, so nothing gets lost.
 
     Args:
-        service: Service name (gemini, claude, openai)
-        api_key: API key for the service
-
-    Returns:
-        AIProvider instance
-
-    Raises:
-        ValueError: If service is not recognized
+        question: What the user wants to know, for AI Ask.
     """
-    providers = {
-        "gemini": GeminiProvider,
-        "claude": ClaudeProvider,
-        "openai": OpenAIProvider,
-    }
+    values = {"card_content": card_content}
+    if question is not None:
+        values["question"] = question
+    used = set()
 
-    if service not in providers:
-        raise ValueError(
-            f"Unknown service: {service}. Valid options: {list(providers.keys())}"
-        )
+    def fill(match: re.Match[str]) -> str:
+        name = match[1] or match[2]
+        if name not in values:
+            return match[0]
+        used.add(name)
+        return values[name]
 
-    return providers[service](api_key)
+    # In one pass: braces in the card or the question are text, not placeholders.
+    prompt = _PLACEHOLDER.sub(fill, template)
+    if "card_content" not in used:
+        prompt += f"\n\n{card_content}"
+    if question is not None and "question" not in used:
+        prompt += f"\n\nQuestion: {question}"
+    return prompt
 
 
 def get_available_models(service: str, api_key: str) -> list[dict[str, str]]:
     """
-    Gets available models for a specific AI service.
-
-    Args:
-        service: Service name (gemini, claude, openai)
-        api_key: API key for the service
+    Asks a provider which models can answer.
 
     Returns:
-        List of dicts with 'id' and 'name' keys
+        Dicts with ``id`` and ``name``.
 
     Raises:
-        AIServiceError: If there's an API error
-        ValueError: If service is not recognized
+        AIServiceError: The provider gave no usable answer.
     """
-    provider = get_provider(service, api_key)
-    return provider.get_models()
+    provider = _provider(service, api_key)
+    models: list[dict[str, str]] = _read(provider.get_models, api_key)
+    if not models:
+        raise AIServiceError("The service offers no text models for this API key.")
+    return models
 
 
-def call_ai_api(
-    service: str, model: str, api_key: str, prompt: str, card_content: str
-) -> dict:
+def call_ai_api(service: str, model: str, api_key: str, prompt: str) -> dict[str, Any]:
     """
-    Calls an AI API with the card content.
-
-    Args:
-        service: Service name (gemini, claude, openai)
-        model: Model ID to use
-        api_key: API key for the service
-        prompt: Prompt template (should contain {card_content} placeholder)
-        card_content: The actual card content to analyze
+    Asks a model.
 
     Returns:
-        Dict with keys: 'text', 'input_tokens', 'output_tokens', 'cost'
+        A dict with ``text``, ``input_tokens``, ``output_tokens``, ``cost`` (None if the
+        price is unknown) and ``truncated`` (whether the answer is incomplete).
 
     Raises:
-        AIServiceError: If there's an API error
-        ValueError: If service is not recognized
+        AIServiceError: There is no answer.
     """
-    # Build final prompt by replacing placeholder
-    if "{card_content}" in prompt:
-        final_prompt = prompt.replace("{card_content}", card_content)
-    else:
-        # If no placeholder, append card content
-        final_prompt = f"{prompt}\n\n{card_content}"
-
-    provider = get_provider(service, api_key)
-    return provider.call_api(model, final_prompt)
-
-
-def call_ai_api_async(
-    service: str,
-    model: str,
-    api_key: str,
-    prompt: str,
-    card_content: str,
-    callback: Callable[[dict, Exception | None], None],
-) -> Future:
-    """
-    Calls an AI API asynchronously.
-
-    Args:
-        service: Service name (gemini, claude, openai)
-        model: Model ID to use
-        api_key: API key for the service
-        prompt: Prompt template (should contain {card_content} placeholder)
-        card_content: The actual card content to analyze
-        callback: Function to call with (result_dict, error) when complete
-
-    Returns:
-        Future object for the async operation
-    """
-
-    def run_and_callback():
-        try:
-            result = call_ai_api(service, model, api_key, prompt, card_content)
-            callback(result, None)
-        except Exception as e:
-            callback({}, e)
-
-    return _executor.submit(run_and_callback)
-
-
-def validate_api_key(service: str, api_key: str) -> bool:
-    """
-    Validates an API key by attempting to fetch models.
-
-    Args:
-        service: Service name (gemini, claude, openai)
-        api_key: API key to validate
-
-    Returns:
-        True if valid, False otherwise
-    """
-    try:
-        models = get_available_models(service, api_key)
-        return len(models) > 0
-    except Exception:
-        return False
+    provider = _provider(service, api_key)
+    if not model:
+        raise AIServiceError(f"No model is selected. Choose one in {AI_SETTINGS}.")
+    answer = _read(provider.ask, model, api_key, prompt)
+    if answer.declined is not None:
+        reason = f": {answer.declined}" if answer.declined else "."
+        raise AIServiceError(f"The model declined to answer{reason}")
+    if not answer.text.strip():
+        raise AIServiceError(
+            "The model used up its output limit before it wrote an answer. "
+            "Try again, or choose another model."
+            if answer.truncated
+            else "The model returned an empty answer."
+        )
+    return {
+        "text": answer.text,
+        "input_tokens": answer.input_tokens,
+        "output_tokens": answer.output_tokens,
+        "cost": calculate_cost(model, answer.input_tokens, answer.output_tokens),
+        "truncated": answer.truncated,
+    }

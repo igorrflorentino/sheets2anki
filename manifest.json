@@ -5,9 +5,7 @@
     "author": "Igor Florentino",
     "description": "Synchronize Anki decks with Google Sheets in TSV format. Ideal for exam preparation.",
     "homepage": "https://github.com/igorrflorentino/sheets2anki",
-    "min_point_version": 250000,
+    "min_point_version": 250700,
     "max_point_version": 260000,
-    "conflicts": [],
-    "mod": 1768320000,
-    "disabled": false
+    "conflicts": []
 }

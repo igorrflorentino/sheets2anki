@@ -1,9 +1,8 @@
 """Construction-smoke for every Qt dialog.
 
-Instantiating each dialog runs its full ``__init__`` (``get_colors()``, the
-``_setup_ui`` widget build, the shared ``theme.make_header`` banner, ``_load_*``),
-catching construction-time errors that the import-only smoke in
-``test_ui_import_smoke.py`` cannot. Anki/Qt are mocked by ``conftest.py``.
+Instantiating each dialog runs its full ``__init__`` with the real widgets of Qt and the
+default settings, catching construction-time errors that the import-only smoke in
+``test_ui_import_smoke.py`` cannot.
 """
 
 import importlib
@@ -12,14 +11,7 @@ import pytest
 
 DIALOGS = [
     ("add_deck_dialog", "AddDeckDialog"),
-    # ai_assistance is skipped: its _load_current_config does numeric (>=)
-    # comparisons on config values that the bare conftest mock returns as
-    # MagicMock (Anki returns real numbers). Mock-harness limitation, not a bug.
-    pytest.param(
-        "ai_assistance_config_dialog",
-        "AIAssistanceConfigDialog",
-        marks=pytest.mark.skip(reason="mock returns MagicMock for numeric config"),
-    ),
+    ("ai_assistance_config_dialog", "AIAssistanceConfigDialog"),
     ("ankiweb_sync_config_dialog", "AnkiWebSyncConfigDialog"),
     ("backup_dialog", "BackupDialog"),
     ("debug_dialog", "DebugModeDialog"),

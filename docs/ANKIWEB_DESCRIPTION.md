@@ -16,16 +16,17 @@ Stop wasting time creating cards one by one. Use the power of spreadsheets to ma
 ## ⚡ Quick Start
 
 1.  **Get the Template:** [Click here to copy the Official Google Sheet Template](https://docs.google.com/spreadsheets/d/1N-Va4ZzLUJBsD6wBaOkoeFTE6EnbZdaPBB88FYl2hrs/edit?usp=sharing).
-2.  **Connect:** 
+2.  **Connect:**
     *   In Sheets: `Share` -> `Anyone with the link can view` -> Copy Link.
-    *   In Anki: `Tools` -> `Sheets2Anki` -> `Add Remote Deck` -> Paste Link.
-3.  **Sync:** Press `Ctrl+Shift+S` to bring your cards into Anki.
+    *   In Anki: `Tools` -> `Sheets2Anki` -> `Add New Remote Deck` -> Paste Link.
+3.  **Choose the students:** If you fill in the `STUDENTS` column, press `Ctrl+Shift+G`, click `Auto-Discover Students`, and select whose cards you want.
+4.  **Sync:** Press `Ctrl+Shift+S` to bring your cards into Anki.
 
 ## 📋 How it Works
 
 Simply fill in the columns in the spreadsheet:
-- **ID**: Unique identifier for updates. | `Q101`
-- **STUDENTS**: List of students who want to learn the information. | `Igor, Isabelle, Jack`
+- **ID**: Unique identifier for updates. Do not change it. | `Q101`
+- **STUDENTS** (optional): List of students who want to learn the information. | `Igor, Isabelle, Jack`
 - **SYNC**: Mark the checkbox to sync this row. | `TRUE`
 - **QUESTION**: The front of your flashcard. | `Capital of France?`
 - **ANSWER**: The back of your flashcard. | `Paris`
@@ -39,8 +40,7 @@ The add-on handles the rest, creating beautiful, organized notes in your collect
 
 <img src="https://igorflorentino.notion.site/image/attachment%3A34b4181a-7e5f-4845-aa46-f46d70882caf%3Aimage.png?table=block&id=2efc60fb-3356-8000-b471-d9f9922f82a2&spaceId=fae2128c-75dd-48a0-a7ba-d31345199f23&width=1360&userId=&cache=v2" width="80%">
 
-<img src="https://igorflorentino.notion.site/image/attachment%3A6474fa0d-2741-426e-853b-c786b9be9b00%3Aimage.png?table=block&id=2eec60fb-3356-802b-8fea-ddb0c56fb29c&spaceId=fae2128c-75dd-48a0-a7ba-d31345199f23&width=1420&userId=&cache=v2
-" width="80%">
+<img src="https://igorflorentino.notion.site/image/attachment%3A6474fa0d-2741-426e-853b-c786b9be9b00%3Aimage.png?table=block&id=2eec60fb-3356-802b-8fea-ddb0c56fb29c&spaceId=fae2128c-75dd-48a0-a7ba-d31345199f23&width=1420&userId=&cache=v2" width="80%">
 
 <img src="https://igorflorentino.notion.site/image/attachment%3A1d0ade0b-ab0a-4b11-9e39-0db0562ba48f%3Aimage.png?table=block&id=2eec60fb-3356-80bd-834c-ecaf59d35027&spaceId=fae2128c-75dd-48a0-a7ba-d31345199f23&width=1420&userId=&cache=v2" width="80%">
 

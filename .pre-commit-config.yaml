@@ -1,9 +1,10 @@
 # Pre-commit hooks for Sheets2Anki.
-#   Install:  pip install pre-commit && pre-commit install
-#   Refresh:  pre-commit autoupdate
+#   Install:  uv sync --extra dev, then: uv run pre-commit install
+#   Refresh:  uv run pre-commit autoupdate (then use the same versions in pyproject.toml)
 #
-# Vendored third-party code under libs/ is never linted or reformatted.
-exclude: '^libs/'
+# Vendored third-party code and the old copies in tools/js-harnesses are never linted or
+# reformatted. In the sample spreadsheet, a tab at the end of a line is an empty cell.
+exclude: '^(libs|tests/data|tools/js-harnesses|sample data)/'
 
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -16,6 +17,14 @@ repos:
     rev: 26.5.1
     hooks:
       - id: black
+
+  - repo: local
+    hooks:
+      - id: file-length
+        name: file length
+        entry: python scripts/check_loc.py
+        language: python
+        pass_filenames: false
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0

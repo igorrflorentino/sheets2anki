@@ -1,35 +1,37 @@
 {
     "config": {
         "debug": false,
-        "auto_sync_on_startup": false,
+        "accumulate_logs": true,
         "max_sync_retries": 3,
         "sync_timeout_seconds": 60,
-        "deck_options_mode": "individual",
-        "ankiweb_sync_mode": "sync",
+        "deck_options_mode": "shared",
+        "ankiweb_sync_mode": "none",
+        "timer_position": "between_sections",
         "auto_backup_enabled": true,
         "auto_backup_directory": "",
         "auto_backup_max_files": 50,
         "auto_backup_type": "simple",
-        "timer_position": "between_sections",
         "ai_assistance_enabled": false,
         "ai_assistance_service": "gemini",
         "ai_assistance_model": "",
-        "ai_assistance_api_key": "",
+        "ai_assistance_api_keys": {},
         "ai_help_prompt": "",
+        "ai_ask_prompt": "",
+        "ai_checker_prompt": "",
         "ai_assistance_mobile_enabled": false,
         "ai_assistance_language": "en_us",
-        "accumulate_logs": true,
         "image_processor_enabled": false,
         "image_processor_imgbb_key": "",
-        "image_processor_webapp_url": "",
-        "image_processor_auto_process": true
+        "image_processor_webapp_url": ""
     },
     "students": {
         "available_students": [],
         "enabled_students": [],
-        "auto_remove_disabled_students": true,
+        "auto_remove_disabled_students": false,
         "sync_missing_students_notes": true,
         "sync_history": {}
     },
-    "decks": {}
+    "decks": {},
+    "disconnected_decks": {},
+    "options_groups": {}
 }

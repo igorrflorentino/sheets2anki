@@ -37,28 +37,22 @@ classifiers = [
 requires-python = ">=3.13"
 dependencies = [
     "aqt>=25.7.2",
-    "beautifulsoup4>=4.12.0",
-    "chardet>=5.2.0",
-    "soupsieve>=2.6",
 ]
 
 [project.optional-dependencies]
 dev = [
-    # black/ruff pinned to match the CI gates (.github/workflows/ci.yml) and
-    # .pre-commit-config.yaml exactly — formatting must be byte-identical, so a
-    # newer local version that reformats differently would fail `black --check`.
+    # black and ruff are pinned to the versions in .pre-commit-config.yaml. Another
+    # version may format differently, and would fail the check in the CI.
     "black==26.5.1",
     "mypy>=1.8.0",
     "pytest>=8.0.0",
     "pytest-cov>=4.0.0",
-    "pytest-mock>=3.10.0",
     "ruff==0.15.16",
     "pre-commit>=3.5.0",
 ]
 test = [
     "pytest>=8.0.0",
     "pytest-cov>=4.0.0",
-    "pytest-mock>=3.10.0",
 ]
 docs = [
     "sphinx>=7.0.0",
@@ -81,7 +75,6 @@ include = [
     "/tests",
     "/docs",
     "/scripts",
-    "/libs",
     "README.md",
     "LICENSE",
     "docs/CHANGELOG.md",
@@ -89,14 +82,20 @@ include = [
 ]
 
 # =============================================================================
+# QUALITY GATES
+# =============================================================================
+# The CI fails if one of these is not met:
+# - No source file has more lines than "max-file-lines" (scripts/check_loc.py).
+# - No function is more complex than "max-complexity" (section [tool.ruff.lint.mccabe]).
+# - The tests cover at least "fail_under" percent (section [tool.coverage.report]).
+[tool.sheets2anki]
+max-file-lines = 3000
+
+# =============================================================================
 # PYTEST CONFIGURATION
 # =============================================================================
 [tool.pytest.ini_options]
 minversion = "8.0"
-# This is the single source of pytest configuration (the old pytest.ini was removed).
-# Tests MUST be run with --rootdir=tests (tests/run_tests.py does this): the repo-root
-# __init__.py is the Anki entry point (``from .src...``) and must not be collected as a
-# package. Coverage is opt-in via ``run_tests.py --coverage`` rather than always-on.
 addopts = [
     "--import-mode=importlib",
     "--strict-markers",
@@ -105,15 +104,9 @@ addopts = [
 ]
 testpaths = ["tests"]
 markers = [
-    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+    "slow: marks tests that start the web engine (tests/conftest.py adds it)",
     "integration: marks tests as integration tests",
     "unit: marks tests as unit tests",
-    "requires_anki: marks tests that require Anki environment",
-]
-filterwarnings = [
-    # The card-template JS is embedded in non-raw Python strings that intentionally
-    # contain regex backslashes; those raise harmless invalid-escape SyntaxWarnings.
-    "ignore::SyntaxWarning",
 ]
 
 # =============================================================================
@@ -153,6 +146,7 @@ extend-exclude = [
 
 [tool.ruff.lint]
 select = [
+    "C90", # mccabe (cyclomatic complexity)
     "E",  # pycodestyle errors
     "W",  # pycodestyle warnings
     "F",  # pyflakes
@@ -164,37 +158,19 @@ select = [
 ]
 ignore = [
     "E501",  # line too long, handled by black
-    "B008",  # do not perform function calls in argument defaults
-    "C901",  # too complex
-    "N806",  # variable name should be lowercase
-    "N803",  # argument name should be lowercase
-    # Intentional conventions in this codebase:
-    "N802",  # function name not lowercase — Anki/API style (syncDecks, getRemoteDeck, addNewDeck)
-    "N816",  # mixedCase globals/locals — same Anki/Qt style (errorTemplate, *Action menu items)
-    "N812",  # import aliased to non-lowercase
-    "N818",  # exception name without an "Error" suffix (e.g. SyncAborted)
-    "N999",  # module name (kept for stable import paths)
-    "E402",  # module import not at top — required by the dual-import + sys.path setup
-    # Deferred stylistic cleanups (pre-existing; not auto-fixable). Tighten over time;
-    # the high-value F/W/I/UP rules below remain enforced.
-    "B904",  # raise ... from err
-    "B007",  # unused loop control variable
-    "E712",  # comparison to True/False
-    "E731",  # lambda assignment
-    "F841",  # local variable assigned but never used
-    "C414",  # unnecessary list/set call
-    # Whitespace inside multi-line string literals (card HTML/CSS/JS, AI prompts) is
-    # intentional content, not code formatting; black already enforces code whitespace.
-    "W291",  # trailing whitespace
-    "W293",  # blank line with whitespace
+    "N802",  # function name not lowercase: names of Anki and Qt (syncDecks, showEvent)
+    "N818",  # exception name without "Error" (OperationCancelled is not an error)
 ]
 
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["B011", "F401", "F811"]
-"__init__.py" = ["F401"]
-# compat.py is a pure Qt/Anki re-export gateway — every import is a deliberate
-# re-export, so F401 (unused import) must not strip them.
-"compat.py" = ["F401"]
+# These re-export names on purpose.
+"src/compat.py" = ["F401"]
+# Qt and the language of Anki have to be set up before Anki is imported.
+"tests/conftest.py" = ["E402"]
+"tests/test_sanity_check_isolation.py" = ["N812"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["sheets2anki"]
@@ -204,6 +180,10 @@ force-single-line = true
 # MYPY TYPE CHECKER
 # =============================================================================
 [tool.mypy]
+files = ["src", "scripts"]
+# The scripts import each other, as they do when one of them is run.
+mypy_path = ["scripts"]
+explicit_package_bases = true
 python_version = "3.13"
 warn_return_any = true
 warn_unused_configs = true
@@ -219,42 +199,31 @@ warn_unreachable = true
 strict_equality = true
 show_error_codes = true
 
-# Ignore missing imports for third-party libraries
+# The modules with the dual import pattern (see CLAUDE.md). mypy checks them as part of the
+# package, where the second import does not exist and repeats the names of the first.
 [[tool.mypy.overrides]]
 module = [
-    "aqt.*",
-    "anki.*",
-    "bs4.*",
-    "chardet.*",
+    "src.ankiweb_sync",
+    "src.backup_system",
+    "src.config_manager",
+    "src.deck_options",
+    "src.styled_messages",
+    "src.sync_report",
 ]
-ignore_missing_imports = true
+disable_error_code = ["import", "no-redef"]
 
 # =============================================================================
 # COVERAGE CONFIGURATION
 # =============================================================================
 [tool.coverage.run]
-source = ["src"]
+source = ["src", "scripts"]
 branch = true
-omit = [
-    "tests/*",
-    "libs/*",
-    "build/*",
-    ".venv/*",
-    "*/__pycache__/*",
-]
 
 [tool.coverage.report]
-exclude_lines = [
-    "pragma: no cover",
-    "def __repr__",
-    "if self.debug:",
-    "if settings.DEBUG",
-    "raise AssertionError",
-    "raise NotImplementedError",
-    "if 0:",
+fail_under = 95
+exclude_also = [
     "if __name__ == .__main__.:",
-    "class .*\\bProtocol\\):",
-    "@(abc\\.)?abstractmethod",
+    "raise NotImplementedError",
 ]
 show_missing = true
 precision = 2

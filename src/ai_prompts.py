@@ -1,9 +1,9 @@
-"""Default multilingual AI prompt templates (extracted from config_manager.py).
+"""Default prompts of the buttons AI Help, AI Ask and AI Checker, by language."""
 
-AI Help / Ask / Checker prompt dictionaries keyed by language code."""
+from inspect import cleandoc
 
 AI_HELP_PROMPTS = {
-    "en_us": """
+    "en_us": cleandoc("""
         <command>
             I'm studying with flashcards and need help understanding this one better.
         </command>
@@ -22,12 +22,12 @@ AI_HELP_PROMPTS = {
         <output_details>
             Keep your explanation clear and concise.
             You must respond in American English.
-            Never use markdown formatting or markdown bullets. 
+            Never use markdown formatting or markdown bullets.
             The response must always be formatted using HTML tags.
             Whenever convenient, use HTML lists (enumerated or bullet points) and bold text to make your response easier to read.
-        </output_details>    
-    """,
-    "pt_br": """
+        </output_details>
+    """),
+    "pt_br": cleandoc("""
         <command>
             Estou estudando com flashcards e preciso de ajuda para entender este cartão melhor.
         </command>
@@ -38,7 +38,7 @@ AI_HELP_PROMPTS = {
 
         <output_format>
             <h2>O que este cartão está tentando me ensinar?</h2>
-            <h2>Que exemplos, contextos e situações reais essa informação se aplica?</h2>
+            <h2>A que exemplos, contextos e situações reais essa informação se aplica?</h2>
             <h2>Por que esta informação é importante?</h2>
             <h2>Como posso me lembrar melhor deste conceito?</h2>
         </output_format>
@@ -46,12 +46,12 @@ AI_HELP_PROMPTS = {
         <output_details>
             Mantenha sua explicação clara e concisa.
             Você deve responder em Português brasileiro.
-            Nunca use formatação markdown ou marcadores markdown. 
+            Nunca use formatação markdown ou marcadores markdown.
             A resposta deve sempre ser formatada usando tags HTML.
             Sempre que conveniente, use listas HTML (numeradas ou com marcadores) e texto em negrito para facilitar a leitura da sua resposta.
         </output_details>
-    """,
-    "es_la": """
+    """),
+    "es_la": cleandoc("""
         <command>
             Estoy estudiando con tarjetas de memoria y necesito ayuda para entender esta tarjeta mejor.
         </command>
@@ -70,19 +70,15 @@ AI_HELP_PROMPTS = {
         <output_details>
             Mantén tu explicación clara y concisa.
             Usted debe responder en español latino.
-            Nunca uses formato markdown ni viñetas markdown. 
+            Nunca uses formato markdown ni viñetas markdown.
             La respuesta debe estar siempre formateada usando etiquetas HTML.
             Siempre que sea conveniente, usa listas HTML (numeradas o con viñetas) y texto en negrita para facilitar la lectura de tu respuesta.
         </output_details>
-    """,
+    """),
 }
 
-# Default prompt template for AI Help (English)
-DEFAULT_AI_HELP_PROMPT = AI_HELP_PROMPTS["en_us"]
-
-# Default prompt templates for AI Ask (answering user questions)
 AI_ASK_PROMPTS = {
-    "en_us": """
+    "en_us": cleandoc("""
         <command>
             I am studying with flashcards. Here is the card content for context:
         </command>
@@ -98,12 +94,12 @@ AI_ASK_PROMPTS = {
         <output_details>
             Keep your explanation clear and concise.
             You must respond in American English.
-            Never use markdown formatting or markdown bullets. 
+            Never use markdown formatting or markdown bullets.
             The response must always be formatted using HTML tags.
             Whenever convenient, use HTML lists (enumerated or bullet points) and bold text to make your response easier to read.
-        </output_details>  
-    """,
-    "pt_br": """
+        </output_details>
+    """),
+    "pt_br": cleandoc("""
         <command>
             Estou estudando com flashcards. Aqui está o conteúdo do cartão para contexto:
         </command>
@@ -119,12 +115,12 @@ AI_ASK_PROMPTS = {
         <output_details>
             Mantenha sua explicação clara e concisa.
             Você deve responder em Português brasileiro.
-            Nunca use formatação markdown ou marcadores markdown. 
+            Nunca use formatação markdown ou marcadores markdown.
             A resposta deve sempre ser formatada usando tags HTML.
             Sempre que conveniente, use listas HTML (numeradas ou com marcadores) e texto em negrito para facilitar a leitura da sua resposta.
         </output_details>
-    """,
-    "es_la": """
+    """),
+    "es_la": cleandoc("""
         <command>
             Estoy estudiando con tarjetas de memoria. Aquí está el contenido de la tarjeta como contexto:
         </command>
@@ -140,16 +136,15 @@ AI_ASK_PROMPTS = {
         <output_details>
             Mantén tu explicación clara y concisa.
             Usted debe responder en español latino.
-            Nunca uses formato markdown ni viñetas markdown. 
+            Nunca uses formato markdown ni viñetas markdown.
             La respuesta debe estar siempre formateada usando etiquetas HTML.
             Siempre que sea conveniente, usa listas HTML (numeradas o con viñetas) y texto en negrita para facilitar la lectura de tu respuesta.
         </output_details>
-    """,
+    """),
 }
 
-# Default prompt templates for AI Checker (fact-checking and improvement)
 AI_CHECKER_PROMPTS = {
-    "en_us": """
+    "en_us": cleandoc("""
         <command>
             I'm studying with flashcards and need help checking the quality of this one.
         </command>
@@ -164,10 +159,10 @@ AI_CHECKER_PROMPTS = {
             <h2>Is any part of the content outdated or no longer valid?</h2>
             <h2>Can the content be simplified or made clearer without losing meaning?</h2>
             <hr>
-            <h2>Veredict</h2>
+            <h2>Verdict</h2>
                 ✅ Information is accurate and well-structured.
                 ⚠️ Minor issues or room for improvement.
-                ❌ Factual errors found that need correction.</h2>
+                ❌ Factual errors found that need correction.
             <hr>
             <h2>Suggest any improvements to make this card more effective for studying.</h2>
         </output_format>
@@ -175,12 +170,12 @@ AI_CHECKER_PROMPTS = {
         <output_details>
             Keep your explanation clear and concise.
             You must respond in American English.
-            Never use markdown formatting or markdown bullets. 
+            Never use markdown formatting or markdown bullets.
             The response must always be formatted using HTML tags.
             Whenever convenient, use HTML lists (enumerated or bullet points) and bold text to make your response easier to read.
-        </output_details>   
-    """,
-    "pt_br": """
+        </output_details>
+    """),
+    "pt_br": cleandoc("""
         <command>
             Estou estudando com flashcards e preciso de ajuda para verificar a qualidade deste.
         </command>
@@ -206,12 +201,12 @@ AI_CHECKER_PROMPTS = {
         <output_details>
             Mantenha sua explicação clara e concisa.
             Você deve responder em Português brasileiro.
-            Nunca use formatação markdown ou marcadores markdown. 
+            Nunca use formatação markdown ou marcadores markdown.
             A resposta deve sempre ser formatada usando tags HTML.
             Sempre que conveniente, use listas HTML (numeradas ou com marcadores) e texto em negrito para facilitar a leitura da sua resposta.
-        </output_details>   
-    """,
-    "es_la": """
+        </output_details>
+    """),
+    "es_la": cleandoc("""
         <command>
             Estoy estudiando con tarjetas de memoria y necesito ayuda para verificar la calidad de esta.
         </command>
@@ -237,9 +232,39 @@ AI_CHECKER_PROMPTS = {
         <output_details>
             Mantén tu explicación clara y concisa.
             Usted debe responder en español latino.
-            Nunca uses formato markdown ni viñetas markdown. 
+            Nunca uses formato markdown ni viñetas markdown.
             La respuesta debe estar siempre formateada usando etiquetas HTML.
             Siempre que sea conveniente, usa listas HTML (numeradas o con viñetas) y texto en negrita para facilitar la lectura de tu respuesta.
-        </output_details>   
-    """,
+        </output_details>
+    """),
 }
+
+# Mistakes in the default prompts of older versions
+_CORRECTIONS = {
+    "<h2>Veredict</h2>": "<h2>Verdict</h2>",
+    "need correction.</h2>": "need correction.",
+    "<h2>Que exemplos, contextos": "<h2>A que exemplos, contextos",
+}
+
+
+def default_prompt(prompts: dict[str, str], language: str) -> str:
+    """Returns the default prompt for a language, or the English one."""
+    return prompts.get(language, prompts["en_us"])
+
+
+def custom_prompt(prompts: dict[str, str], text: str) -> str:
+    """
+    Returns a prompt if the user wrote it, or "" if it is one of the default prompts.
+
+    Older versions stored the default prompt as if the user had written it, so it never
+    changed with the language or with an update.
+    """
+    is_default = _content(text) in [[], *map(_content, prompts.values())]
+    return "" if is_default else text
+
+
+def _content(text: str) -> list[str]:
+    """Returns the lines of a prompt in a form that can be compared."""
+    for mistake, correction in _CORRECTIONS.items():
+        text = text.replace(mistake, correction)
+    return [line.strip() for line in text.splitlines() if line.strip()]

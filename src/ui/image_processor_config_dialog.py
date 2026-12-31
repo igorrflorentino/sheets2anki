@@ -1,600 +1,324 @@
-"""
-Image Processor Configuration Dialog for Sheets2Anki
+"""Settings of the Image Processor, and instructions to install its script."""
 
-Allows users to configure the automatic image processing feature:
-- Enable/disable image processing
-- Configure ImgBB API key
-- Configure Google Apps Script Web App URL
-- Test configuration
+import re
+from collections.abc import Callable
+from typing import Any
 
-Author: Sheets2Anki Team
-"""
-
-import json
-
+from ..background import OperationCancelled
+from ..background import run_off_thread
+from ..compat import AlignLeft
 from ..compat import DialogAccepted
-from ..compat import QApplication
+from ..compat import Frame_NoFrame
 from ..compat import QCheckBox
 from ..compat import QDialog
-from ..compat import QFrame
+from ..compat import QGroupBox
 from ..compat import QHBoxLayout
 from ..compat import QLabel
 from ..compat import QLineEdit
 from ..compat import QPushButton
 from ..compat import QScrollArea
-from ..compat import QTextEdit
 from ..compat import QVBoxLayout
 from ..compat import QWidget
+from ..compat import TextFormat_PlainText
+from ..compat import copy_text
 from ..compat import mw
 from ..compat import safe_exec_dialog
 from ..config_manager import get_image_processor_config
 from ..config_manager import set_image_processor_config
+from ..image_processor import ImageProcessorError
+from ..image_processor import check_imgbb_key
+from ..image_processor import check_web_app
+from ..image_processor_script import script_for
+from ..screen_fit import resize_within_screen
 from ..styled_messages import StyledMessageBox
 from ..theme import base_dialog_qss
 from ..theme import get_colors
 from ..theme import make_header
 from ..theme import primary_button_qss
 from ..theme import secondary_button_qss
+from .after_saving import show_settings_not_saved
+from .secret_input import make_secret_row
+
+_WEB_APP_URL = re.compile(r"https://script\.google\.com/[\w./-]+/exec", re.ASCII)
+_KEY_HELP = (
+    "Get your free API key at <a href='https://api.imgbb.com'>api.imgbb.com</a>. Everybody "
+    "who knows the link of an image on ImgBB can open it."
+)
+_INSTALLATION = (
+    "<ol style='margin-left: -20px;'>"
+    "<li>Enter your ImgBB API key above, then copy the script.</li>"
+    "<li>Go to <a href='https://script.google.com'>script.google.com</a> → New project → "
+    "replace the code with the script → Save.</li>"
+    "<li>Deploy → New deployment → Web app → Execute as: Me → Who has access: Anyone → "
+    "Deploy.</li>"
+    "<li>Copy the Web App URL and paste it below.</li>"
+    "</ol>"
+    "To update the script, paste it over the old one, then: Deploy → Manage deployments → "
+    "Edit → Version: New version → Deploy."
+)
+_TEST_HELP = "Checks the API key and the Web App."
 
 
 class ImageProcessorConfigDialog(QDialog):
-    """Dialog for configuring the Image Processor feature."""
+    """Lets the user set up and test the upload of images."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent or mw)
+    def __init__(self, parent: Any = None) -> None:
+        super().__init__(parent)
         self.setWindowTitle("Configure Image Processor")
-        self.setMinimumSize(700, 550)
-        self.resize(750, 550)
-
-        # Load current configuration
-        self.config = get_image_processor_config()
-
-        self._setup_colors()
-        self._setup_ui()
-        self._apply_styles()
-        self.setStyleSheet(self.styleSheet() + base_dialog_qss(self.colors))
-
-    def _setup_colors(self):
-        """Sets up color scheme based on theme."""
+        self.setMinimumSize(700, 400)
+        resize_within_screen(self, 750, 700)
         self.colors = get_colors()
+        self.setStyleSheet(self._stylesheet() + base_dialog_qss(self.colors))
+        config = get_image_processor_config()
 
-    def _apply_styles(self):
-        """Applies styles to the dialog."""
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {self.colors['bg']};
-                color: {self.colors['text']};
-            }}
-            QLineEdit {{
-                background-color: {self.colors['card_bg']};
-                color: {self.colors['text']};
-                border: 1px solid {self.colors['border']};
-                border-radius: 6px;
-                padding: 8px 12px;
-                font-size: 12pt;
-            }}
-            QLineEdit:focus {{
-                border-color: {self.colors['accent_primary']};
-            }}
-            QCheckBox {{
-                color: {self.colors['text']};
-                font-size: 12pt;
-                spacing: 8px;
-            }}
-            QTextEdit {{
-                background-color: {self.colors['list_bg']};
-                color: {self.colors['text']};
-                border: 1px solid {self.colors['border']};
-                border-radius: 6px;
-                padding: 8px;
-                font-size: 12pt;
-            }}
-            QScrollArea {{
-                border: none;
-                background-color: {self.colors['bg']};
-            }}
-            QScrollArea > QWidget > QWidget {{
-                background-color: {self.colors['bg']};
-            }}
-        """)
-
-    def _setup_ui(self):
-        """Sets up the user interface."""
-        main_layout = QVBoxLayout()
-        main_layout.setSpacing(0)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-
-        # Create scroll area for content
-        from ..compat import ScrollBarAlwaysOff
-
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        scroll_area.setHorizontalScrollBarPolicy(ScrollBarAlwaysOff)
-
-        # Content widget (scrollable)
-        content_widget = QWidget()
-        content_layout = QVBoxLayout(content_widget)
-        content_layout.setSpacing(15)
-        content_layout.setContentsMargins(20, 20, 20, 20)
-
-        # Header section
-        content_layout.addWidget(
+        content = QWidget()
+        content.setObjectName("content")
+        sections = QVBoxLayout(content)
+        sections.setSpacing(15)
+        sections.setContentsMargins(10, 10, 10, 10)
+        sections.addWidget(
             make_header(
                 self.colors,
                 "Automatic Image Processing",
-                "Deploy a script once at script.google.com — it works for all your spreadsheets. Images in the 'HTML IMAGE' column are uploaded to ImgBB and converted to HTML tags.",
+                "Before each synchronization, the images in the 'IMAGE' column of your "
+                "spreadsheets are uploaded to ImgBB, and their links are written into the "
+                "'HTML IMAGE' column.",
             )
         )
-
-        # Enable checkbox
         self.enable_checkbox = QCheckBox("Enable automatic image processing")
-        self.enable_checkbox.setStyleSheet(f"""
+        self.enable_checkbox.setChecked(config["enabled"])
+        sections.addWidget(self.enable_checkbox)
+        sections.addWidget(self._make_key_section(config["imgbb_api_key"]))
+        sections.addWidget(self._make_script_section(config["webapp_url"]))
+        sections.addWidget(self._make_test_section())
+        sections.addStretch()
+
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(Frame_NoFrame)
+        scroll_area.setWidget(content)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.addWidget(scroll_area)
+        layout.addLayout(self._make_buttons())
+
+    # =========================================================================
+    # INTERFACE
+    # =========================================================================
+
+    def _stylesheet(self) -> str:
+        c = self.colors
+        return f"""
+            QDialog, QScrollArea, QWidget#content {{ background-color: {c['bg']}; }}
+            QLabel {{ color: {c['text']}; font-size: 12pt; }}
             QCheckBox {{
+                color: {c['text']};
+                background-color: {c['card_bg']};
+                border: 1px solid {c['border']};
+                border-radius: 8px;
+                padding: 12px;
+                spacing: 8px;
                 font-size: 13pt;
                 font-weight: bold;
-                color: {self.colors['text']};
-                padding: 12px;
-                background-color: {self.colors['card_bg']};
-                border: 1px solid {self.colors['border']};
-                border-radius: 8px;
             }}
-        """)
-        self.enable_checkbox.stateChanged.connect(self._on_enable_changed)
-        content_layout.addWidget(self.enable_checkbox)
-
-        # Setup Guide section
-        setup_section = self._create_setup_section()
-        content_layout.addWidget(setup_section)
-
-        # API Configuration section
-        api_section = self._create_api_section()
-        content_layout.addWidget(api_section)
-
-        # Processing Options section
-        options_section = self._create_options_section()
-        content_layout.addWidget(options_section)
-
-        # Test section
-        test_section = self._create_test_section()
-        content_layout.addWidget(test_section)
-
-        content_layout.addStretch()
-
-        # Set content to scroll area
-        scroll_area.setWidget(content_widget)
-        main_layout.addWidget(scroll_area)
-
-        # Buttons (fixed at bottom)
-        buttons_layout = QHBoxLayout()
-        buttons_layout.setContentsMargins(20, 10, 20, 20)
-
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.setStyleSheet(secondary_button_qss(self.colors))
-        cancel_btn.clicked.connect(self.reject)
-
-        save_btn = QPushButton("✓ Save")
-        save_btn.setStyleSheet(primary_button_qss(self.colors, "success"))
-        save_btn.clicked.connect(self._save_settings)
-        save_btn.setDefault(True)
-
-        buttons_layout.addStretch()
-        buttons_layout.addWidget(cancel_btn)
-        buttons_layout.addWidget(save_btn)
-
-        main_layout.addLayout(buttons_layout)
-        self.setLayout(main_layout)
-
-        # Load settings
-        self._load_settings()
-
-    def _create_setup_section(self):
-        """Creates the setup guide section with copy script button."""
-        from ..compat import QGroupBox
-
-        section = QGroupBox("Setup Guide (one-time)")
-
-        layout = QVBoxLayout()
-        layout.setSpacing(10)
-
-        # Step-by-step instructions
-        steps_label = QLabel(
-            "<b>Step 1:</b> Copy the script below<br>"
-            "<b>Step 2:</b> Go to <a href='https://script.google.com'>script.google.com</a> → New project → Paste → Save<br>"
-            "<b>Step 3:</b> Deploy → New deployment → Web app → Execute as: Me, Access: Anyone → Deploy<br>"
-            "<b>Step 4:</b> Copy the Web App URL and paste it below"
-        )
-        steps_label.setWordWrap(True)
-        steps_label.setOpenExternalLinks(True)
-        steps_label.setStyleSheet(
-            f"color: {self.colors['text']}; font-size: 11pt; line-height: 1.5;"
-        )
-        layout.addWidget(steps_label)
-
-        # Copy script button
-        copy_btn = QPushButton("Copy Script to Clipboard")
-        copy_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self.colors['accent_primary']};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 10px 20px;
-                font-size: 12pt;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: {self.colors['primary_dark']};
-            }}
-        """)
-        copy_btn.clicked.connect(self._copy_script_to_clipboard)
-        layout.addWidget(copy_btn)
-
-        section.setLayout(layout)
-        return section
-
-    def _create_api_section(self):
-        """Creates API configuration section."""
-        from ..compat import QGroupBox
-
-        section = QGroupBox("Configuration")
-
-        layout = QVBoxLayout()
-        layout.setSpacing(12)
-
-        # ImgBB API Key
-        imgbb_label = QLabel("ImgBB API Key")
-        imgbb_label.setStyleSheet(
-            f"font-weight: bold; color: {self.colors['text']}; font-size: 12pt;"
-        )
-        layout.addWidget(imgbb_label)
-
-        imgbb_help = QLabel("Get your free API key at: api.imgbb.com")
-        imgbb_help.setStyleSheet(
-            f"color: {self.colors['text_secondary']}; font-size: 12pt;"
-        )
-        layout.addWidget(imgbb_help)
-
-        imgbb_input_layout = QHBoxLayout()
-        self.imgbb_input = QLineEdit()
-        self.imgbb_input.setPlaceholderText("Enter your ImgBB API key...")
-        self.imgbb_input.setEchoMode(QLineEdit.EchoMode.Password)
-        imgbb_input_layout.addWidget(self.imgbb_input)
-
-        self.imgbb_show_btn = QPushButton("Show")
-        self.imgbb_show_btn.setMaximumWidth(80)
-        self.imgbb_show_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self.colors['button_bg']};
-                color: {self.colors['text']};
-                border: 1px solid {self.colors['border']};
+            QCheckBox::indicator {{ width: 18px; height: 18px; }}
+            QLineEdit {{
+                background-color: {c['input_bg']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
                 border-radius: 6px;
                 padding: 8px 12px;
                 font-size: 12pt;
             }}
-            QPushButton:hover {{
-                background-color: {self.colors['button_hover']};
-            }}
-        """)
-        self.imgbb_show_btn.clicked.connect(self._toggle_imgbb_visibility)
-        imgbb_input_layout.addWidget(self.imgbb_show_btn)
-
-        layout.addLayout(imgbb_input_layout)
-
-        # Separator
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"background-color: {self.colors['border']};")
-        sep.setFixedHeight(1)
-        layout.addWidget(sep)
-
-        # Web App URL
-        webapp_label = QLabel("Google Apps Script Web App URL")
-        webapp_label.setStyleSheet(
-            f"font-weight: bold; color: {self.colors['text']}; font-size: 12pt;"
-        )
-        layout.addWidget(webapp_label)
-
-        webapp_help = QLabel(
-            "Go to script.google.com → New project → paste ImageProcessor.gs → Deploy as Web App. "
-            "One deployment works for all your spreadsheets."
-        )
-        webapp_help.setWordWrap(True)
-        webapp_help.setStyleSheet(
-            f"color: {self.colors['text_secondary']}; font-size: 12pt;"
-        )
-        layout.addWidget(webapp_help)
-
-        self.webapp_url_input = QLineEdit()
-        self.webapp_url_input.setPlaceholderText(
-            "https://script.google.com/macros/s/.../exec"
-        )
-        layout.addWidget(self.webapp_url_input)
-
-        section.setLayout(layout)
-        return section
-
-    def _create_options_section(self):
-        """Creates processing options section."""
-        from ..compat import QGroupBox
-
-        section = QGroupBox("Processing Options")
-
-        layout = QVBoxLayout()
-        layout.setSpacing(10)
-
-        self.auto_process_checkbox = QCheckBox(
-            "Process images automatically during each sync"
-        )
-        self.auto_process_checkbox.setToolTip(
-            "When enabled, images will be uploaded and converted automatically before syncing."
-        )
-        layout.addWidget(self.auto_process_checkbox)
-
-        # Info box
-        info_label = QLabel(
-            "💡 Images are never deleted from your spreadsheet — only HTML tags are added. "
-            "Already-processed images are skipped automatically."
-        )
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet(f"""
-            background-color: rgba(33, 150, 243, 0.15);
-            border: 1px solid {self.colors['accent_primary']};
-            border-radius: 6px;
-            padding: 10px 14px;
-            font-size: 12pt;
-            color: {self.colors['text']};
-        """)
-        layout.addWidget(info_label)
-
-        section.setLayout(layout)
-        return section
-
-    def _create_test_section(self):
-        """Creates test section."""
-        from ..compat import QGroupBox
-
-        section = QGroupBox("Status & Testing")
-
-        layout = QVBoxLayout()
-        layout.setSpacing(10)
-
-        # Test button
-        buttons_row = QHBoxLayout()
-
-        test_btn = QPushButton("Test Configuration")
-        test_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self.colors['accent_primary']};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 10px 20px;
+            QLineEdit:focus {{ border-color: {c['accent_primary']}; }}
+            QGroupBox QPushButton {{
+                background-color: {c['button_bg']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
+                border-radius: 6px;
+                padding: 8px 12px;
                 font-size: 12pt;
-                font-weight: bold;
             }}
-            QPushButton:hover {{
-                background-color: {self.colors['primary_dark']};
-            }}
-            QPushButton:disabled {{
-                background-color: {self.colors['border']};
-                color: {self.colors['text_secondary']};
-            }}
-        """)
-        test_btn.clicked.connect(self._test_configuration)
-        buttons_row.addWidget(test_btn)
+            QGroupBox QPushButton:hover {{ background-color: {c['button_hover']}; }}
+        """
 
-        buttons_row.addStretch()
+    def _make_text(self, html: str) -> QLabel:
+        accent = self.colors["accent_primary"]
+        label = QLabel(html.replace("<a ", f"<a style='color: {accent};' "))
+        label.setWordWrap(True)
+        label.setOpenExternalLinks(True)
+        return label
 
-        layout.addLayout(buttons_row)
+    def _make_action(self, text: str, function: Callable[[], None]) -> QPushButton:
+        button = QPushButton(text)
+        button.setStyleSheet(primary_button_qss(self.colors))
+        button.clicked.connect(lambda _: function())
+        return button
 
-        self.status_text = QTextEdit()
-        self.status_text.setReadOnly(True)
-        self.status_text.setMaximumHeight(100)
-        self.status_text.setPlainText(
-            "💡 Quick Start:\n"
-            "1. Get free ImgBB API key from api.imgbb.com\n"
-            "2. Go to script.google.com → New project → paste ImageProcessor.gs\n"
-            "3. Deploy as Web App (Execute as: Me, Access: Anyone)\n"
-            "4. Paste the Web App URL above → Test Configuration"
-        )
-        layout.addWidget(self.status_text)
-
-        self.test_btn = test_btn
-
-        section.setLayout(layout)
+    def _make_key_section(self, key: str) -> QGroupBox:
+        self.key_input = QLineEdit(key)
+        self.key_input.setPlaceholderText("Enter your ImgBB API key...")
+        section = QGroupBox("ImgBB API Key")
+        layout = QVBoxLayout(section)
+        layout.setSpacing(10)
+        layout.addWidget(self._make_text(_KEY_HELP))
+        layout.addLayout(make_secret_row(self.key_input))
         return section
 
-    def _load_settings(self):
-        """Loads current settings into the form."""
-        self.enable_checkbox.setChecked(self.config.get("enabled", False))
-        self.imgbb_input.setText(self.config.get("imgbb_api_key", ""))
-        self.webapp_url_input.setText(self.config.get("webapp_url", ""))
-        self.auto_process_checkbox.setChecked(self.config.get("auto_process", True))
-        self._on_enable_changed()
+    def _make_script_section(self, url: str) -> QGroupBox:
+        self.url_input = QLineEdit(url)
+        self.url_input.setPlaceholderText("https://script.google.com/macros/s/.../exec")
+        section = QGroupBox("Google Apps Script (once for all your spreadsheets)")
+        layout = QVBoxLayout(section)
+        layout.setSpacing(10)
+        layout.addWidget(self._make_text(_INSTALLATION))
+        layout.addWidget(
+            self._make_action("Copy Script to Clipboard", self._copy_script)
+        )
+        layout.addWidget(self._make_text("<b>Web App URL</b>"))
+        layout.addWidget(self.url_input)
+        return section
 
-    def _on_enable_changed(self):
-        """Handles enable/disable checkbox state change."""
-        enabled = self.enable_checkbox.isChecked()
-        self.imgbb_input.setEnabled(enabled)
-        self.imgbb_show_btn.setEnabled(enabled)
-        self.webapp_url_input.setEnabled(enabled)
-        self.auto_process_checkbox.setEnabled(enabled)
-        self.test_btn.setEnabled(enabled)
+    def _make_test_section(self) -> QGroupBox:
+        self.test_button = self._make_action("Test Configuration", self._test)
+        self.test_result = QLabel(_TEST_HELP)
+        self.test_result.setTextFormat(TextFormat_PlainText)
+        self.test_result.setWordWrap(True)
+        for field in (self.key_input, self.url_input):
+            # The result is only valid for what was tested.
+            field.textChanged.connect(lambda _: self.test_result.setText(_TEST_HELP))
+        section = QGroupBox("Test")
+        layout = QVBoxLayout(section)
+        layout.setSpacing(10)
+        layout.addWidget(self.test_button, alignment=AlignLeft)
+        layout.addWidget(self.test_result)
+        return section
 
-    def _copy_script_to_clipboard(self):
-        """Copies the Google Apps Script content to the clipboard."""
-        from ..image_processor_script import APPS_SCRIPT_CONTENT
+    def _make_buttons(self) -> QHBoxLayout:
+        cancel_button = QPushButton("Cancel")
+        cancel_button.setStyleSheet(secondary_button_qss(self.colors))
+        cancel_button.clicked.connect(self.reject)
+        save_button = QPushButton("✓ Save")
+        save_button.setStyleSheet(primary_button_qss(self.colors, "success"))
+        save_button.setDefault(True)
+        save_button.clicked.connect(lambda _: self._save())
+        row = QHBoxLayout()
+        row.setContentsMargins(10, 10, 10, 0)
+        row.addStretch()
+        row.addWidget(cancel_button)
+        row.addWidget(save_button)
+        return row
 
-        clipboard = QApplication.clipboard()
-        clipboard.setText(APPS_SCRIPT_CONTENT.strip())
+    # =========================================================================
+    # SCRIPT
+    # =========================================================================
 
+    def _entered(self) -> tuple[str, str]:
+        """Returns the key and the URL."""
+        return self.key_input.text().strip(), self.url_input.text().strip()
+
+    def _copy_script(self) -> None:
+        key, _ = self._entered()
+        if not key:
+            StyledMessageBox.warning(
+                self,
+                "ImgBB API Key Required",
+                "Please enter your ImgBB API key first. The script only answers requests "
+                "with this key, so that nobody else can use it.",
+            )
+            return
+        copy_text(script_for(key))
         StyledMessageBox.success(
             self,
             "Script Copied!",
             "The Google Apps Script has been copied to your clipboard.",
-            detailed_text=(
-                "Now go to script.google.com → New project → "
-                "paste the script → Save → Deploy as Web App."
+            "Go to script.google.com to paste it. This window stays open.\n\n"
+            "If you change the ImgBB API key later, copy the script again.",
+        )
+
+    # =========================================================================
+    # TEST
+    # =========================================================================
+
+    def _test(self) -> None:
+        self.test_button.setEnabled(False)
+        self.test_result.clear()
+        try:
+            self._run_test(*self._entered())
+        except OperationCancelled:
+            pass  # The user closed the dialog, or changed what is being tested.
+        except ImageProcessorError as e:
+            self._report(f"❌ {e}")
+        finally:
+            self.test_button.setEnabled(True)
+
+    def _run_test(self, key: str, url: str) -> None:
+        if not key or not url:
+            raise ImageProcessorError(
+                "Enter the ImgBB API key and the Web App URL first."
+            )
+        self._check("ImgBB API key", check_imgbb_key, key)
+        self._report("✓ The ImgBB API key is valid.")
+        is_current = self._check("Web App", check_web_app, url, key)
+        self._report("✓ The Web App answers.")
+        if is_current:
+            self._report("✅ Everything works. You can save the settings.")
+        else:
+            self._report(
+                "⚠️ Another version of the script is installed. Copy the script and "
+                "update it as described above."
+            )
+
+    def _check(self, what: str, function: Callable[..., Any], *args: str) -> Any:
+        self._report(f"Checking the {what}...")
+        tested = self._entered()
+        return run_off_thread(
+            function,
+            *args,
+            is_cancelled=lambda: not self.isVisible() or self._entered() != tested,
+        )
+
+    def _report(self, line: str) -> None:
+        """Shows a line. It replaces the one that said what was being checked."""
+        lines = self.test_result.text().splitlines()
+        if lines and lines[-1].startswith("Checking"):
+            lines.pop()
+        self.test_result.setText("\n".join([*lines, line]))
+
+    # =========================================================================
+    # SAVING
+    # =========================================================================
+
+    def _save(self) -> None:
+        enabled = self.enable_checkbox.isChecked()
+        key, url = self._entered()
+        problem = ""
+        if enabled and not key:
+            problem = "The ImgBB API key is missing."
+        elif enabled and not _WEB_APP_URL.fullmatch(url):
+            problem = (
+                "The Web App URL is missing or incomplete. It looks like this:\n"
+                "https://script.google.com/macros/s/.../exec"
+            )
+        if problem:
+            StyledMessageBox.warning(self, "Missing Configuration", problem)
+            return
+        if not set_image_processor_config(enabled, key, url):
+            show_settings_not_saved(self)
+            return
+        StyledMessageBox.success(
+            self,
+            "Configuration Saved",
+            (
+                "Images are now processed before each synchronization."
+                if enabled
+                else "Images are no longer processed."
             ),
         )
-
-    def _toggle_imgbb_visibility(self):
-        """Toggles visibility of the ImgBB API key."""
-        if self.imgbb_input.echoMode() == QLineEdit.EchoMode.Password:
-            self.imgbb_input.setEchoMode(QLineEdit.EchoMode.Normal)
-            self.imgbb_show_btn.setText("Hide")
-        else:
-            self.imgbb_input.setEchoMode(QLineEdit.EchoMode.Password)
-            self.imgbb_show_btn.setText("Show")
-
-    def _test_configuration(self):
-        """Tests the current configuration."""
-        self.status_text.setPlainText("🧪 Testing configuration...\n")
-        self.test_btn.setEnabled(False)
-        mw.app.processEvents()
-
-        # 1. Check ImgBB API key
-        imgbb_key = self.imgbb_input.text().strip()
-        if not imgbb_key:
-            self.status_text.append("❌ ImgBB API key is required")
-            self.test_btn.setEnabled(True)
-            return
-
-        self.status_text.append("Validating ImgBB API key...")
-        mw.app.processEvents()
-
-        try:
-            import urllib.parse
-            import urllib.request
-
-            # Test ImgBB with a 1x1 transparent PNG
-            test_image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-
-            data = urllib.parse.urlencode(
-                {"key": imgbb_key, "image": test_image}
-            ).encode("utf-8")
-
-            req = urllib.request.Request("https://api.imgbb.com/1/upload", data=data)
-            with urllib.request.urlopen(req, timeout=10) as response:
-                result = json.loads(response.read().decode("utf-8"))
-
-                if result.get("success"):
-                    self.status_text.append("✓ ImgBB API key is valid")
-                else:
-                    error_msg = result.get("error", {}).get("message", "Unknown error")
-                    self.status_text.append(
-                        f"❌ ImgBB API key test failed: {error_msg}"
-                    )
-                    self.test_btn.setEnabled(True)
-                    return
-        except Exception as e:
-            self.status_text.append(f"❌ ImgBB validation failed: {str(e)[:100]}")
-            self.test_btn.setEnabled(True)
-            return
-
-        mw.app.processEvents()
-
-        # 2. Check Web App URL
-        webapp_url = self.webapp_url_input.text().strip()
-        if not webapp_url:
-            self.status_text.append("❌ Web App URL is required")
-            self.test_btn.setEnabled(True)
-            return
-
-        if not webapp_url.startswith("https://script.google.com/"):
-            self.status_text.append(
-                "⚠️ URL doesn't look like a Google Apps Script Web App URL"
-            )
-            self.status_text.append(
-                "  Expected: https://script.google.com/macros/s/.../exec"
-            )
-
-        self.status_text.append("\nTesting Web App connectivity...")
-        mw.app.processEvents()
-
-        try:
-            req = urllib.request.Request(webapp_url)
-            with urllib.request.urlopen(req, timeout=15) as response:
-                result = json.loads(response.read().decode("utf-8"))
-
-                if result.get("success"):
-                    version = result.get("version", "unknown")
-                    self.status_text.append(f"✓ Web App is reachable (v{version})")
-                else:
-                    self.status_text.append(
-                        "⚠️ Web App responded but returned unexpected data"
-                    )
-        except Exception as e:
-            self.status_text.append(f"❌ Could not reach Web App: {str(e)[:100]}")
-            self.status_text.append(
-                "Make sure the script is deployed as a Web App with 'Anyone' access"
-            )
-            self.test_btn.setEnabled(True)
-            return
-
-        # All tests passed!
-        self.status_text.append("\n" + "=" * 40)
-        self.status_text.append("✅ Configuration is valid!")
-        self.status_text.append("\n• ImgBB API key: Valid ✓")
-        self.status_text.append("• Web App URL: Reachable ✓")
-        self.status_text.append("\nYou can save and use the Image Processor.")
-
-        self.test_btn.setEnabled(True)
-
-    def _save_settings(self):
-        """Saves the configuration."""
-        enabled = self.enable_checkbox.isChecked()
-        imgbb_key = self.imgbb_input.text().strip()
-        webapp_url = self.webapp_url_input.text().strip()
-        auto_process = self.auto_process_checkbox.isChecked()
-
-        if enabled:
-            if not imgbb_key:
-                StyledMessageBox.warning(
-                    self,
-                    "Missing Configuration",
-                    "ImgBB API key is required when Image Processor is enabled.",
-                )
-                return
-
-            if not webapp_url:
-                StyledMessageBox.warning(
-                    self,
-                    "Missing Configuration",
-                    "Google Apps Script Web App URL is required when Image Processor is enabled.",
-                )
-                return
-
-        success = set_image_processor_config(
-            enabled=enabled,
-            imgbb_api_key=imgbb_key,
-            webapp_url=webapp_url,
-            auto_process=auto_process,
-        )
-
-        if success:
-            if enabled and auto_process:
-                msg = "Images will be processed automatically during sync."
-            elif not enabled:
-                msg = "Image Processor is now disabled."
-            else:
-                msg = "Image Processor enabled, but auto-process is off."
-
-            StyledMessageBox.success(
-                self,
-                "Configuration Saved",
-                "Image Processor configuration saved successfully!",
-                detailed_text=msg,
-            )
-            self.accept()
-        else:
-            StyledMessageBox.critical(
-                self, "Save Error", "Failed to save Image Processor configuration."
-            )
+        self.accept()
 
 
-def show_image_processor_config():
-    """Shows the Image Processor configuration dialog."""
-    dialog = ImageProcessorConfigDialog()
-    return safe_exec_dialog(dialog) == DialogAccepted
+def show_image_processor_config() -> bool:
+    """Shows the dialog. Returns whether the user saved the settings."""
+    return safe_exec_dialog(ImageProcessorConfigDialog(mw)) == DialogAccepted

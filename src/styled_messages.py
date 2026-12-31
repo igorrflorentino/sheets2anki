@@ -1,32 +1,48 @@
-"""
-Styled message boxes for Sheets2Anki.
+"""Message boxes in the add-on's own style, instead of the plain ``QMessageBox``.
 
-This module provides a consistent, beautiful UI for alerts and messages,
-matching the application's design system.
+Texts are shown exactly as they are, never as HTML: they quote names and error messages,
+and ``<urlopen error ...>`` would otherwise disappear.
 """
+
+from typing import Any
 
 from .compat import AlignCenter
-from .compat import AlignLeft
+from .compat import DialogAccepted
 from .compat import QDialog
 from .compat import QHBoxLayout
 from .compat import QLabel
 from .compat import QPushButton
-from .compat import Qt
+from .compat import QTextEdit
 from .compat import QVBoxLayout
 from .compat import QWidget
+from .compat import TextFormat_PlainText
+from .compat import not_none
 
-# The color palette now lives in the shared design-system module (src/theme.py); the
-# canonical token values are preserved there, so message boxes render unchanged.
 try:
+    from .screen_fit import ShrinkableArea
+    from .screen_fit import breakable
+    from .screen_fit import resize_to_contents
     from .theme import get_colors
-except ImportError:  # pragma: no cover - direct-import fallback for tests
+except ImportError:  # pragma: no cover - direct import
+    from screen_fit import ShrinkableArea
+    from screen_fit import breakable
+    from screen_fit import resize_to_contents
     from theme import get_colors
+
+# In pixels
+_MIN_WIDTH = 420
+_MAX_WIDTH = 550
+_MARGIN = 24
+_PADDING = 8
+_MAX_DETAILS_HEIGHT = 260
 
 
 class StyledMessageBox(QDialog):
     """
-    A custom, styled message box to replace standard QMessageBox.
-    Supports Info, Warning, Error, Question types.
+    A message, with buttons to answer it.
+
+    Use the static methods: ``information``, ``success``, ``warning`` and ``critical``
+    show a message with an OK button, ``question`` returns the answer.
     """
 
     INFO = "info"
@@ -35,276 +51,234 @@ class StyledMessageBox(QDialog):
     QUESTION = "question"
     SUCCESS = "success"
 
+    # Icon and background of the header
+    _KINDS = {
+        INFO: ("ℹ️", "primary_light"),
+        WARNING: ("⚠️", "warning_light"),
+        ERROR: ("❌", "error_light"),
+        QUESTION: ("❓", "primary_light"),
+        SUCCESS: ("✅", "success_light"),
+    }
+
     def __init__(
         self,
-        parent=None,
-        title="",
-        text="",
-        message_type=INFO,
-        buttons=None,
-        detailed_text="",
-    ):
+        parent: Any = None,
+        title: str = "",
+        text: str = "",
+        message_type: str = INFO,
+        detailed_text: str = "",
+        yes_text: str = "OK",
+        no_text: str = "",
+        destructive: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setMinimumWidth(420)
-        self.setMaximumWidth(550)
-
+        self.setMinimumWidth(_MIN_WIDTH)
+        self.setMaximumWidth(_MAX_WIDTH)
         self.colors = get_colors()
-        self.message_type = message_type
-
-        self._setup_styles()
-        self._setup_ui(title, text, detailed_text, buttons)
-
-    def _setup_styles(self):
         self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {self.colors['background']};
-            }}
-            QLabel {{
-                color: {self.colors['text_primary']};
-            }}
+            QDialog {{ background-color: {self.colors['background']}; }}
+            QLabel {{ color: {self.colors['text_primary']}; }}
         """)
 
-    def _get_icon_and_color(self):
-        if self.message_type == self.INFO:
-            return "ℹ️", self.colors["primary"], self.colors["primary_light"]
-        elif self.message_type == self.WARNING:
-            return "⚠️", self.colors["warning"], self.colors["warning_light"]
-        elif self.message_type == self.ERROR:
-            return "❌", self.colors["error"], self.colors["error_light"]
-        elif self.message_type == self.QUESTION:
-            return "❓", self.colors["primary"], self.colors["primary_light"]
-        elif self.message_type == self.SUCCESS:
-            return "✅", self.colors["success"], self.colors["success_light"]
-        return "ℹ️", self.colors["text_secondary"], self.colors["background_secondary"]
-
-    def _setup_ui(self, title, text, detailed_text, buttons):
-        layout = QVBoxLayout()
+        layout = QVBoxLayout(self)
         layout.setSpacing(0)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._make_header(title, message_type))
+        layout.addWidget(self._make_content(text, detailed_text), 1)
+        layout.addWidget(self._make_buttons(yes_text, no_text, destructive))
+        # Not earlier: Qt only keeps to a default button that is in the window already.
+        self._default.setDefault(True)
+        self._default.setFocus()
+        resize_to_contents(self, _MIN_WIDTH)
 
-        # === Header Area with Icon ===
-        header_widget = QWidget()
-        header_widget.setObjectName("msgHeader")
-        icon_char, type_color, type_bg = self._get_icon_and_color()
-        header_widget.setStyleSheet(f"""
+    def _make_label(self, text: str, style: str) -> QLabel:
+        label = QLabel(breakable(text))
+        label.setTextFormat(TextFormat_PlainText)
+        label.setStyleSheet(style)
+        label.setWordWrap(True)
+        return label
+
+    def _make_header(self, title: str, message_type: str) -> QWidget:
+        icon, background = self._KINDS[message_type]
+        header = QWidget()
+        header.setObjectName("msgHeader")
+        header.setStyleSheet(f"""
             QWidget#msgHeader {{
-                background-color: {type_bg};
+                background-color: {self.colors[background]};
                 border-bottom: 1px solid {self.colors['border_light']};
             }}
         """)
-        header_layout = QHBoxLayout(header_widget)
-        header_layout.setContentsMargins(24, 20, 24, 20)
-        header_layout.setSpacing(16)
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(16)
 
-        # Icon
-        icon_label = QLabel(icon_char)
-        icon_label.setStyleSheet("""
-            font-size: 32px;
-            background: transparent;
-        """)
+        icon_label = QLabel(icon)
+        icon_label.setStyleSheet("font-size: 32px; background: transparent;")
         icon_label.setAlignment(AlignCenter)
-        header_layout.addWidget(icon_label)
+        layout.addWidget(icon_label)
 
-        # Title
-        title_label = QLabel(title)
-        title_label.setStyleSheet(f"""
+        style = f"""
             font-size: 18px;
             font-weight: bold;
             color: {self.colors['text_primary']};
             background: transparent;
-        """)
-        title_label.setWordWrap(True)
-        header_layout.addWidget(title_label, 1)  # Stretch to fill
+        """
+        layout.addWidget(self._make_label(title, style), 1)
+        return header
 
-        layout.addWidget(header_widget)
+    def _make_content(self, text: str, detailed_text: str) -> QWidget:
+        layout = QVBoxLayout()
+        layout.setContentsMargins(_MARGIN, _MARGIN, _MARGIN, _MARGIN)
+        layout.setSpacing(16)
+        style = f"font-size: 14px; color: {self.colors['text_primary']};"
+        layout.addWidget(self._make_label(text, style))
 
-        # === Content Area ===
-        content_widget = QWidget()
-        content_layout = QVBoxLayout(content_widget)
-        content_layout.setContentsMargins(24, 24, 24, 24)
-        content_layout.setSpacing(16)
-
-        # Main Text
-        text_label = QLabel(text)
-        text_label.setStyleSheet(f"""
-            font-size: 14px;
-            color: {self.colors['text_primary']};
-            line-height: 1.4;
-        """)
-        text_label.setWordWrap(True)
-        content_layout.addWidget(text_label)
-
-        # Detailed Text (if any)
         if detailed_text:
-            # Use a container for the background and padding to avoid QLabel clipping issues
-            detail_container = QWidget()
-            detail_container.setObjectName("detailContainer")
-            detail_container.setStyleSheet(f"""
-                QWidget#detailContainer {{
-                    background-color: {self.colors['background_secondary']};
-                    border-radius: 6px;
-                }}
-            """)
+            layout.addWidget(self._make_details(detailed_text))
+        layout.addStretch()
+        return ShrinkableArea(layout)
 
-            container_layout = QVBoxLayout(detail_container)
-            container_layout.setContentsMargins(12, 12, 12, 12)
-            container_layout.setSpacing(0)
-
-            detail_label = QLabel(detailed_text)
-            detail_label.setStyleSheet(f"""
+    def _make_details(self, text: str) -> QTextEdit:
+        # Not a label: the text can be long, and users copy it for bug reports.
+        details = QTextEdit()
+        details.setReadOnly(True)
+        details.setTabChangesFocus(True)
+        details.setStyleSheet(f"""
+            QTextEdit {{
                 font-size: 12px;
                 color: {self.colors['text_secondary']};
-                background: transparent;
+                background-color: {self.colors['background_secondary']};
                 border: none;
-            """)
-            detail_label.setWordWrap(True)
-            detail_label.setAlignment(AlignLeft | Qt.AlignmentFlag.AlignTop)
+                border-radius: 6px;
+                padding: {_PADDING}px;
+            }}
+        """)
+        details.setPlainText(text)
+        # As high as the text at the smallest width, up to a limit
+        details.ensurePolished()
+        document = not_none(not_none(details.document()).clone())
+        document.setTextWidth(_MIN_WIDTH - 2 * _MARGIN - 2 * _PADDING)
+        height = int(document.size().height()) + 2 * _PADDING
+        details.setFixedHeight(min(height, _MAX_DETAILS_HEIGHT))
+        return details
 
-            container_layout.addWidget(detail_label)
-            content_layout.addWidget(detail_container)
-
-        layout.addWidget(content_widget)
-
-        # === Buttons Area ===
-        button_widget = QWidget()
-        button_widget.setObjectName("msgButtonBar")
-        button_widget.setStyleSheet(f"""
+    def _make_buttons(self, yes_text: str, no_text: str, destructive: bool) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("msgButtonBar")
+        bar.setStyleSheet(f"""
             QWidget#msgButtonBar {{
                 background-color: {self.colors['background_secondary']};
                 border-top: 1px solid {self.colors['border']};
             }}
         """)
-        button_layout = QHBoxLayout(button_widget)
-        button_layout.setContentsMargins(16, 16, 16, 16)
-        button_layout.setSpacing(12)
-        button_layout.addStretch()
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        layout.addStretch()
 
-        if not buttons:
-            buttons = [{"text": "OK", "role": "accept", "primary": True}]
+        yes = QPushButton(yes_text)
+        yes.setStyleSheet(self._yes_qss(destructive))
+        yes.clicked.connect(self.accept)
+        default = yes
+        if no_text:
+            no = QPushButton(no_text)
+            no.setStyleSheet(self._no_qss())
+            no.clicked.connect(self.reject)
+            layout.addWidget(no)
+            if destructive:
+                default = no  # Enter must not delete anything
+        layout.addWidget(yes)
+        self._default = default
+        return bar
 
-        for btn_data in buttons:
-            btn = QPushButton(btn_data["text"])
-            is_primary = btn_data.get("primary", False)
-            is_destructive = btn_data.get("destructive", False)
+    def _yes_qss(self, destructive: bool) -> str:
+        color, hover = (
+            ("error", "danger_dark") if destructive else ("primary", "primary_dark")
+        )
+        return f"""
+            QPushButton {{
+                background-color: {self.colors[color]};
+                color: white;
+                border: none;
+                border-radius: 6px;
+                font-size: 13px;
+                font-weight: bold;
+                padding: 8px 20px;
+                min-width: 80px;
+            }}
+            QPushButton:hover {{ background-color: {self.colors[hover]}; }}
+        """
 
-            if is_primary:
-                if is_destructive:
-                    bg_color = self.colors["error"]
-                    hover_color = "#C0392B"  # Darker red
-                else:
-                    bg_color = self.colors["primary"]
-                    hover_color = self.colors["primary_dark"]
-
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background-color: {bg_color};
-                        color: white;
-                        border: none;
-                        border-radius: 6px;
-                        font-size: 13px;
-                        font-weight: bold;
-                        padding: 8px 20px;
-                        min-width: 80px;
-                    }}
-                    QPushButton:hover {{
-                        background-color: {hover_color};
-                    }}
-                """)
-            else:
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background-color: {self.colors['background']};
-                        color: {self.colors['text_primary']};
-                        border: 1px solid {self.colors['border']};
-                        border-radius: 6px;
-                        font-size: 13px;
-                        font-weight: 500;
-                        padding: 8px 16px;
-                        min-width: 70px;
-                    }}
-                    QPushButton:hover {{
-                        background-color: {self.colors['background_secondary']};
-                        border-color: {self.colors['text_secondary']};
-                    }}
-                """)
-
-            if "result_code" in btn_data:
-                # Use default arguments to capture loop variable
-                btn.clicked.connect(
-                    lambda checked=False, rc=btn_data["result_code"]: self.done(rc)
-                )
-            elif btn_data["role"] == "accept":
-                btn.clicked.connect(self.accept)
-                btn.setDefault(True)
-            elif btn_data["role"] == "reject":
-                btn.clicked.connect(self.reject)
-
-            button_layout.addWidget(btn)
-
-        layout.addWidget(button_widget)
-        self.setLayout(layout)
+    def _no_qss(self) -> str:
+        return f"""
+            QPushButton {{
+                background-color: {self.colors['background']};
+                color: {self.colors['text_primary']};
+                border: 1px solid {self.colors['border']};
+                border-radius: 6px;
+                font-size: 13px;
+                font-weight: 500;
+                padding: 8px 16px;
+                min-width: 70px;
+            }}
+            QPushButton:hover {{
+                background-color: {self.colors['background_secondary']};
+                border-color: {self.colors['text_secondary']};
+            }}
+        """
 
     @staticmethod
-    def information(parent, title, text, detailed_text=""):
-        dlg = StyledMessageBox(
-            parent, title, text, StyledMessageBox.INFO, detailed_text=detailed_text
-        )
-        dlg.exec()
+    def information(parent, title: str, text: str, detailed_text: str = "") -> None:
+        """Tells the user something."""
+        StyledMessageBox(
+            parent, title, text, StyledMessageBox.INFO, detailed_text
+        ).exec()
 
     @staticmethod
-    def success(parent, title, text, detailed_text=""):
-        dlg = StyledMessageBox(
-            parent, title, text, StyledMessageBox.SUCCESS, detailed_text=detailed_text
-        )
-        dlg.exec()
+    def success(parent, title: str, text: str, detailed_text: str = "") -> None:
+        """Reports that something worked."""
+        StyledMessageBox(
+            parent, title, text, StyledMessageBox.SUCCESS, detailed_text
+        ).exec()
 
     @staticmethod
-    def warning(parent, title, text, detailed_text=""):
-        dlg = StyledMessageBox(
-            parent, title, text, StyledMessageBox.WARNING, detailed_text=detailed_text
-        )
-        dlg.exec()
+    def warning(parent, title: str, text: str, detailed_text: str = "") -> None:
+        """Warns about something the user can fix."""
+        StyledMessageBox(
+            parent, title, text, StyledMessageBox.WARNING, detailed_text
+        ).exec()
 
     @staticmethod
-    def critical(parent, title, text, detailed_text=""):
-        dlg = StyledMessageBox(
-            parent, title, text, StyledMessageBox.ERROR, detailed_text=detailed_text
-        )
-        dlg.exec()
+    def critical(parent, title: str, text: str, detailed_text: str = "") -> None:
+        """Reports a failure."""
+        StyledMessageBox(
+            parent, title, text, StyledMessageBox.ERROR, detailed_text
+        ).exec()
 
     @staticmethod
     def question(
         parent,
-        title,
-        text,
-        detailed_text="",
-        yes_text="Yes",
-        no_text="No",
-        destructive=False,
-    ):
+        title: str,
+        text: str,
+        detailed_text: str = "",
+        yes_text: str = "Yes",
+        no_text: str = "No",
+        destructive: bool = False,
+    ) -> bool:
         """
-        Returns True if Yes is clicked, False otherwise.
+        Asks a yes/no question.
+
+        Args:
+            destructive: "Yes" deletes something. It is shown in red, and Enter means
+                "no".
+
+        Returns:
+            True if the user answered yes.
         """
-        buttons = [
-            {"text": no_text, "role": "reject", "primary": False},
-            {
-                "text": yes_text,
-                "role": "accept",
-                "primary": True,
-                "destructive": destructive,
-            },
-        ]
-        dlg = StyledMessageBox(
-            parent,
-            title,
-            text,
-            StyledMessageBox.QUESTION,
-            buttons=buttons,
-            detailed_text=detailed_text,
+        kind = StyledMessageBox.WARNING if destructive else StyledMessageBox.QUESTION
+        dialog = StyledMessageBox(
+            parent, title, text, kind, detailed_text, yes_text, no_text, destructive
         )
-        return dlg.exec() == QDialog.DialogCode.Accepted
-
-
-# --- Helper functions that mimic standard aqt.utils but with style ---
+        return dialog.exec() == DialogAccepted

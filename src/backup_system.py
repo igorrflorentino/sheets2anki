@@ -1,983 +1,608 @@
-#!/usr/bin/env python3
-"""
-Simplified Backup System for Sheets2Anki
+"""Backups: creating, listing and restoring them.
 
-This module provides the following functionalities:
-1. Generate Backup: Creates a full backup (.apkg + configurations)
-2. Recover Backup: Restores everything to the original state
-3. Safety Backup: Automatically creates a backup before restore operations
-4. List Available Backups: Returns list of available backup files
+A backup is a ZIP file with the settings and, if it is a complete one, the decks with
+all cards, their review history and media as an Anki package:
+
+- ``backup_info.json``: version of the format, what the file contains, and what the note
+  types were made for (see ``note_type_marks``);
+- ``config/meta.json``: the add-on's sections of ``meta.json``, without API keys;
+- ``sheets2anki_deck.apkg``: the decks.
+
+Everything here reports failure by raising. A backup that silently misses something is
+worse than none, because the user finds out when it is needed.
 """
 
+import contextlib
+import copy
 import json
 import os
-import shutil
+import sqlite3
 import tempfile
 import zipfile
+from collections import defaultdict
+from collections.abc import Collection
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from aqt import mw
-
-from .styled_messages import StyledMessageBox
+from . import anki_ops
+from .backup_decks import export_decks
+from .backup_decks import replace_decks
+from .backup_import import BackupError
+from .backup_settings import changed_tabs
+from .backup_settings import is_key_in_cards
+from .backup_settings import learn_decks
+from .backup_settings import settings_to_restore
+from .backup_settings import tell_tabs_apart
+from .backup_settings import with_former_links
+from .backup_settings import with_present_tabs
+from .compat import mw
+from .decks import apply_marks
+from .decks import local_deck
+from .decks import relink_local_decks
+from .later_notes import LaterNotes
+from .note_type_marks import Mark
+from .note_type_marks import Marks
+from .note_type_marks import read_marks
+from .note_type_marks import with_other_tabs
+from .note_types import update_existing_note_type_templates
 
 try:
+    from .config_manager import DEFAULT_CONFIG
+    from .config_manager import SECRET_SETTINGS
+    from .config_manager import complete_meta
+    from .config_manager import decks_by_tab
     from .config_manager import get_auto_backup_config
     from .config_manager import get_auto_backup_directory
     from .config_manager import get_meta
-    from .config_manager import get_remote_decks
-    from .config_manager import save_meta
-    from .config_manager import save_remote_decks
-    from .utils import add_debug_message
-except ImportError:
-    # For standalone testing
+    from .config_manager import get_meta_or_defaults
+    from .config_manager import known_decks
+    from .config_manager import restore_meta
+    from .config_manager import set_local_deck
+    from .config_manager import undone_on_failure
+    from .debug import add_debug_message
+except ImportError:  # pragma: no cover - direct import
+    from config_manager import DEFAULT_CONFIG
+    from config_manager import SECRET_SETTINGS
+    from config_manager import complete_meta
+    from config_manager import decks_by_tab
     from config_manager import get_auto_backup_config
     from config_manager import get_auto_backup_directory
     from config_manager import get_meta
-    from config_manager import get_remote_decks
-    from config_manager import save_meta
-    from config_manager import save_remote_decks
+    from config_manager import get_meta_or_defaults
+    from config_manager import known_decks
+    from config_manager import restore_meta
+    from config_manager import set_local_deck
+    from config_manager import undone_on_failure
+    from debug import add_debug_message
 
-    def add_debug_message(message, category="DEBUG"):
-        print(f"[{category}] {message}")
+FORMAT_VERSION = "2.0"
+INFO_FILE = "backup_info.json"
+SETTINGS_FILE = "config/meta.json"
+DECK_FILE = "sheets2anki_deck.apkg"
+# The decks in packages of versions up to 3.0.3, which used Anki's old exporter
+_OLD_COLLECTION = "collection.anki21"
+
+AUTO = "auto"
+MANUAL = "manual"
+SAFETY = "safety"
+KINDS = (AUTO, MANUAL, SAFETY)
+_PREFIX = "sheets2anki_backup_"
 
 
-@dataclass
-class BackupInfo:
-    """Information about a backup file"""
+# On Windows, a file stays as long as another program reads it, such as a virus scanner.
+# Then the folder is not removed, but a backup or a restore has succeeded all the same.
+_temporary_folder = partial(tempfile.TemporaryDirectory, ignore_cleanup_errors=True)
 
-    filename: str
-    path: str
-    size: int
-    created_at: datetime
-    backup_type: str  # 'full', 'config_only', or 'safety'
-    version: str
-    apkg_included: bool
 
-    @property
-    def size_human(self) -> str:
-        """Returns human-readable file size"""
-        size = self.size
-        for unit in ["B", "KB", "MB", "GB"]:
-            if size < 1024:
-                return f"{size:.1f} {unit}"
-            size /= 1024
-        return f"{size:.1f} TB"
+def _log(message: str) -> None:
+    add_debug_message(message, "BACKUP")
 
-    def to_dict(self) -> dict[str, Any]:
-        """Converts to dictionary"""
-        return {
-            "filename": self.filename,
-            "path": self.path,
-            "size": self.size,
-            "size_human": self.size_human,
-            "created_at": self.created_at.isoformat(),
-            "backup_type": self.backup_type,
-            "version": self.version,
-            "apkg_included": self.apkg_included,
+
+def _collection() -> Any:
+    if not mw or not mw.col:
+        raise BackupError("Anki is not ready. Please try again in a few moments.")
+    return mw.col
+
+
+# =============================================================================
+# CREATING
+# =============================================================================
+
+
+def _settings_to_save(col: Any, meta: dict[str, Any]) -> dict[str, Any]:
+    settings = {section: copy.deepcopy(meta[section]) for section in DEFAULT_CONFIG}
+    for name in SECRET_SETTINGS:
+        settings["config"].pop(name)
+    for deck_info in known_decks(settings).values():
+        # After a restore the decks have new ids, and only the name finds them again. If
+        # there is no deck, the name may belong to another one.
+        deck = local_deck(col, deck_info)
+        set_local_deck(
+            deck_info,
+            int(deck["id"]) if deck else None,
+            deck["name"] if deck else deck_info["local_deck_name"],
+        )
+    return settings
+
+
+def create_backup(path: str | Path, with_deck: bool) -> bool:
+    """
+    Creates a backup.
+
+    Args:
+        with_deck: Make a complete backup: save the decks, not only the settings.
+
+    Returns:
+        Whether the backup contains decks. False if there are none yet.
+
+    Raises:
+        Exception: No backup was created.
+    """
+    col = _collection()
+    apply_marks(col)
+    meta = get_meta()
+    target = Path(path)
+    unfinished = target.with_suffix(".tmp")
+    with _temporary_folder() as folder:
+        deck_path = Path(folder) / DECK_FILE
+        has_deck = with_deck and export_decks(col, decks_by_tab(meta), deck_path)
+        info = {
+            "version": FORMAT_VERSION,
+            "created_at": datetime.now().astimezone().isoformat(),
+            "apkg_included": has_deck,
+            "config_only": not with_deck,
+            "note_type_marks": Marks(col).to_save(),
         }
-
-
-class SimplifiedBackupManager:
-    """Simplified backup manager - Generate Full Backup, Recover Full Backup and Recover Settings"""
-
-    def __init__(self):
-        self.backup_version = "2.0"
-        self.sheets2anki_deck_name = "Sheets2Anki"
-        self._safety_backup_prefix = "sheets2anki_backup_safety_"
-        self._auto_backup_prefix = "sheets2anki_backup_auto_"
-        self._manual_backup_prefix = "sheets2anki_backup_"
-
-    def _validate_backup_directory(self, show_warning: bool = True) -> tuple:
-        """
-        Validates the backup directory and returns it along with validation status.
-
-        Args:
-            show_warning: If True, shows a warning dialog when directory is invalid.
-
-        Returns:
-            tuple: (backup_dir: str, is_valid: bool, used_fallback: bool)
-        """
-        from .config_manager import get_auto_backup_config
-
-        config = get_auto_backup_config()
-        configured_dir = config.get("directory", "")
-
-        # Check if a directory is configured
-        if not configured_dir:
-            # Not configured - will use default
-            backup_dir = get_auto_backup_directory()
-            return (backup_dir, True, False)
-
-        # Directory is configured, check if it exists
-        if os.path.isdir(configured_dir):
-            return (configured_dir, True, False)
-
-        # Directory doesn't exist, try to create it
+        settings = _settings_to_save(col, meta)
         try:
-            Path(configured_dir).mkdir(parents=True, exist_ok=True)
-            return (configured_dir, True, False)
-        except Exception as e:
-            add_debug_message(
-                f"⚠️ Cannot use configured backup directory: {configured_dir} - {e}",
-                "BACKUP",
-            )
+            with zipfile.ZipFile(unfinished, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(INFO_FILE, json.dumps(info, indent=2))
+                archive.writestr(SETTINGS_FILE, json.dumps(settings, indent=2))
+                if has_deck:
+                    archive.write(deck_path, DECK_FILE)
+            os.replace(unfinished, target)
+        finally:
+            unfinished.unlink(missing_ok=True)
+    _log(f"Backup created: {target}")
+    return has_deck
 
-            # Show warning to user if requested
-            if show_warning and mw:
-                StyledMessageBox.warning(
-                    mw,
-                    "Backup Directory Issue",
-                    f"Cannot use the configured backup directory:\n{configured_dir}",
-                    detailed_text=(
-                        f"Error: {e}\n\n"
-                        "The backup will be saved to the default location instead.\n"
-                        "Please check your backup directory settings."
-                    ),
-                )
 
-            # Fall back to default directory
-            fallback_dir = get_auto_backup_directory()
-            return (fallback_dir, True, True)
+def _new_path(kind: str, with_deck: bool) -> Path:
+    content = "full" if with_deck else "simple"
+    name = f"{_PREFIX}{kind}_{content}_{datetime.now():%Y%m%d_%H%M%S}"
+    folder = Path(get_auto_backup_directory())
+    path = folder / f"{name}.zip"
+    number = 1
+    while path.exists():
+        number += 1
+        path = folder / f"{name}_{number}.zip"
+    return path
 
-    def create_backup(self, backup_path: str) -> bool:
-        """Creates a full backup of the Sheets2Anki system"""
-        # Note: Do not wrap in try/except here. Let exceptions propagate to the caller (UI or sync)
-        # where they can be properly displayed or logged.
 
-        if not mw or not mw.col:
-            raise Exception("Anki is not available for backup.")
+def create_backup_in_folder(kind: str, with_deck: bool) -> tuple[str, bool]:
+    """
+    Creates a backup in the backup folder.
 
-        # Create temporary directory
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
+    Args:
+        kind: ``AUTO``, ``MANUAL`` or ``SAFETY``.
+        with_deck: See ``create_backup``.
 
-            # 1. Export main deck as .apkg
-            apkg_success = self._export_main_deck_apkg(temp_path)
-            # If the deck is not found, continue anyway (effectively config-only).
+    Returns:
+        ``(path, has_deck)``
 
-            # 2. Save all settings
-            self._save_configurations(temp_path)
+    Raises:
+        Exception: No backup was created.
+    """
+    path = _new_path(kind, with_deck)
+    return str(path), create_backup(path, with_deck)
 
-            # 3. Save backup information
-            self._save_backup_info(temp_path, apkg_success, config_only=False)
 
-            # 4. Create final ZIP file
-            # This might raise PermissionError if target directory is locked
-            self._create_backup_zip(temp_path, backup_path)
+def create_auto_backup() -> str | None:
+    """
+    Creates the backup before a sync, and deletes the oldest automatic ones.
 
+    Returns:
+        Path of the backup, or None if automatic backups are turned off.
+
+    Raises:
+        Exception: No backup was created.
+    """
+    config = get_auto_backup_config()
+    if not config["enabled"]:
+        return None
+    path, _ = create_backup_in_folder(AUTO, config["type"] == "complete")
+    _rotate(Path(path), config["max_files"])
+    return path
+
+
+def _rotate(newest: Path, max_files: int) -> None:
+    """
+    Deletes the oldest automatic backups. Manual and safety backups stay.
+
+    Args:
+        newest: The backup that was just made. It stays, too, even if the clock of the
+            computer was wrong before, and the others seem to be newer.
+    """
+    backups = newest.parent.glob(f"{_PREFIX}{AUTO}_*.zip")
+    others = sorted(
+        (path for path in backups if path != newest and path.is_file()),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    for path in others[max(0, max_files - 1) :]:
+        try:
+            path.unlink()
+        except OSError as e:
+            _log(f"Cannot delete the old backup {path.name}: {e}")
+
+
+# =============================================================================
+# READING
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class Contents:
+    """What is in a backup file."""
+
+    settings: dict[str, Any]  # went through ``complete_meta``
+    has_deck: bool
+    created: float | None  # seconds since 1970, or None if it is not known
+    marks: dict[str, Mark]  # of the note types, by id
+
+
+@contextmanager
+def _open(path: str | Path) -> Iterator[zipfile.ZipFile]:
+    """Opens a backup. If it cannot be read, a ``BackupError`` says so."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            yield archive
+    except OSError as e:
+        raise BackupError(f"The backup file cannot be read: {e}") from e
+    except Exception as e:  # Which one it is depends on the byte that is damaged.
+        raise BackupError("This is not a Sheets2Anki backup, or it is damaged.") from e
+
+
+def _created(info: dict[str, Any]) -> float | None:
+    try:
+        # Older versions did not store the time zone. It is most likely the same.
+        return datetime.fromisoformat(str(info.get("created_at"))).timestamp()
+    except ValueError:
+        return None
+
+
+def read_backup(path: str | Path) -> Contents:
+    """
+    Reads and checks a backup.
+
+    Raises:
+        BackupError: The file is damaged, or no backup at all.
+    """
+    with _open(path) as archive:
+        info = json.loads(archive.read(INFO_FILE))
+        settings = json.loads(archive.read(SETTINGS_FILE))
+        has_deck = _has_exported_decks(archive, info)
+    if not isinstance(info, dict) or not isinstance(settings, dict):
+        raise BackupError("This is not a Sheets2Anki backup, or it is damaged.")
+    if info.get("version") != FORMAT_VERSION:
+        raise BackupError("The backup was made by an incompatible version.")
+    if info.get("apkg_included") and not has_deck:
+        raise BackupError(
+            "The backup should contain decks, but they are missing. It is damaged."
+        )
+    settings = complete_meta(settings)
+    if has_deck and "addon_version" in info:  # Only versions up to 3.0.3 stored this.
+        _correct_deck_names(settings, path)
+    marks = read_marks(info.get("note_type_marks"))
+    return Contents(settings, has_deck, _created(info), marks)
+
+
+def _has_exported_decks(backup: zipfile.ZipFile, info: dict[str, Any]) -> bool:
+    """
+    Checks whether there are decks in a backup.
+
+    If Anki could not export them, version 3.0.3 saved the part that there was, and reported
+    success. The decks are complete if only pictures are missing. Otherwise, there is just a
+    note that asks for a newer version of Anki, or nothing at all.
+
+    Args:
+        info: What the backup says about itself.
+    """
+    if DECK_FILE not in backup.namelist():
+        return False
+    if info.get("apkg_included"):
         return True
-
-    def create_config_backup(self, backup_path: str) -> bool:
-        """Creates a backup of addon settings only"""
-        # Note: Do not wrap in try/except here. Let exceptions propagate to the caller.
-
-        if not mw or not mw.col:
-            raise Exception("Anki is not available for backup.")
-
-        # Create temporary directory
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # 1. Save only settings
-            self._save_configurations(temp_path)
-
-            # 2. Save backup information (no deck)
-            self._save_backup_info(temp_path, apkg_included=False, config_only=True)
-
-            # 3. Create final ZIP file
-            # This might raise PermissionError if target directory is locked
-            self._create_backup_zip(temp_path, backup_path)
-
-        return True
-
-    def create_safety_backup(self) -> str | None:
-        """
-        Creates a safety backup of the current state before restore operations.
-
-        This is automatically called before any restore operation to prevent
-        data loss in case the restoration is not what was desired.
-
-        Returns:
-            str: Path to the safety backup file, or None if failed
-        """
-        try:
-            add_debug_message(
-                "Creating safety backup before restore operation...", "SAFETY_BACKUP"
-            )
-
-            # Validate and get backup directory
-            backup_dir, is_valid, used_fallback = self._validate_backup_directory(
-                show_warning=True
-            )
-
-            if used_fallback:
-                add_debug_message(
-                    f"⚠️ Using fallback directory for safety backup: {backup_dir}",
-                    "SAFETY_BACKUP",
-                )
-
-            # Generate filename with timestamp
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_filename = f"{self._safety_backup_prefix}full_{timestamp}.zip"
-            backup_path = os.path.join(backup_dir, backup_filename)
-
-            # Create full backup (includes deck if exists)
-            success = self.create_backup(backup_path)
-
-            if success:
-                add_debug_message(
-                    f"✅ Safety backup created: {backup_path}", "SAFETY_BACKUP"
-                )
-                return backup_path
-            else:
-                add_debug_message("❌ Failed to create safety backup", "SAFETY_BACKUP")
-                return None
-
-        except Exception as e:
-            add_debug_message(f"❌ Error creating safety backup: {e}", "SAFETY_BACKUP")
-            return None
-
-    def restore_backup(
-        self, backup_path: str, create_safety: bool = True
-    ) -> dict[str, Any]:
-        """Restores a full backup of the Sheets2Anki system
-
-        Args:
-            backup_path: Path to the backup file to restore
-            create_safety: If True, creates a safety backup before restoring (default: True)
-
-        Returns:
-            Dict: Result containing success status and safety backup path
-        """
-        # Note: UI logic (confirmations, success/error messages) has been moved to the caller
-
-        if not os.path.exists(backup_path):
-            raise Exception("Backup file not found.")
-
-        if not mw or not mw.col:
-            raise Exception("Anki is not available for restoration.")
-
-        # Create safety backup before restoring
-        safety_backup_path = None
-        if create_safety:
-            safety_backup_path = self.create_safety_backup()
-            if safety_backup_path:
-                add_debug_message(
-                    f"Safety backup created at: {safety_backup_path}", "BACKUP"
-                )
-            else:
-                # If safety backup fails, fail the operation.
-                # To skip safety backup, caller must pass create_safety=False
-                raise Exception("Could not create safety backup.")
-
-        # Create temporary directory for extraction
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # 1. Extract backup
-            self._extract_backup_zip(backup_path, temp_path)
-
-            # 2. Validate backup
-            if not self._validate_backup(temp_path):
-                raise Exception("Invalid or corrupted backup file.")
-
-            # 2b. If the backup advertises an included deck, ensure the .apkg
-            # is actually present BEFORE destroying the current deck. Otherwise
-            # a corrupt/truncated backup would delete the user's deck and
-            # replace it with nothing (data loss).
-            apkg_path = temp_path / "sheets2anki_deck.apkg"
-            backup_info = self._get_backup_info(temp_path) or {}
-            if backup_info.get("apkg_included") and not apkg_path.exists():
-                raise Exception(
-                    "Backup is marked as containing a deck but the deck file is "
-                    "missing or corrupted. Restoration aborted to avoid data loss."
-                )
-
-            # 3. Remove current deck
-            self._remove_current_sheets2anki_deck()
-
-            # 4. Restore settings
-            self._restore_configurations(temp_path)
-
-            # 5. Import deck from backup
-            if apkg_path.exists():
-                self._import_deck_apkg(str(apkg_path))
-
-            # 6. Recreate links
-            self._recreate_deck_links()
-
-        return {"success": True, "safety_backup_path": safety_backup_path}
-
-    def restore_config_only(
-        self, backup_path: str, create_safety: bool = True
-    ) -> dict[str, Any]:
-        """Restores settings only from the backup, without affecting Anki data
-
-        Args:
-            backup_path: Path to the backup file to restore
-            create_safety: If True, creates a safety backup before restoring (default: True)
-
-        Returns:
-            Dict: Result containing success status and safety backup path
-        """
-        # Note: UI logic has been moved to the caller
-
-        if not os.path.exists(backup_path):
-            raise Exception("Backup file not found.")
-
-        if not mw or not mw.col:
-            raise Exception("Anki is not available for restoration.")
-
-        # Create safety backup before restoring (config only)
-        safety_backup_path = None
-        if create_safety:
-            safety_backup_path = self._create_config_safety_backup()
-            if safety_backup_path:
-                add_debug_message(
-                    f"Safety config backup created at: {safety_backup_path}", "BACKUP"
-                )
-            else:
-                raise Exception("Could not create safety backup of current settings.")
-
-        # Create temporary directory for extraction
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # 1. Extract backup
-            self._extract_backup_zip(backup_path, temp_path)
-
-            # 2. Validate backup
-            backup_info = self._get_backup_info(temp_path)
-            if not backup_info:
-                raise Exception("Invalid or corrupted backup file.")
-
-            # 3. Check if it's a valid backup (full or config only)
-            if backup_info.get("version") != self.backup_version:
-                raise Exception("Incompatible backup version.")
-
-            # 4. Restore settings only
-            self._restore_configurations(temp_path)
-
-            # 5. Recreate links between remote and local decks
-            self._recreate_deck_links()
-
-        return {"success": True, "safety_backup_path": safety_backup_path}
-
-    def _create_config_safety_backup(self) -> str | None:
-        """
-        Creates a safety backup of current settings only (lighter than full backup).
-
-        Returns:
-            str: Path to the safety backup file, or None if failed
-        """
-        try:
-            add_debug_message("Creating config-only safety backup...", "SAFETY_BACKUP")
-
-            # Validate and get backup directory
-            backup_dir, is_valid, used_fallback = self._validate_backup_directory(
-                show_warning=True
-            )
-
-            if used_fallback:
-                add_debug_message(
-                    f"⚠️ Using fallback directory for config safety backup: {backup_dir}",
-                    "SAFETY_BACKUP",
-                )
-
-            # Generate filename with timestamp
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_filename = f"{self._safety_backup_prefix}simple_{timestamp}.zip"
-            backup_path = os.path.join(backup_dir, backup_filename)
-
-            # Create config-only backup
-            success = self.create_config_backup(backup_path)
-
-            if success:
-                add_debug_message(
-                    f"✅ Config safety backup created: {backup_path}", "SAFETY_BACKUP"
-                )
-                return backup_path
-            else:
-                return None
-
-        except Exception as e:
-            add_debug_message(
-                f"❌ Error creating config safety backup: {e}", "SAFETY_BACKUP"
-            )
-            return None
-
-    def _export_main_deck_apkg(self, temp_path: Path) -> bool:
-        """Exports the main Sheets2Anki deck as .apkg"""
-        try:
-            if not mw or not mw.col:
-                return False
-
-            # Find main Sheets2Anki deck
-            deck_id = None
-            all_decks = mw.col.decks.all()
-            for deck_dict in all_decks:
-                if deck_dict["name"] == self.sheets2anki_deck_name:
-                    deck_id = deck_dict["id"]
-                    break
-
-            if deck_id is None:
-                add_debug_message(
-                    "Main deck 'Sheets2Anki' not found for backup", "BACKUP"
-                )
-                return False
-
-            # Export using Anki API
-            from anki.exporting import AnkiPackageExporter
-
-            apkg_path = temp_path / "sheets2anki_deck.apkg"
-
-            # Configure exporter with null check
-            col = mw.col
-            if col is None:
-                return False
-
-            exporter = AnkiPackageExporter(col)
-            exporter.did = deck_id
-            exporter.includeSched = True  # Include scheduling information
-            exporter.includeMedia = True  # Include media
-
-            # Export
-            exporter.exportInto(str(apkg_path))
-
-            add_debug_message(
-                f"Deck '{self.sheets2anki_deck_name}' exported successfully", "BACKUP"
-            )
-            return True
-
-        except Exception as e:
-            add_debug_message(f"Error exporting main deck: {e}", "BACKUP")
+    with backup.open(DECK_FILE) as package:
+        if not zipfile.is_zipfile(package):
             return False
+        with zipfile.ZipFile(package) as archive:
+            return _OLD_COLLECTION in archive.namelist()
 
-    def _save_configurations(self, temp_path: Path) -> None:
-        """Saves all addon settings"""
-        config_dir = temp_path / "config"
-        config_dir.mkdir(exist_ok=True)
 
-        # Save meta.json
-        meta = get_meta()
-        with open(config_dir / "meta.json", "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2, ensure_ascii=False)
+def _correct_deck_names(settings: dict[str, Any], path: str | Path) -> None:
+    """
+    Stores in the settings of an old backup which decks it has, and what they were called.
 
-        # Save config.json if it exists
-        addon_path = Path(__file__).parent.parent
-        config_path = addon_path / "config.json"
-        if config_path.exists():
-            shutil.copy2(config_path, config_dir / "config.json")
-
-    def _save_backup_info(
-        self, temp_path: Path, apkg_included: bool, config_only: bool = False
-    ) -> None:
-        """Saves information about the backup"""
-        backup_info = {
-            "version": self.backup_version,
-            "created_at": datetime.now().isoformat(),
-            "anki_version": getattr(mw, "version", "unknown") if mw else "unknown",
-            "addon_version": "2.0",
-            "apkg_included": apkg_included,
-            "config_only": config_only,
-            "deck_name": self.sheets2anki_deck_name,
-            "contents": (
-                ["configurations"]
-                if config_only
-                else (
-                    ["configurations", "deck_apkg"]
-                    if apkg_included
-                    else ["configurations"]
-                )
-            ),
-        }
-
-        with open(temp_path / "backup_info.json", "w", encoding="utf-8") as f:
-            json.dump(backup_info, f, indent=2, ensure_ascii=False)
-
-    def _create_backup_zip(self, temp_path: Path, backup_path: str) -> None:
-        """Creates the backup ZIP file"""
-        with zipfile.ZipFile(backup_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-            for file_path in temp_path.rglob("*"):
-                if file_path.is_file():
-                    arcname = file_path.relative_to(temp_path)
-                    zipf.write(file_path, arcname)
-
-    def _extract_backup_zip(self, backup_path: str, temp_path: Path) -> None:
-        """Extracts the backup ZIP file, rejecting unsafe member paths.
-
-        A crafted backup could contain absolute paths or ``..`` traversal
-        entries that escape ``temp_path``. Validate every member resolves
-        inside the temp directory before extracting (zip-slip protection).
-        """
-        temp_root = temp_path.resolve()
-        with zipfile.ZipFile(backup_path, "r") as zipf:
-            for member in zipf.namelist():
-                target = (temp_path / member).resolve()
-                if target != temp_root and temp_root not in target.parents:
-                    raise Exception(
-                        f"Unsafe path in backup archive: {member!r}. "
-                        "Restoration aborted."
-                    )
-            zipf.extractall(temp_path)
-
-    def _validate_backup(self, temp_path: Path) -> bool:
-        """Validates if the backup is valid"""
-        backup_info = self._get_backup_info(temp_path)
-        return (
-            backup_info is not None
-            and backup_info.get("version") == self.backup_version
+    Older versions saved the names they had asked Anki for. If one was taken, or the user
+    changed it, the deck had another one. And they only saved decks below the root deck.
+    """
+    try:
+        names = _deck_names(path)
+    except Exception as e:  # Which one it is depends on the byte that is damaged.
+        _log(f"The names of the decks in {path} are not known: {e!r}")
+        return
+    for deck_info in known_decks(settings).values():
+        deck_id = deck_info["local_deck_id"]
+        name = names.get(deck_id)
+        set_local_deck(
+            deck_info,
+            deck_id if name else None,
+            name or deck_info["local_deck_name"],
         )
 
-    def _get_backup_info(self, temp_path: Path) -> dict[str, Any] | None:
-        """Gets backup information"""
-        backup_info_path = temp_path / "backup_info.json"
-        if not backup_info_path.exists():
-            return None
-
-        try:
-            with open(backup_info_path, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
-
-    def _remove_current_sheets2anki_deck(self) -> None:
-        """Removes the current Sheets2Anki deck and all subdecks"""
-        try:
-            if not mw or not mw.col:
-                return
-
-            # Find and remove main deck
-            deck_id = None
-            all_decks = mw.col.decks.all()
-            for deck_dict in all_decks:
-                if deck_dict["name"] == self.sheets2anki_deck_name:
-                    deck_id = deck_dict["id"]
-                    break
-
-            if deck_id is not None:
-                # Remove deck and all subdecks
-                col = mw.col
-                if col is not None:
-                    col.decks.rem(deck_id, cardsToo=True)
-                    add_debug_message(
-                        f"Deck '{self.sheets2anki_deck_name}' removed for restoration",
-                        "BACKUP",
-                    )
-
-        except Exception as e:
-            add_debug_message(f"Error removing current deck: {e}", "BACKUP")
-
-    def _restore_configurations(self, temp_path: Path) -> None:
-        """Restores all addon settings from backup"""
-        config_dir = temp_path / "config"
-
-        # Restore meta.json
-        meta_path = config_dir / "meta.json"
-        if meta_path.exists():
-            with open(meta_path, encoding="utf-8") as f:
-                meta = json.load(f)
-            save_meta(meta)
-
-        # Restore config.json if it exists
-        backup_config_path = config_dir / "config.json"
-        if backup_config_path.exists():
-            addon_path = Path(__file__).parent.parent
-            target_config_path = addon_path / "config.json"
-            shutil.copy2(backup_config_path, target_config_path)
-
-    def _import_deck_apkg(self, apkg_path: str) -> None:
-        """Imports the deck from the .apkg file using modern Anki API"""
-        if not mw or not mw.col:
-            raise Exception("Anki is not available")
-
-        # Method 1: Try using AnkiPackageImporter (modern API)
-        try:
-            from anki.importing.apkg import AnkiPackageImporter
-
-            importer = AnkiPackageImporter(mw.col, apkg_path)
-            importer.run()
-            mw.col.save()
-
-            add_debug_message("Deck imported successfully (modern API)", "BACKUP")
-            return
-
-        except Exception as e:
-            add_debug_message(f"Modern method failed: {e}", "BACKUP")
-
-        # Method 2: Try using UI import (more compatible)
-        # importFile may show its own UI; that's fine now that restore runs on the main
-        # thread (see backup_dialog._run_with_progress). Kept as a compatibility fallback.
-        try:
-            from aqt.importing import importFile
-
-            # Use UI import function
-            importFile(mw, apkg_path)
-
-            add_debug_message("Deck imported successfully (UI method)", "BACKUP")
-            return
-
-        except Exception as e:
-            add_debug_message(f"UI method failed: {e}", "BACKUP")
-
-        # Method 3: Fallback for older versions
-        try:
-            from aqt.importing import doImport
-
-            doImport(mw, apkg_path)
-
-            add_debug_message("Deck imported successfully (legacy method)", "BACKUP")
-            return
-
-        except Exception as e:
-            add_debug_message(f"Legacy method failed: {e}", "BACKUP")
-
-        # If all methods failed
-        raise Exception("All import methods failed")
-
-    def _recreate_deck_links(self) -> None:
-        """Recreates links between remote and local decks"""
-        try:
-            if not mw or not mw.col:
-                return
-
-            remote_decks = get_remote_decks()
-
-            # For each remote deck, find the corresponding local deck
-            for deck_key, deck_info in remote_decks.items():
-                local_deck_name = deck_info.get("local_deck_name", "")
-                if local_deck_name:
-                    # Find deck in Anki
-                    all_decks = mw.col.decks.all()
-                    for deck_dict in all_decks:
-                        if deck_dict["name"] == local_deck_name:
-                            # Update local deck ID
-                            deck_info["local_deck_id"] = deck_dict["id"]
-                            add_debug_message(
-                                f"Deck '{local_deck_name}' relinked with ID {deck_dict['id']}",
-                                "BACKUP",
-                            )
-                            break
-
-            # Save updated settings
-            save_remote_decks(remote_decks)
-
-        except Exception as e:
-            add_debug_message(f"Error recreating deck links: {e}", "BACKUP")
-
-    def create_auto_backup(self) -> bool:
-        """
-        Creates an automatic backup before synchronization.
-
-        The backup type (simple or complete) is determined by user configuration.
-        - Simple: Configuration files only (fast, small size)
-        - Complete: Configuration + deck data with cards (slower, larger size)
-
-        Returns:
-            bool: True if backup was successfully created
-        """
-        try:
-            # Check if automatic backup is enabled
-            auto_config = get_auto_backup_config()
-            if not auto_config.get("enabled", True):
-                add_debug_message("Automatic backup disabled", "AUTO_BACKUP")
-                return False
-
-            # Get backup type setting
-            backup_type = auto_config.get("type", "simple")
-
-            # Validate and get backup directory
-            backup_dir, is_valid, used_fallback = self._validate_backup_directory(
-                show_warning=True
-            )
-
-            if used_fallback:
-                add_debug_message(
-                    f"⚠️ Using fallback directory for automatic backup: {backup_dir}",
-                    "AUTO_BACKUP",
-                )
-
-            # Generate filename with timestamp
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-            # Use different filename prefixes based on backup type
-            if backup_type == "complete":
-                backup_filename = f"{self._auto_backup_prefix}full_{timestamp}.zip"
-                add_debug_message(
-                    "Creating COMPLETE automatic backup (config + deck)...",
-                    "AUTO_BACKUP",
-                )
-                success = self.create_backup(os.path.join(backup_dir, backup_filename))
-            else:
-                backup_filename = f"{self._auto_backup_prefix}simple_{timestamp}.zip"
-                add_debug_message(
-                    "Creating SIMPLE automatic backup (config only)...", "AUTO_BACKUP"
-                )
-                success = self.create_config_backup(
-                    os.path.join(backup_dir, backup_filename)
-                )
-
-            backup_path = os.path.join(backup_dir, backup_filename)
-
-            if success:
-                add_debug_message(
-                    f"✅ Automatic backup created: {backup_path}", "AUTO_BACKUP"
-                )
-
-                # Perform file rotation (keep only the last N)
-                self._rotate_auto_backup_files(
-                    backup_dir, auto_config.get("max_files", 50)
-                )
-
-                return True
-            else:
-                add_debug_message("❌ Failed to create automatic backup", "AUTO_BACKUP")
-                return False
-
-        except Exception as e:
-            add_debug_message(f"❌ Error creating automatic backup: {e}", "AUTO_BACKUP")
-            return False
-
-    def _rotate_auto_backup_files(self, backup_dir: str, max_files: int) -> None:
-        """
-        Removes old backup files, keeping only the most recent ones.
-
-        Args:
-            backup_dir (str): Backup directory
-            max_files (int): Maximum number of files to keep
-        """
-        try:
-            import glob
-
-            # Find all automatic backup files
-            pattern = os.path.join(backup_dir, "sheets2anki_backup_auto_*.zip")
-            backup_files = glob.glob(pattern)
-
-            # Sort by modification time (most recent first)
-            backup_files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
-
-            # Remove excess files
-            files_to_remove = backup_files[max_files:]
-
-            for file_path in files_to_remove:
-                try:
-                    os.remove(file_path)
-                    add_debug_message(
-                        f"🗑️ Removed old backup: {os.path.basename(file_path)}",
-                        "AUTO_BACKUP",
-                    )
-                except Exception as e:
-                    add_debug_message(
-                        f"⚠️ Error removing {file_path}: {e}", "AUTO_BACKUP"
-                    )
-
-            if files_to_remove:
-                add_debug_message(
-                    f"📁 Rotation completed: {len(files_to_remove)} file(s) removed, {len(backup_files) - len(files_to_remove)} kept",
-                    "AUTO_BACKUP",
-                )
-
-        except Exception as e:
-            add_debug_message(f"❌ Error in file rotation: {e}", "AUTO_BACKUP")
-
-    def _get_backup_info_from_file(self, backup_path: str) -> BackupInfo | None:
-        """
-        Extracts BackupInfo from a backup file.
-
-        Args:
-            backup_path: Path to the backup file
-
-        Returns:
-            BackupInfo object or None if file is invalid
-        """
-        try:
-            if not os.path.exists(backup_path) or not backup_path.endswith(".zip"):
-                return None
-
-            filename = os.path.basename(backup_path)
-            file_size = os.path.getsize(backup_path)
-            file_mtime = datetime.fromtimestamp(os.path.getmtime(backup_path))
-
-            # Determine backup type from filename
-            if self._safety_backup_prefix in filename:
-                backup_type = "safety"
-            elif self._auto_backup_prefix in filename:
-                backup_type = "auto"
-            else:
-                backup_type = "manual"
-
-            # Try to read backup_info.json from the zip
-            version = "unknown"
-            apkg_included = False
-            config_only = True
-
-            try:
-                with zipfile.ZipFile(backup_path, "r") as zf:
-                    if "backup_info.json" in zf.namelist():
-                        with zf.open("backup_info.json") as f:
-                            info_data = json.load(f)
-                            version = info_data.get("version", "unknown")
-                            apkg_included = info_data.get("apkg_included", False)
-                            config_only = info_data.get("config_only", True)
-
-                            # Update backup type based on content
-                            if not config_only and apkg_included:
-                                if backup_type == "manual":
-                                    backup_type = "full"
-                            elif config_only:
-                                if backup_type == "manual":
-                                    backup_type = "config_only"
-            except Exception:
-                # If we can't read the zip, use defaults
-                pass
-
-            return BackupInfo(
-                filename=filename,
-                path=backup_path,
-                size=file_size,
-                created_at=file_mtime,
-                backup_type=backup_type,
-                version=version,
-                apkg_included=apkg_included,
-            )
-
-        except Exception as e:
-            add_debug_message(
-                f"Error extracting backup info from {backup_path}: {e}", "BACKUP"
-            )
-            return None
-
-    def get_backup_summary(self, backup_dir: str | None = None) -> dict[str, Any]:
-        """
-        Gets a detailed summary of backups and files in the backup directory.
-
-        Returns:
-            Dict with backup statistics, sizes, and counts.
-        """
-        try:
-            # Determine backup directory
-            if backup_dir is None:
-                backup_dir = get_auto_backup_directory()
-
-            if not os.path.exists(backup_dir):
-                return {
-                    "total_files_count": 0,
-                    "auto_full_count": 0,
-                    "auto_simple_count": 0,
-                    "manual_full_count": 0,
-                    "manual_simple_count": 0,
-                    "safety_full_count": 0,
-                    "safety_simple_count": 0,
-                    "other_files_count": 0,
-                    "auto_size": 0,
-                    "auto_size_human": "0 B",
-                    "manual_size": 0,
-                    "manual_size_human": "0 B",
-                    "safety_size": 0,
-                    "safety_size_human": "0 B",
-                    "total_backup_size": 0,
-                    "total_backup_size_human": "0 B",
-                    "all_files_size": 0,
-                    "all_files_size_human": "0 B",
-                    "latest_backup": None,
-                }
-
-            # Scan directory
-            all_files = [
-                f
-                for f in os.listdir(backup_dir)
-                if os.path.isfile(os.path.join(backup_dir, f))
-            ]
-
-            backups: list[BackupInfo] = []
-            other_files_count = 0
-            all_files_size = 0
-
-            for f in all_files:
-                f_path = os.path.join(backup_dir, f)
-                f_size = os.path.getsize(f_path)
-                all_files_size += f_size
-
-                # Check if it is a Sheets2Anki backup
-                is_backup = False
-                if f.startswith("sheets2anki_") and f.endswith(".zip"):
-                    backup_info = self._get_backup_info_from_file(f_path)
-                    if backup_info:
-                        backups.append(backup_info)
-                        is_backup = True
-
-                if not is_backup:
-                    other_files_count += 1
-
-            # Categorize backups
-            auto_full = []
-            auto_simple = []
-            manual_full = []
-            manual_simple = []
-            safety_full = []
-            safety_simple = []
-
-            for b in backups:
-                if b.backup_type == "safety":
-                    if b.apkg_included:
-                        safety_full.append(b)
-                    else:
-                        safety_simple.append(b)
-                elif b.backup_type == "auto":
-                    if b.apkg_included:
-                        auto_full.append(b)
-                    else:
-                        auto_simple.append(b)
-                else:
-                    # Manual or Config Only (treated as Manual)
-                    if b.apkg_included:
-                        manual_full.append(b)
-                    else:
-                        manual_simple.append(b)
-
-            # Calculate sizes
-            auto_size = sum(b.size for b in (auto_full + auto_simple))
-            manual_size = sum(b.size for b in (manual_full + manual_simple))
-            safety_size = sum(b.size for b in (safety_full + safety_simple))
-            total_backup_size = sum(b.size for b in backups)
-
-            # Find latest backup
-            backups.sort(key=lambda x: x.created_at, reverse=True)
-            latest_backup = backups[0].to_dict() if backups else None
-
-            return {
-                "total_files_count": len(all_files),
-                "auto_full_count": len(auto_full),
-                "auto_simple_count": len(auto_simple),
-                "manual_full_count": len(manual_full),
-                "manual_simple_count": len(manual_simple),
-                "safety_full_count": len(safety_full),
-                "safety_simple_count": len(safety_simple),
-                "other_files_count": other_files_count,
-                "auto_size": auto_size,
-                "auto_size_human": self._format_size(auto_size),
-                "manual_size": manual_size,
-                "manual_size_human": self._format_size(manual_size),
-                "safety_size": safety_size,
-                "safety_size_human": self._format_size(safety_size),
-                "total_backup_size": total_backup_size,
-                "total_backup_size_human": self._format_size(total_backup_size),
-                "all_files_size": all_files_size,
-                "all_files_size_human": self._format_size(all_files_size),
-                "latest_backup": latest_backup,
-            }
-
-        except Exception as e:
-            add_debug_message(f"Error getting backup summary: {e}", "BACKUP")
-            return {"total_files_count": 0, "error": str(e)}
-
-    def _format_size(self, size: int) -> str:
-        """Formats size in bytes to human-readable string"""
-        for unit in ["B", "KB", "MB", "GB"]:
-            if size < 1024:
-                return f"{size:.1f} {unit}"
-            size /= 1024
-        return f"{size:.1f} TB"
+
+def _deck_names(path: str | Path) -> dict[int | None, str]:
+    """Returns the names of the decks in a backup of an older version, by id."""
+    with _temporary_folder() as folder:
+        with _open(path) as archive:
+            package = archive.extract(DECK_FILE, folder)
+        with zipfile.ZipFile(package) as archive:
+            collection = archive.extract(_OLD_COLLECTION, folder)
+        with contextlib.closing(sqlite3.connect(collection)) as db:
+            [(decks,)] = db.execute("select decks from col")
+    return {int(deck_id): deck["name"] for deck_id, deck in json.loads(decks).items()}
+
+
+@dataclass(frozen=True)
+class BackupFile:
+    """A backup in the backup folder."""
+
+    path: Path
+    kind: str
+    has_deck: bool
+    size: int
+    created: datetime
+
+
+@dataclass(frozen=True)
+class FolderSummary:
+    """The backup folder at a glance."""
+
+    backups: list[BackupFile]  # newest first
+    other_files: int
+
+    def count(self, kind: str, has_deck: bool) -> int:
+        """Returns the number of backups of a kind, complete or not."""
+        return sum(b.kind == kind and b.has_deck == has_deck for b in self.backups)
+
+    def size(self, *kinds: str) -> int:
+        """Returns the size of all backups of these kinds, in bytes."""
+        return sum(b.size for b in self.backups if b.kind in kinds)
+
+
+def _kind_of(name: str) -> str:
+    kinds = (kind for kind in (AUTO, SAFETY) if name.startswith(f"{_PREFIX}{kind}_"))
+    return next(kinds, MANUAL)
+
+
+def _describe(path: Path) -> BackupFile | None:
+    if path.suffix != ".zip" or not path.name.startswith("sheets2anki_"):
+        return None
+    try:
+        with _open(path) as archive:
+            info = json.loads(archive.read(INFO_FILE))
+            has_deck = _has_exported_decks(archive, info)
+            status = path.stat()
+    except BackupError:
+        return None
+    return BackupFile(
+        path=path,
+        kind=_kind_of(path.name),
+        has_deck=has_deck,
+        size=status.st_size,
+        created=datetime.fromtimestamp(status.st_mtime),
+    )
+
+
+def summarize_backup_folder() -> FolderSummary:
+    """
+    Lists the backups in the backup folder.
+
+    Raises:
+        OSError: The folder cannot be used.
+    """
+    files = [p for p in Path(get_auto_backup_directory()).iterdir() if p.is_file()]
+    backups = [backup for backup in map(_describe, files) if backup]
+    backups.sort(key=lambda backup: backup.created, reverse=True)
+    return FolderSummary(backups, other_files=len(files) - len(backups))
+
+
+def format_size(size: float) -> str:
+    """Returns a size in bytes for people."""
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+# =============================================================================
+# RESTORING
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class Restored:
+    """The result of a restore."""
+
+    safety_backup: str  # path of a backup of the state before
+    kept_cards: int = 0  # cards that stayed although the backup does not have them
+    deleted_cards: int = 0  # cards that the add-on had created since the backup
+    # Why some cards do not have the restored settings yet. The next sync applies them.
+    problems: tuple[str, ...] = ()
+    # The backup had mobile support turned on, and it was not restored.
+    lacks_mobile_support: bool = False
+    # Titles of the connected spreadsheets that have the link of the backup again, which may
+    # lead to another tab than the one before
+    other_links: tuple[str, ...] = ()
+    # Titles of those that kept their link, which may lead to another tab than the one in the
+    # backup, because their notes come from there now (see ``with_present_tabs``)
+    kept_links: tuple[str, ...] = ()
+    # Titles of those that have neither link now, but that of the tab which the notes in the
+    # backup come from (see ``tell_tabs_apart``), or have gone on with
+    new_links: tuple[str, ...] = ()
+    # Titles of those that kept their present deck next to the one in the backup, because
+    # that has other questions
+    separate_decks: tuple[str, ...] = ()
+
+
+def _prepare(
+    col: Any, contents: Contents, with_deck: bool
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, str | None], str]:
+    """
+    Tells the present settings about all decks in a backup, and saves the present state.
+
+    Args:
+        with_deck: The decks are about to be replaced, too.
+
+    Returns:
+        ``(stored, before, tabs, path)``: the settings in the backup with the tabs of today
+        (see ``with_present_tabs``), the present ones as they were before, the tabs that
+        were connected (see ``_finish``), and the path of the safety backup.
+    """
+    marks = Marks(col)
+    # Settings that are damaged beyond repair are what a restore has to fix. From here on,
+    # they count as the defaults.
+    present = get_meta_or_defaults()
+    before = with_former_links(present, contents.settings)
+    changed = _tabs(present).items() - _tabs(before).items()
+    stored, before = tell_tabs_apart(contents.settings, before, marks)
+    # Then, or if the add-on was installed again, only the backup knows which decks in
+    # Anki are those of a spreadsheet.
+    stored = with_present_tabs(stored, before, marks)
+    restore_meta(before)
+    later_notes = LaterNotes(col, before, stored, contents.created)
+    meta = get_meta()
+    learn_decks(meta, later_notes.without_replaced())
+    restore_meta(meta)
+    relink_local_decks(
+        col, may_be_mixed=with_deck, is_replaced=later_notes.have_replaced
+    )
+    try:
+        path, _ = create_backup_in_folder(SAFETY, with_deck)
+    except Exception as e:
+        raise BackupError(
+            f"Nothing was restored, because the current state could not be saved "
+            f"first: {e}"
+        ) from e
+    return stored, before, {**_tabs(before), **dict(changed)}, path
+
+
+def _tabs(settings: dict[str, Any]) -> dict[str, str | None]:
+    return {key: info["sheet_gid"] for key, info in settings["decks"].items()}
+
+
+def _finish(
+    col: Any,
+    stored: dict[str, Any],
+    tabs: dict[str, str | None],
+    restored: Restored,
+    separate: Collection[str] = (),
+) -> Restored:
+    """
+    Brings the cards up to date with the settings that were restored, and compares these with
+    those in the backup and with those before.
+
+    Args:
+        stored: The settings in the backup.
+        tabs: Those that were connected before, by the key of the spreadsheet.
+        restored: The result so far. The restore itself is complete, whatever happens here.
+        separate: The tabs whose restored notes got a deck of their own.
+    """
+    try:
+        meta, then = get_meta(), _tabs(stored)
+        titles = defaultdict(list)
+        for key, gid in _tabs(meta).items():
+            changes = gid != tabs.get(key, gid), gid != then.get(key, gid)
+            titles[changes].append(meta["decks"][key]["remote_deck_name"])
+        restored = replace(
+            restored,
+            lacks_mobile_support=is_key_in_cards(stored["config"])
+            and not is_key_in_cards(meta["config"]),
+            other_links=tuple(titles[True, False]),
+            kept_links=tuple(titles[False, True]),
+            new_links=tuple(titles[True, True]),
+            separate_decks=tuple(
+                info["remote_deck_name"]
+                for tab, info in decks_by_tab(meta).items()
+                if tab in separate
+            ),
+        )
+        _, problems = update_existing_note_type_templates(col, may_add_fields=False)
+    except Exception as e:
+        problems = [str(e) or repr(e)]
+    return replace(restored, problems=tuple(problems))
+
+
+def restore_settings(path: str | Path) -> Restored:
+    """
+    Restores the settings and the list of connected decks, and applies them to the cards.
+    Notes and their review history are not touched.
+
+    Raises:
+        Exception: Nothing was changed.
+    """
+    col = _collection()
+    contents = read_backup(path)
+    with undone_on_failure():
+        stored, _, tabs, safety_backup = _prepare(col, contents, with_deck=False)
+        meta = settings_to_restore(get_meta(), stored, with_decks=False)
+        restore_meta(meta)
+        later_notes = LaterNotes(col, meta, stored, contents.created)
+        relink_local_decks(col, is_replaced=later_notes.have_replaced)
+    _log(f"Settings restored from {path}")
+    return _finish(col, contents.settings, tabs, Restored(safety_backup))
+
+
+def restore_backup(path: str | Path) -> Restored:
+    """
+    Restores a complete backup: replaces the decks and the settings, and applies the
+    settings to the cards.
+
+    Raises:
+        Exception: Nothing was changed.
+    """
+    col = _collection()
+    contents = read_backup(path)
+    settings = contents.settings
+    if not contents.has_deck:
+        raise BackupError(
+            "This backup contains only settings, no decks. Nothing was changed. Use "
+            "'Restore Settings' to restore it."
+        )
+    # If the marks name a tab, some computer uses it. So does this one if its link names none.
+    marks = Marks(col)
+    left_tabs = {tab for tab in decks_by_tab(settings) if not marks.of(tab)}
+    with _temporary_folder() as folder, undone_on_failure():
+        with _open(path) as archive:
+            package = archive.extract(DECK_FILE, folder)
+        stored, before, tabs, safety_backup = _prepare(col, contents, with_deck=True)
+        known_tabs = decks_by_tab(before).keys() | left_tabs
+        marks_then = with_other_tabs(contents.marks, changed_tabs(settings, stored))
+        replaced = replace_decks(
+            col, stored, known_tabs, marks_then, contents.created, package
+        )
+    _log(f"Backup restored from {path}: {replaced}")
+    restored = Restored(safety_backup, replaced.kept, replaced.deleted)
+    restored = _finish(col, settings, tabs, restored, replaced.separate)
+    # Only the last changes of the card templates are left there. The next synchronization
+    # would make them again.
+    with contextlib.suppress(Exception):
+        anki_ops.forget_undo_history(col)
+    return restored

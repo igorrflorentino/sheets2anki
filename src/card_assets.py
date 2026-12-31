@@ -1,6 +1,6 @@
 """Card-template assets for Sheets2Anki: CSS, HTML, and JavaScript string
 constants for the study timer, reverse-card indicator, and AI Help/Ask/Checker
-buttons (extracted verbatim from templates_and_definitions.py).
+buttons.
 
 Pure string constants — the model-building functions in templates_and_definitions
 compose these into note-type templates."""
@@ -122,7 +122,7 @@ REVERSE_INDICATOR_CSS = """
 """
 
 # Reverse Card Indicator HTML
-REVERSE_INDICATOR_HTML = '<div class="reverse-card-indicator">Card Reverso</div>'
+REVERSE_INDICATOR_HTML = '<div class="reverse-card-indicator">Reverse Card</div>'
 
 # Timer JavaScript for FRONT side (starts timer)
 TIMER_JS_FRONT = """
@@ -131,26 +131,33 @@ TIMER_JS_FRONT = """
   // Start timer when front side loads
   var startTime = Date.now();
   sessionStorage.setItem('sheets2anki_timer_start', startTime.toString());
-  
+  sessionStorage.removeItem('sheets2anki_timer_elapsed');
+
   var timerEl = document.getElementById('sheets2anki-timer');
   if (!timerEl) return;
-  
+
   function formatTime(ms) {
     var totalSeconds = Math.floor(ms / 1000);
     var minutes = Math.floor(totalSeconds / 60);
     var seconds = totalSeconds % 60;
     return (minutes < 10 ? '0' : '') + minutes + ':' + (seconds < 10 ? '0' : '') + seconds;
   }
-  
+
   function updateTimer() {
     var elapsed = Date.now() - startTime;
     timerEl.textContent = formatTime(elapsed);
   }
-  
-  // Update immediately and then every second
+
+  // Update immediately and then every second, as long as this card is shown
   updateTimer();
-  var intervalId = setInterval(updateTimer, 1000);
-  
+  var intervalId = setInterval(function() {
+    if (timerEl.isConnected) {
+      updateTimer();
+    } else {
+      clearInterval(intervalId);
+    }
+  }, 1000);
+
   // Store interval ID for potential cleanup
   window.sheets2ankiTimerInterval = intervalId;
 })();
@@ -163,27 +170,31 @@ TIMER_JS_BACK = """
 (function() {
   var timerEl = document.getElementById('sheets2anki-timer');
   if (!timerEl) return;
-  
+
   // Clear any running interval from front side
   if (window.sheets2ankiTimerInterval) {
     clearInterval(window.sheets2ankiTimerInterval);
   }
-  
+
   // Change emoji to 🏁 to indicate frozen/finished state
   timerEl.classList.add('sheets2anki-timer-frozen');
-  
+
   var startTimeStr = sessionStorage.getItem('sheets2anki_timer_start');
   if (startTimeStr) {
-    var startTime = parseInt(startTimeStr, 10);
-    var elapsed = Date.now() - startTime;
-    
+    // Anki also shows the answer again, for example after the note was edited.
+    var elapsed = sessionStorage.getItem('sheets2anki_timer_elapsed');
+    if (elapsed === null) {
+      elapsed = Date.now() - parseInt(startTimeStr, 10);
+      sessionStorage.setItem('sheets2anki_timer_elapsed', elapsed);
+    }
+
     function formatTime(ms) {
       var totalSeconds = Math.floor(ms / 1000);
       var minutes = Math.floor(totalSeconds / 60);
       var seconds = totalSeconds % 60;
       return (minutes < 10 ? '0' : '') + minutes + ':' + (seconds < 10 ? '0' : '') + seconds;
     }
-    
+
     timerEl.textContent = formatTime(elapsed);
   } else {
     timerEl.textContent = '--:--';
@@ -238,8 +249,9 @@ AI_HELP_CSS = """
   }
 }
 
-/* Also support Anki's night mode class */
-.night_mode {
+/* Anki's own night mode */
+.night_mode,
+.nightMode {
   --ai-bg: #1e1e1e;
   --ai-bg-secondary: #2d2d2d;
   --ai-text: #e0e0e0;
@@ -445,6 +457,7 @@ AI_HELP_CSS = """
 }
 
 .ai-ask-input-close {
+  margin: 0;
   background: none;
   border: none;
   color: var(--ai-text-muted);
@@ -484,6 +497,7 @@ AI_HELP_CSS = """
 }
 
 .ai-ask-submit {
+  margin: 0;
   background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
   color: white;
   border: none;
@@ -548,6 +562,7 @@ AI_HELP_CSS = """
 }
 
 .ai-help-modal-close {
+  margin: 0;
   background: none;
   border: none;
   color: var(--ai-text-muted);
@@ -581,7 +596,6 @@ AI_HELP_CSS = """
 .ai-help-modal-body h4 { font-size: 15px; }
 
 .ai-help-modal-body p { margin: 8px 0; }
-.ai-help-modal-body ul, .ai-help-modal-body ol { margin: 8px auto; padding-left: 0; display: inline-block; text-align: left; }
 .ai-help-modal-body li { margin: 4px 0; }
 
 .ai-help-modal-body code {
@@ -601,6 +615,7 @@ AI_HELP_CSS = """
   background: var(--ai-error-bg);
   border-radius: 8px;
   text-align: center;
+  white-space: pre-line;
 }
 
 /* Usage info - vertical layout */
@@ -625,8 +640,10 @@ AI_HELP_CSS = """
 /* Inline response area (for mobile) */
 .ai-help-inline {
   display: none;
+  box-sizing: border-box;
   width: 100%;
   max-width: 600px;
+  overflow-x: auto;
   margin-top: 15px;
   padding: 16px;
   background: var(--ai-bg);
@@ -655,7 +672,6 @@ AI_HELP_CSS = """
 .ai-help-inline h4 { font-size: 15px; }
 
 .ai-help-inline p { margin: 8px 0; }
-.ai-help-inline ul, .ai-help-inline ol { margin: 8px auto; padding-left: 0; display: inline-block; text-align: left; }
 .ai-help-inline li { margin: 4px 0; }
 
 .ai-help-inline code {
@@ -675,6 +691,40 @@ AI_HELP_CSS = """
   background: var(--ai-error-bg);
   border-radius: 8px;
   text-align: center;
+}
+
+/* A list and a block of code start at the left, although other text is centered. */
+.ai-help-modal-body ul,
+.ai-help-modal-body ol,
+.ai-help-inline ul,
+.ai-help-inline ol {
+  width: fit-content;
+  margin: 8px auto;
+  padding-left: 1.5em;
+  text-align: left;
+}
+
+.ai-help-modal-body li > ul,
+.ai-help-modal-body li > ol,
+.ai-help-inline li > ul,
+.ai-help-inline li > ol {
+  margin: 0;
+}
+
+.ai-help-modal-body pre,
+.ai-help-inline pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  text-align: left;
+  background: var(--ai-code-bg);
+  border-radius: 6px;
+}
+
+.ai-help-modal-body pre code,
+.ai-help-inline pre code {
+  padding: 0;
+  background: none;
 }
 
 /* Base Table Styles */
@@ -719,8 +769,6 @@ AI_HELP_CSS = """
 # AI Help Button HTML
 AI_HELP_BUTTON_HTML = """
 <div class="ai-help-container">
-  <!-- Load marked.js for markdown parsing -->
-  <script src="https://cdn.jsdelivr.net/npm/marked@9.1.6/marked.min.js" integrity="sha384-odPBjvtXVM/5hOYIr3A1dB+flh0c3wAT3bSesIOqEGmyUA4JoKf/YTWy0XKOYAY7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <div class="ai-buttons-row">
     <button id="ai-help-btn" class="ai-help-button" onclick="requestAIHelp()">
       <span class="btn-text">🤖 AI Help</span>
@@ -745,7 +793,7 @@ AI_HELP_BUTTON_HTML = """
       <button class="ai-ask-input-close" onclick="closeAIAskInput()">&times;</button>
     </div>
     <textarea id="ai-ask-textarea" class="ai-ask-textarea" placeholder="Type your question here..."></textarea>
-    <button class="ai-ask-submit" onclick="submitAIAsk()">Send Question</button>
+    <button class="ai-ask-submit" onclick="submitAIAsk()" title="Ctrl+Enter">Send Question</button>
   </div>
 </div>
 
@@ -762,740 +810,598 @@ AI_HELP_BUTTON_HTML = """
 </div>
 """
 
-# AI Help JavaScript - Base template (desktop-only mode)
-# Shared <script> head for BOTH AI templates: the security sanitizer
-# (escapeHtml / sanitizeHtml). Single source of truth — fix it in one place.
-_AI_JS_HEAD = """
-<script>
-// --- Security: sanitize AI/markdown HTML before inserting via innerHTML ---
-function escapeHtml(s) {
-  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+# =============================================================================
+# AI BUTTONS - JAVASCRIPT
+# =============================================================================
+#
+# One script for all cards: ``_AI_JS_CORE`` plus the function ``send``, which is the only
+# difference between the two variants. On a computer the add-on asks the AI; where the
+# add-on does not run (AnkiMobile, AnkiDroid, AnkiWeb), the card has to do it itself.
+#
+# Never write two opening braces in a row here: Anki would look for a field.
+
+_AI_JS_CORE = r"""
+var KINDS = {
+  help: {button: 'ai-help-btn', title: '🤖 AI Help'},
+  ask: {button: 'ai-ask-btn', title: '💬 AI Ask'},
+  checker: {button: 'ai-checker-btn', title: '🔍 AI Checker'}
+};
+var lastKind = 'help';
+var pressedElement = null;
+
+function byId(id) {
+  return document.getElementById(id);
 }
-function sanitizeHtml(dirty) {
-  // Conservative allowlist sanitizer (no external dependency, works offline):
-  // renders formatted AI output while stripping script-execution vectors.
-  var root = document.createElement('div');
-  root.innerHTML = String(dirty == null ? '' : dirty);
-  var banned = {SCRIPT:1, STYLE:1, IFRAME:1, OBJECT:1, EMBED:1, FORM:1, LINK:1, META:1, BASE:1, SVG:1, MATH:1};
-  var els = root.querySelectorAll('*');
-  for (var i = els.length - 1; i >= 0; i--) {
-    var el = els[i];
-    if (banned[el.tagName]) { if (el.parentNode) el.parentNode.removeChild(el); continue; }
-    for (var j = el.attributes.length - 1; j >= 0; j--) {
-      var an = el.attributes[j].name, av = el.attributes[j].value || '', ln = an.toLowerCase();
-      if (ln.indexOf('on') === 0) { el.removeAttribute(an); continue; }
-      if (ln === 'href' || ln === 'src' || ln === 'xlink:href' || ln === 'formaction' || ln === 'action') {
-        var v = av.replace(/\\s+/g, '').toLowerCase();
-        if (v.indexOf('javascript:') === 0 || (v.indexOf('data:') === 0 && v.indexOf('data:image/') !== 0)) el.removeAttribute(an);
-      } else if (ln === 'style' && /expression|javascript:/i.test(av)) {
-        el.removeAttribute(an);
-      }
-    }
+
+function newElement(tag, text, className) {
+  var element = document.createElement(tag);
+  element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+// ---------- What the card says ----------
+
+// Takes the text of the card. This happens whenever a card is shown, because Anki shows
+// all of them in the same page, and before an answer of the AI can be on that page.
+function captureOriginalContent() {
+  // The AI must never see the sanity check. Our buttons and the timer are no content.
+  var sanityCheck = document.querySelector('.sanity-check-container');
+  var originalDisplay = sanityCheck ? sanityCheck.style.display : '';
+  if (sanityCheck) sanityCheck.style.display = 'none';
+  var showControls = hideControls();
+  var text = document.body.innerText;
+  showControls();
+  if (sanityCheck) sanityCheck.style.display = originalDisplay;
+  window._originalCardContent = text.trim();
+}
+
+function hideControls() {
+  var controls = document.querySelectorAll(
+    '.ai-help-container, .ai-ask-input-modal, .ai-help-modal, .sheets2anki-timer');
+  var displays = [];
+  for (var i = 0; i < controls.length; i++) {
+    displays.push(controls[i].style.display);
+    controls[i].style.display = 'none';
   }
-  return root.innerHTML;
-}
-"""
-
-# Shared <script> tail for BOTH AI templates: the modal-close handler + the
-# globalThis bridge that Python's reviewer.web.eval() calls into. Single source of truth.
-_AI_JS_TAIL = """
-
-function closeAIHelpModal(event) {
-  if (event && event.target !== event.currentTarget) return;
-  var modal = document.getElementById('ai-help-modal');
-  if (modal) modal.classList.remove('show');
-}
-
-if (typeof globalThis !== 'undefined') {
-  globalThis.sheets2ankiAIResponse = function(response, usageInfo) {
-    showAIHelpResponse(response, usageInfo);
-  };
-  globalThis.sheets2ankiAIError = function(error) {
-    showAIHelpError(error);
+  return function() {
+    for (var i = 0; i < controls.length; i++) controls[i].style.display = displays[i];
   };
 }
-</script>
-"""
 
-# Shared middle helpers, byte-identical in both desktop and mobile blocks.
-# Composed into both via `""" + _AI_JS_X + """` splices, so each lives in one place.
-_AI_JS_ASK_MODAL = """function openAIAskInput() {
-  var modal = document.getElementById('ai-ask-input-modal');
-  if (modal) {
-    modal.classList.add('show');
-    var textarea = document.getElementById('ai-ask-textarea');
-    if (textarea) {
-      textarea.value = '';
-      textarea.focus();
-    }
+function collectCardContent() {
+  // The text taken when the card was shown, never the page as it is now
+  return window._originalCardContent;
+}
+
+// ---------- Requests ----------
+
+function isLoading(kind) {
+  return byId(KINDS[kind].button).classList.contains('loading');
+}
+
+function setLoading(kind, loading) {
+  byId(KINDS[kind].button).classList.toggle('loading', loading);
+  if (kind === 'ask') {
+    byId('ai-ask-textarea').disabled = loading;
+    document.querySelector('.ai-ask-submit').textContent =
+      loading ? 'Sending... ⏳' : 'Send Question';
   }
+}
+
+function startRequest(kind, content, question) {
+  lastKind = kind;
+  setLoading(kind, true);
+  loadMarked();  // the answer will need it
+  send({kind: kind, content: content, question: question});
+}
+
+function requestAIHelp() {
+  if (!isLoading('help')) startRequest('help', collectCardContent());
+}
+
+function requestAIChecker() {
+  if (!isLoading('checker')) startRequest('checker', collectCardContent());
+}
+
+function openAIAskInput() {
+  byId('ai-ask-input-modal').classList.add('show');
+  byId('ai-ask-textarea').focus();
 }
 
 function closeAIAskInput(event) {
-  if (event && event.target !== event.currentTarget) return;
-  var modal = document.getElementById('ai-ask-input-modal');
-  if (modal) modal.classList.remove('show');
-}"""
-
-_AI_JS_RESET_ASK = """function resetAIAskInput() {
-  var submitBtn = document.querySelector('.ai-ask-submit');
-  if (submitBtn) {
-    submitBtn.classList.remove('loading');
-    submitBtn.innerHTML = 'Send Question';
-  }
-  var textarea = document.getElementById('ai-ask-textarea');
-  if (textarea) textarea.disabled = false;
-  closeAIAskInput();
-}"""
-
-_AI_JS_COLLECT = """function collectCardContent() {
-  // Always return the original card content snapshot, never re-read the DOM
-  return window._originalCardContent || '';
-}"""
-
-_AI_JS_RENDER = """function renderMathJax() {
-  if (typeof MathJax !== 'undefined') {
-    if (MathJax.typesetPromise) {
-      MathJax.typesetPromise();
-    } else if (MathJax.Hub && MathJax.Hub.Queue) {
-      MathJax.Hub.Queue(["Typeset", MathJax.Hub]);
-    }
-  }
-}"""
-
-# (@@B6@@ marks an original 6-space blank line; kept as a marker so the source
-# carries no trailing whitespace, substituted back at import time.)
-_AI_JS_CAPTURE = """// Capture the original card content ONCE on page load, before any AI response is injected.
-// This prevents AI responses from contaminating subsequent AI requests.
-(function() {
-  function captureOriginalContent() {
-    if (!window._originalCardContent) {
-      // Temporarily hide sanity check so it's not included in AI context
-      var sanityCheck = document.querySelector('.sanity-check-container');
-      var originalDisplay = '';
-      if (sanityCheck) {
-        originalDisplay = sanityCheck.style.display;
-        sanityCheck.style.display = 'none';
-      }
-@@B6@@
-      var allText = document.body.innerText || document.body.textContent;
-@@B6@@
-      // Restore sanity check visibility
-      if (sanityCheck) {
-        sanityCheck.style.display = originalDisplay;
-      }
-@@B6@@
-      window._originalCardContent = allText.trim();
-    }
-  }
-  // Capture immediately (for cases where DOM is already ready)
-  captureOriginalContent();
-  // Also capture on DOMContentLoaded (fallback for early script execution)
-  document.addEventListener('DOMContentLoaded', captureOriginalContent);
-})();""".replace(
-    "@@B6@@", "      "
-)
-
-AI_HELP_JS_DESKTOP = (
-    _AI_JS_HEAD
-    + """// Desktop-only mode: hide button if pycmd not available
-(function() {
-  if (typeof pycmd === 'undefined') {
-    document.addEventListener('DOMContentLoaded', function() {
-      var container = document.querySelector('.ai-help-container');
-      if (container) container.style.display = 'none';
-    });
-    var container = document.querySelector('.ai-help-container');
-    if (container) container.style.display = 'none';
-  }
-})();
-
-function requestAIHelp() {
-  var btn = document.getElementById('ai-help-btn');
-  if (!btn || btn.classList.contains('loading')) return;
-  
-  btn.classList.add('loading');
-  window._aiModalTitle = '🤖 AI Help';
-  var cardContent = collectCardContent();
-  
-  if (typeof pycmd !== 'undefined') {
-    pycmd('sheets2anki_ai_help:' + encodeURIComponent(cardContent));
-  } else {
-    btn.classList.remove('loading');
-  }
+  if (event && !isClickOutside(event)) return;
+  byId('ai-ask-input-modal').classList.remove('show');
 }
 
-function requestAIChecker() {
-  var btn = document.getElementById('ai-checker-btn');
-  if (!btn || btn.classList.contains('loading')) return;
-  
-  btn.classList.add('loading');
-  window._aiModalTitle = '🔍 AI Checker';
-  var cardContent = collectCardContent();
-  
-  if (typeof pycmd !== 'undefined') {
-    pycmd('sheets2anki_ai_checker:' + encodeURIComponent(cardContent));
-  } else {
-    btn.classList.remove('loading');
-  }
+// Closes a window, unless the user has only selected text in it and let go outside.
+function isClickOutside(event) {
+  return event.target === event.currentTarget && event.target === pressedElement;
 }
 
-"""
-    + _AI_JS_ASK_MODAL
-    + """
+function rememberPressed(event) {
+  pressedElement = event.target;
+}
+
+// While a button has the focus, Space and Enter still belong to Anki, which would take them
+// for the answer to the card. So the Tab key does not lead out of the question.
+function onQuestionKey(event) {
+  if (event.key === 'Tab') event.preventDefault();
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) submitAIAsk();
+}
 
 function submitAIAsk() {
-  var submitBtn = document.querySelector('.ai-ask-submit');
-  if (submitBtn && submitBtn.classList.contains('loading')) return;
-  
-  var textarea = document.getElementById('ai-ask-textarea');
-  var question = textarea ? textarea.value.trim() : '';
-  if (!question) return;
-  
-  var btn = document.getElementById('ai-ask-btn');
-  if (btn) btn.classList.add('loading');
-  window._aiModalTitle = '💬 AI Ask';
-  
-  if (submitBtn) {
-    submitBtn.classList.add('loading');
-    submitBtn.innerHTML = 'Sending... ⏳';
-  }
-  if (textarea) textarea.disabled = true;
-  
-  var cardContent = collectCardContent();
-  
-  if (typeof pycmd !== 'undefined') {
-    pycmd('sheets2anki_ai_ask:' + encodeURIComponent(question) + '|||' + encodeURIComponent(cardContent));
+  var question = byId('ai-ask-textarea').value.trim();
+  if (question && !isLoading('ask')) startRequest('ask', collectCardContent(), question);
+}
+
+// ---------- Answers ----------
+
+// The add-on calls these two. "request" is missing if it is an older version, on another
+// computer that these templates were synchronized to.
+function sheets2ankiAIResponse(text, usage, request) {
+  loadMarked().then(function() {
+    var parts = [renderAnswer(text)].concat(usage ? describeUsage(usage) : []);
+    if (endRequest(request, true)) showResult(request, parts);
+  }).catch(function(error) {
+    sheets2ankiAIError(error.message, request);
+  });
+}
+
+function sheets2ankiAIError(error, request) {
+  var message = newElement('div', '⚠️ ' + error, 'ai-help-error');
+  if (endRequest(request, false)) showResult(request, [message]);
+}
+
+// Returns false if the card that asked is no longer the one on the screen.
+function endRequest(request, answered) {
+  if (!byId('ai-help-modal')) return false;
+  if (request && request.content !== collectCardContent()) return false;
+  (request ? [request.kind] : Object.keys(KINDS)).forEach(function(kind) {
+    if (kind === 'ask' && isLoading(kind)) {
+      closeAIAskInput();
+      // After an error, the question stays there for another try.
+      if (answered) byId('ai-ask-textarea').value = '';
+    }
+    setLoading(kind, false);
+  });
+  return true;
+}
+
+function showResult(request, parts) {
+  var title = KINDS[request ? request.kind : lastKind].title;
+  var box = byId('ai-help-modal-body');
+  if (typeof pycmd === 'undefined') {
+    // Phones have no room for a window: below the buttons.
+    box = byId('ai-help-inline');
+    parts.unshift(newElement('h3', title));
+    box.classList.add('show');
   } else {
-    resetAIAskInput();
+    document.querySelector('.ai-help-modal-title').textContent = title;
+    byId('ai-help-modal').classList.add('show');
+    document.querySelector('.ai-help-modal-content').scrollTop = 0;
   }
+  box.textContent = '';
+  parts.forEach(function(part) { box.appendChild(part); });
+  renderMathJax(box);
 }
 
-"""
-    + _AI_JS_RESET_ASK
-    + """
+function closeAIHelpModal(event) {
+  if (event && !isClickOutside(event)) return;
+  byId('ai-help-modal').classList.remove('show');
+}
 
+function describeUsage(usage) {
+  var box = newElement('div', '', 'ai-help-usage');
+  if (usage.truncated) {
+    box.appendChild(newElement(
+      'span', '⚠️ The answer is incomplete: the model reached its output limit.'));
+  }
+  box.appendChild(newElement(
+    'span', '📊 Tokens: ' + (usage.input_tokens + usage.output_tokens) +
+    ' (' + usage.input_tokens + ' in / ' + usage.output_tokens + ' out)'));
+  // The price of a model may be unknown.
+  if (typeof usage.cost === 'number') {
+    var cost = usage.cost.toFixed(usage.cost < 0.01 ? 6 : 4);
+    box.appendChild(newElement('span', '💰 Cost: $' + cost));
+  }
+  return box;
+}
 
-"""
-    + """
-"""
-    + _AI_JS_CAPTURE
-    + """
+// Commands that set links or styles, or that change how formulas on later cards look
+var UNSAFE_TEX = new RegExp('\\\\(href|style|class|cssId|data|mmlToken|bbox|unicode|fcolorbox|' +
+  '[gex]?def|let|global|(re)?new(command|environment|tagform)|usetagform|Newextarrow|' +
+  'Declare|setOptions|mathtoolsset|require)');
 
-"""
-    + _AI_JS_COLLECT
-    + """
-
-"""
-    + """
-function processMathAndMarkdown(text) {
-  var mathBlocks = [];
-  var placeholder = "MATHBLOCK";
-  var suffix = "END";
-  
-  // Display math $$ ... $$ -> \\[ ... \\]
-  text = text.replace(/\\$\\$([\\s\\S]*?)\\$\\$/g, function(match, content) {
-    var id = mathBlocks.length;
-    mathBlocks.push('\\\\[' + content + '\\\\]');
-    return placeholder + id + suffix;
+// Only formulas that ``copySafely`` found: MathJax must not look for others on its own.
+function renderMathJax(box) {
+  if (typeof MathJax === 'undefined') return;
+  var formulas = [];
+  box.querySelectorAll('.ai-formula').forEach(function(formula) {
+    if (!UNSAFE_TEX.test(formula.textContent)) formulas.push(formula);
   });
-  
-  // Inline math $ ... $ -> \\( ... \\) (Disallow newlines)
-  text = text.replace(/([^\\\\$]|^)\\$([^\\s$\\n](?:[^$\\n]*?[^\\s$\\n])?)\\$(?!\\d)/g, function(match, prefix, content) {
-    var id = mathBlocks.length;
-    mathBlocks.push('\\\\(' + content + '\\\\)');
-    return prefix + placeholder + id + suffix;
-  });
-  
-  var html = (typeof marked !== 'undefined') ? marked.parse(text) : text;
-  
-  for (var i = 0; i < mathBlocks.length; i++) {
-    var regex = new RegExp(placeholder + i + suffix, 'g');
-    html = html.replace(regex, mathBlocks[i]);
+  if (!formulas.length) return;
+  if (MathJax.typesetPromise) {
+    MathJax.typesetPromise(formulas);
+  } else if (MathJax.Hub) {
+    MathJax.Hub.Queue(['Typeset', MathJax.Hub, formulas]);
   }
-  
-  return html;
 }
 
-"""
-    + _AI_JS_RENDER
-    + """
+// ---------- Answers are HTML, Markdown, or both, with formulas ----------
 
-function showAIHelpResponse(response, usageInfo) {
-  var btn = document.getElementById('ai-help-btn');
-  if (btn) btn.classList.remove('loading');
-  var askBtn = document.getElementById('ai-ask-btn');
-  if (askBtn) askBtn.classList.remove('loading');
-  var checkerBtn = document.getElementById('ai-checker-btn');
-  if (checkerBtn) checkerBtn.classList.remove('loading');
-  
-  if (typeof resetAIAskInput === 'function') resetAIAskInput();
-  
-  var modal = document.getElementById('ai-help-modal');
-  var body = document.getElementById('ai-help-modal-body');
-  if (!modal || !body) return;
-  var titleEl = document.querySelector('.ai-help-modal-title');
-  if (titleEl && window._aiModalTitle) titleEl.textContent = window._aiModalTitle;
-  
-  var html = processMathAndMarkdown(response);
-  
-  if (usageInfo && (usageInfo.input_tokens || usageInfo.output_tokens)) {
-    var totalTokens = usageInfo.input_tokens + usageInfo.output_tokens;
-    var cost = usageInfo.cost || 0;
-    var costStr = cost < 0.01 ? cost.toFixed(6) : cost.toFixed(4);
-    html += '<div class="ai-help-usage">';
-    html += '<span>📊 Tokens: ' + totalTokens + ' (' + usageInfo.input_tokens + ' in / ' + usageInfo.output_tokens + ' out)</span>';
-    html += '<span>💰 Cost: $' + costStr + '</span>';
-    html += '</div>';
-  }
-  
-  body.innerHTML = sanitizeHtml(html);
-  modal.classList.add('show');
-  
-  // Trigger MathJax
-  setTimeout(renderMathJax, 10);
-}
-
-function showAIHelpError(error) {
-  var btn = document.getElementById('ai-help-btn');
-  if (btn) btn.classList.remove('loading');
-  var askBtn = document.getElementById('ai-ask-btn');
-  if (askBtn) askBtn.classList.remove('loading');
-  var checkerBtn = document.getElementById('ai-checker-btn');
-  if (checkerBtn) checkerBtn.classList.remove('loading');
-  
-  if (typeof resetAIAskInput === 'function') resetAIAskInput();
-  
-  var modal = document.getElementById('ai-help-modal');
-  var body = document.getElementById('ai-help-modal-body');
-  if (!modal || !body) return;
-  body.innerHTML = '<div class="ai-help-error">⚠️ ' + escapeHtml(error) + '</div>';
-  modal.classList.add('show');
-}"""
-    + _AI_JS_TAIL
-)
-
-# AI Help JavaScript - Mobile mode (with embedded API config)
-AI_HELP_JS_MOBILE_TEMPLATE = (
-    _AI_JS_HEAD
-    + """// Decode Base64-encoded prompts to prevent HTML parser corruption
-function _b64decode(str) {
-  try {
-    return decodeURIComponent(Array.prototype.map.call(
-      atob(str), function(c) {
-        return '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2);
+// Loads marked.js, which turns Markdown into HTML. The promise is kept in any case: without
+// a connection the answer is shown as it is. The card itself never waits for this.
+function loadMarked() {
+  if (!window._sheets2ankiMarked) {
+    window._sheets2ankiMarked = new Promise(function(resolve) {
+      if (typeof marked !== 'undefined') {
+        resolve();
+        return;
       }
-    ).join(''));
-  } catch(e) {
-    return atob(str);
+      var script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/marked@9.1.6/marked.min.js';
+      script.integrity = 'sha384-odPBjvtXVM/5hOYIr3A1dB+flh0c3wAT3bSesIOqEGmyUA4JoKf/YTWy0XKOYAY7';
+      script.crossOrigin = 'anonymous';
+      script.referrerPolicy = 'no-referrer';
+      script.onload = resolve;
+      script.onerror = function() {
+        window._sheets2ankiMarked = null;  // so that the next request tries again
+        resolve();
+      };
+      setTimeout(resolve, 5000);
+      document.head.appendChild(script);
+    });
+  }
+  return window._sheets2ankiMarked;
+}
+
+// Code (which has no formulas), then $$..$$, \[..\], \(..\) and $..$
+var FORMULAS = /(```[\s\S]*?(?:```|$)|`[^`\n]+`|<(pre|code)\b[\s\S]*?<\/\2>)|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(^|[^\\$])\$([^\s$](?:[^$\n]*[^\s$])?)\$(?![\d$])/g;
+// Models write this for packages that are always there.
+var REQUIRE = /\\require\s*\{[^}]*\}/g;
+// Models like to wrap a whole answer in HTML into a block of code.
+var WRAPPED = /^\s*```(?:html|markdown|md)\s*\n((?:(?!```)[\s\S])*)```\s*$/i;
+// For Markdown, indented HTML is code. Blocks of code (first part) stay as they are.
+var INDENTED_HTML = /(```[\s\S]*?```)|^[ \t]+(?=<)/gm;
+var HTML_BLOCK = /<(p|div|h[1-6]|ul|ol|table|br|hr|blockquote|pre)\b/i;
+
+function renderAnswer(text) {
+  text = text.replace(WRAPPED, '$1');
+  // Markdown would change the formulas, so they are put back afterwards.
+  var formulas = [];
+  function keep(formula) {
+    formulas.push(formula.replace(REQUIRE, '')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+    return '\uE000' + (formulas.length - 1) + '\uE001';
+  }
+  text = text.replace(
+    FORMULAS,
+    function(match, code, tag, dollars, brackets, parentheses, before, dollar) {
+      if (code) return code;
+      var display = dollars || brackets;
+      if (display) return keep('\\[' + display + '\\]');
+      return (before || '') + keep('\\(' + (parentheses || dollar) + '\\)');
+    });
+
+  var box = newElement('div', '');
+  if (typeof marked === 'undefined') {
+    if (!HTML_BLOCK.test(text)) box.style.whiteSpace = 'pre-line';
+  } else {
+    text = marked.parse(text.replace(INDENTED_HTML, function(match, code) {
+      return code || '';
+    }));
+  }
+  copySafely(new DOMParser().parseFromString(text, 'text/html').body, box, formulas);
+  return box;
+}
+
+var SAFE_TAGS = ('a b blockquote br caption code dd del details div dl dt em h1 h2 h3 h4 ' +
+  'h5 h6 hr i ins kbd li mark ol p pre s small span strong sub summary sup table tbody ' +
+  'td tfoot th thead tr u ul').split(' ');
+var SAFE_ATTRIBUTES = ['align', 'colspan', 'rowspan', 'start'];
+var SAFE_STYLES = ['color', 'background-color', 'font-style', 'font-weight', 'text-align',
+  'text-decoration'];
+var ANKI_PAGES = new RegExp('_anki/|^/(graphs|congrats|card-info|change-notetype|deck-options|' +
+  'import-anki-package|import-csv|import-page|image-occlusion|preferences|editor)(/|$)');
+
+// The answer depends on what the card says, and a shared card can say anything. So only
+// harmless elements are built anew from it: no scripts, and no images, whose addresses
+// could carry what is on the card to a stranger.
+function copySafely(from, to, formulas) {
+  for (var node = from.firstChild; node; node = node.nextSibling) {
+    var tag = node.nodeName.toLowerCase();
+    if (node.nodeType === Node.TEXT_NODE) {
+      // Every other part is the number of a formula.
+      node.nodeValue.split(/\uE000(\d+)\uE001/).forEach(function(part, i) {
+        to.appendChild(i % 2 ? newElement('span', formulas[part], 'ai-formula') :
+          document.createTextNode(part));
+      });
+    } else if (tag === 'input' && node.type === 'checkbox') {
+      to.appendChild(document.createTextNode(node.checked ? '☑' : '☐'));
+    } else if (node.nodeType === Node.ELEMENT_NODE && tag !== 'script' && tag !== 'style') {
+      var target = to;
+      if (SAFE_TAGS.indexOf(tag) !== -1) {
+        target = document.createElement(tag);
+        copyAttributes(node, target);
+        to.appendChild(target);
+      }
+      copySafely(node, target, formulas);
+    }
   }
 }
 
-// AI Help Config (embedded for mobile support)
-var AI_CONFIG = {
+function copyAttributes(from, to) {
+  SAFE_ATTRIBUTES.forEach(function(name) {
+    if (from.hasAttribute(name)) to.setAttribute(name, from.getAttribute(name));
+  });
+  if (from.style) {
+    SAFE_STYLES.forEach(function(name) {
+      to.style.setProperty(name, from.style.getPropertyValue(name));
+    });
+  }
+  var link = from.getAttribute('href') || '';
+  if (/^(https?|mailto):/i.test(link) && !looksLikePageOfAnki(link)) {
+    to.setAttribute('href', link);
+  }
+}
+
+// Some versions of Anki open these in the window of the card, no matter whose they are. A
+// stranger could then control Anki from there.
+function looksLikePageOfAnki(link) {
+  try {
+    var path = decodeURIComponent(new URL(link).pathname);
+  } catch (error) {
+    return true;
+  }
+  return ANKI_PAGES.test(path);
+}
+"""
+
+# Hands a request to the add-on, which is on the other side of ``pycmd``
+_AI_JS_ADD_ON = r"""
+function sendToAddOn(request) {
+  var data = encodeURIComponent(request.content);
+  if (request.kind === 'ask') data = encodeURIComponent(request.question) + '|||' + data;
+  pycmd('sheets2anki_ai_' + request.kind + ':' + data);
+}
+"""
+
+# Makes the requests of ``ai_service`` (keep both the same)
+_AI_JS_PROVIDERS = r"""
+var CONFIG = {
   service: {service_json},
   model: {model_json},
   apiKey: {api_key_json},
-  prompt_help: _b64decode("{prompt_help_b64}"),
-  prompt_ask: _b64decode("{prompt_ask_b64}"),
-  prompt_checker: _b64decode("{prompt_checker_b64}")
+  price: {price_json},
+  prompts: {
+    help: decodeBase64('{prompt_help_b64}'),
+    ask: decodeBase64('{prompt_ask_b64}'),
+    checker: decodeBase64('{prompt_checker_b64}')
+  }
 };
 
-// Pricing per 1M tokens
-var PRICING = {
-  'gemini-2.0-flash': [0.10, 0.40],
-  'gemini-1.5-flash': [0.075, 0.30],
-  'gemini-1.5-pro': [1.25, 5.00],
-  'gemini-pro': [0.50, 1.50],
-  'claude-sonnet-4': [3.00, 15.00],
-  'claude-3-5-sonnet': [3.00, 15.00],
-  'claude-3-5-haiku': [0.80, 4.00],
-  'claude-3-opus': [15.00, 75.00],
-  'claude-3-haiku': [0.25, 1.25],
-  'gpt-4o': [2.50, 10.00],
-  'gpt-4o-mini': [0.15, 0.60],
-  'gpt-4-turbo': [10.00, 30.00],
-  'gpt-4': [30.00, 60.00],
-  'gpt-3.5-turbo': [0.50, 1.50],
-  'o1': [15.00, 60.00],
-  'o1-mini': [3.00, 12.00]
-};
-
-function getPricing(model) {
-  model = model.toLowerCase();
-  for (var prefix in PRICING) {
-    if (model.indexOf(prefix) !== -1) return PRICING[prefix];
-  }
-  return [1.00, 3.00];
+// Neither HTML nor the template engine of Anki may see the text of the prompts.
+function decodeBase64(data) {
+  var bytes = atob(data).split('').map(function(c) { return c.charCodeAt(0); });
+  return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
-function calculateCost(model, inputTokens, outputTokens) {
-  var p = getPricing(model);
-  return (inputTokens * p[0] / 1000000) + (outputTokens * p[1] / 1000000);
+// Returns what a JSON document has at a path of keys and positions.
+function at(data) {
+  for (var i = 1; i < arguments.length && data != null; i++) data = data[arguments[i]];
+  return data;
 }
 
-function requestAIHelp() {
-  var btn = document.getElementById('ai-help-btn');
-  if (!btn || btn.classList.contains('loading')) return;
-  
-  btn.classList.add('loading');
-  window._aiModalTitle = '🤖 AI Help';
-  var cardContent = collectCardContent();
-  
-  // Try desktop first
-  if (typeof pycmd !== 'undefined') {
-    pycmd('sheets2anki_ai_help:' + encodeURIComponent(cardContent));
-    return;
-  }
-  
-  // Mobile: direct API call
-  callAIAPI(cardContent);
+function joinTexts(parts) {
+  return parts.map(function(part) { return part.text || ''; }).join('');
 }
 
-function requestAIChecker() {
-  var btn = document.getElementById('ai-checker-btn');
-  if (!btn || btn.classList.contains('loading')) return;
-  
-  btn.classList.add('loading');
-  window._aiModalTitle = '🔍 AI Checker';
-  var cardContent = collectCardContent();
-  
-  // Try desktop first
-  if (typeof pycmd !== 'undefined') {
-    pycmd('sheets2anki_ai_checker:' + encodeURIComponent(cardContent));
-    return;
-  }
-  
-  // Mobile: direct API call with checker prompt
-  callAICheckerAPI(cardContent);
-}
-
-"""
-    + _AI_JS_ASK_MODAL
-    + """
-
-function submitAIAsk() {
-  var submitBtn = document.querySelector('.ai-ask-submit');
-  if (submitBtn && submitBtn.classList.contains('loading')) return;
-  
-  var textarea = document.getElementById('ai-ask-textarea');
-  var question = textarea ? textarea.value.trim() : '';
-  if (!question) return;
-  
-  var btn = document.getElementById('ai-ask-btn');
-  if (btn) btn.classList.add('loading');
-  window._aiModalTitle = '💬 AI Ask';
-  
-  if (submitBtn) {
-    submitBtn.classList.add('loading');
-    submitBtn.innerHTML = 'Sending... ⏳';
-  }
-  if (textarea) textarea.disabled = true;
-  
-  var cardContent = collectCardContent();
-  
-  // Try desktop first
-  if (typeof pycmd !== 'undefined') {
-    pycmd('sheets2anki_ai_ask:' + encodeURIComponent(question) + '|||' + encodeURIComponent(cardContent));
-    return;
-  }
-  
-  // Mobile: direct API call with custom question
-  callAIAskAPI(question, cardContent);
-}
-
-"""
-    + _AI_JS_RESET_ASK
-    + """
-
-function _replacePromptPlaceholder(promptTemplate, placeholder, value) {
-  // Handles both double-brace and single-brace placeholder forms
-  var regex = new RegExp('\\u007B\\u007B' + placeholder + '\\u007D\\u007D|\\u007B' + placeholder + '\\u007D', 'g');
-  var testRegex = new RegExp('\\u007B\\u007B' + placeholder + '\\u007D\\u007D|\\u007B' + placeholder + '\\u007D');
-  var hadPlaceholder = testRegex.test(promptTemplate);
-  var result = promptTemplate.replace(regex, value);
-  return { text: result, had: hadPlaceholder };
-}
-
-function callAIAskAPI(question, cardContent) {
-  var promptTemplate = AI_CONFIG.prompt_ask;
-  
-  // Replace {card_content} placeholder with fallback
-  var r1 = _replacePromptPlaceholder(promptTemplate, 'card_content', cardContent);
-  var prompt = r1.text;
-  if (!r1.had) {
-    prompt = prompt + '\\n\\n' + cardContent;
-  }
-  
-  // Replace {question} placeholder with fallback
-  var r2 = _replacePromptPlaceholder(prompt, 'question', question);
-  prompt = r2.text;
-  if (!r2.had) {
-    prompt = prompt + '\\n\\nQuestion: ' + question;
-  }
-  
-  if (AI_CONFIG.service === 'gemini') {
-    callGeminiAPI(prompt);
-  } else if (AI_CONFIG.service === 'claude') {
-    callClaudeAPI(prompt);
-  } else if (AI_CONFIG.service === 'openai') {
-    callOpenAIAPI(prompt);
-  }
-}
-
-function callAIAPI(cardContent) {
-  var promptTemplate = AI_CONFIG.prompt_help;
-  var r = _replacePromptPlaceholder(promptTemplate, 'card_content', cardContent);
-  var prompt = r.text;
-  if (!r.had) {
-    prompt = prompt + '\\n\\n' + cardContent;
-  }
-  
-  if (AI_CONFIG.service === 'gemini') {
-    callGeminiAPI(prompt);
-  } else if (AI_CONFIG.service === 'claude') {
-    callClaudeAPI(prompt);
-  } else if (AI_CONFIG.service === 'openai') {
-    callOpenAIAPI(prompt);
-  }
-}
-
-function callAICheckerAPI(cardContent) {
-  var checkerTemplate = AI_CONFIG.prompt_checker;
-  var r = _replacePromptPlaceholder(checkerTemplate, 'card_content', cardContent);
-  var prompt = r.text;
-  if (!r.had) {
-    prompt = prompt + '\\n\\n' + cardContent;
-  }
-  
-  if (AI_CONFIG.service === 'gemini') {
-    callGeminiAPI(prompt);
-  } else if (AI_CONFIG.service === 'claude') {
-    callClaudeAPI(prompt);
-  } else if (AI_CONFIG.service === 'openai') {
-    callOpenAIAPI(prompt);
-  }
-}
-
-function callGeminiAPI(prompt) {
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + AI_CONFIG.model + ':generateContent?key=' + AI_CONFIG.apiKey;
-  
-  fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.7, maxOutputTokens: 4096 }
-    })
-  })
-  .then(function(r) { return r.json(); })
-  .then(function(data) {
-    if (data.error) {
-      showAIHelpError(data.error.message || 'API Error');
-      return;
+var PROVIDERS = {
+  gemini: {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/' +
+      encodeURIComponent(CONFIG.model) + ':generateContent',
+    headers: {'x-goog-api-key': CONFIG.apiKey},
+    body: function(prompt) {
+      return {contents: [{parts: [{text: prompt}]}]};
+    },
+    read: function(reply) {
+      var parts = at(reply, 'candidates', 0, 'content', 'parts') || [];
+      var stop = at(reply, 'candidates', 0, 'finishReason') || 'STOP';
+      var declined = at(reply, 'promptFeedback', 'blockReason');
+      if (!declined && stop !== 'STOP' && stop !== 'MAX_TOKENS') declined = stop;
+      return {
+        text: joinTexts(parts.filter(function(part) { return !part.thought; })),
+        input: at(reply, 'usageMetadata', 'promptTokenCount'),
+        output: (at(reply, 'usageMetadata', 'candidatesTokenCount') || 0) +
+          (at(reply, 'usageMetadata', 'thoughtsTokenCount') || 0),
+        truncated: stop === 'MAX_TOKENS',
+        declined: declined
+      };
     }
-    var text = '';
-    try {
-      text = data.candidates[0].content.parts[0].text;
-    } catch(e) {
-      text = 'No response generated';
-    }
-    var usage = data.usageMetadata || {};
-    var inputTokens = usage.promptTokenCount || 0;
-    var outputTokens = usage.candidatesTokenCount || 0;
-    showAIHelpResponse(text, {
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      cost: calculateCost(AI_CONFIG.model, inputTokens, outputTokens)
-    });
-  })
-  .catch(function(e) { showAIHelpError('Request failed: ' + e.message); });
-}
-
-function callClaudeAPI(prompt) {
-  // Note: Claude API may have CORS restrictions from browser
-  var url = 'https://api.anthropic.com/v1/messages';
-  
-  fetch(url, {
-    method: 'POST',
+  },
+  claude: {
+    url: 'https://api.anthropic.com/v1/messages',
     headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': AI_CONFIG.apiKey,
+      'x-api-key': CONFIG.apiKey,
       'anthropic-version': '2023-06-01',
       'anthropic-dangerous-direct-browser-access': 'true'
     },
-    body: JSON.stringify({
-      model: AI_CONFIG.model,
-      max_tokens: 4096,
-      messages: [{ role: 'user', content: prompt }]
-    })
-  })
-  .then(function(r) { return r.json(); })
-  .then(function(data) {
-    if (data.error) {
-      showAIHelpError(data.error.message || 'API Error');
-      return;
-    }
-    var text = data.content && data.content[0] ? data.content[0].text : 'No response';
-    var usage = data.usage || {};
-    showAIHelpResponse(text, {
-      input_tokens: usage.input_tokens || 0,
-      output_tokens: usage.output_tokens || 0,
-      cost: calculateCost(AI_CONFIG.model, usage.input_tokens || 0, usage.output_tokens || 0)
-    });
-  })
-  .catch(function(e) { showAIHelpError('Request failed: ' + e.message); });
-}
-
-function callOpenAIAPI(prompt) {
-  var url = 'https://api.openai.com/v1/chat/completions';
-  
-  fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer ' + AI_CONFIG.apiKey
+    body: function(prompt) {
+      return {
+        model: CONFIG.model,
+        max_tokens: 16000,
+        messages: [{role: 'user', content: prompt}]
+      };
     },
-    body: JSON.stringify({
-      model: AI_CONFIG.model,
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: 4096,
-      temperature: 0.7
-    })
-  })
-  .then(function(r) { return r.json(); })
-  .then(function(data) {
-    if (data.error) {
-      showAIHelpError(data.error.message || 'API Error');
-      return;
+    read: function(reply) {
+      var stop = at(reply, 'stop_reason');
+      var declined = null;
+      if (stop === 'refusal') {
+        declined = at(reply, 'stop_details', 'explanation') ||
+          at(reply, 'stop_details', 'category') || '';
+      }
+      return {
+        text: joinTexts((at(reply, 'content') || []).filter(function(block) {
+          return block.type === 'text';
+        })),
+        input: at(reply, 'usage', 'input_tokens'),
+        output: at(reply, 'usage', 'output_tokens'),
+        truncated: stop === 'max_tokens' || stop === 'model_context_window_exceeded',
+        declined: declined
+      };
     }
-    var text = data.choices && data.choices[0] ? data.choices[0].message.content : 'No response';
-    var usage = data.usage || {};
-    showAIHelpResponse(text, {
-      input_tokens: usage.prompt_tokens || 0,
-      output_tokens: usage.completion_tokens || 0,
-      cost: calculateCost(AI_CONFIG.model, usage.prompt_tokens || 0, usage.completion_tokens || 0)
+  },
+  openai: {
+    url: 'https://api.openai.com/v1/chat/completions',
+    headers: {'Authorization': 'Bearer ' + CONFIG.apiKey},
+    body: function(prompt) {
+      return {model: CONFIG.model, messages: [{role: 'user', content: prompt}]};
+    },
+    read: function(reply) {
+      var stop = at(reply, 'choices', 0, 'finish_reason');
+      var declined = at(reply, 'choices', 0, 'message', 'refusal') || null;
+      if (!declined && stop === 'content_filter') declined = stop;
+      return {
+        text: at(reply, 'choices', 0, 'message', 'content') || '',
+        input: at(reply, 'usage', 'prompt_tokens'),
+        output: at(reply, 'usage', 'completion_tokens'),
+        truncated: stop === 'length',
+        declined: declined
+      };
+    }
+  }
+};
+
+function buildPrompt(request) {
+  var values = {card_content: request.content, question: request.question};
+  var used = {};
+  // In one pass: braces in the card or the question are text, not placeholders.
+  var prompt = CONFIG.prompts[request.kind].replace(
+    /\{\{(card_content|question)\}\}|\{(card_content|question)\}/g,
+    function(match, double, single) {
+      var name = double || single;
+      if (values[name] === undefined) return match;
+      used[name] = true;
+      return values[name];
     });
-  })
-  .catch(function(e) { showAIHelpError('Request failed: ' + e.message); });
+  if (!used.card_content) prompt += '\n\n' + request.content;
+  if (request.question !== undefined && !used.question) {
+    prompt += '\n\nQuestion: ' + request.question;
+  }
+  return prompt;
 }
 
-"""
-    + _AI_JS_CAPTURE
-    + """
+// Returns the answer of the model, or throws an error that says why there is none.
+function readAnswer(response, body) {
+  var reply, answer;
+  try {
+    reply = JSON.parse(body);
+    if (response.ok) answer = PROVIDERS[CONFIG.service].read(reply);
+  } catch (e) {
+    if (response.ok) throw new Error('The reply is not in the expected format.');
+  }
+  if (!response.ok) {
+    var reason = at(reply, 'error', 'message') || at(reply, 0, 'error', 'message') ||
+      response.statusText;
+    var hint = [401, 403, 404].indexOf(response.status) === -1 ? '' :
+      '\nCheck the AI settings in Anki on your computer, then synchronize.';
+    throw new Error(
+      'API error (' + response.status + ')' + (reason ? ': ' + reason : '') + hint);
+  }
+  if (answer.declined != null) {
+    throw new Error(
+      'The model declined to answer' + (answer.declined ? ': ' + answer.declined : '.'));
+  }
+  if (!answer.text.trim()) {
+    throw new Error(answer.truncated ?
+      'The model used up its output limit before it wrote an answer. ' +
+      'Try again, or choose another model.' :
+      'The model returned an empty answer.');
+  }
+  return answer;
+}
 
-"""
-    + _AI_JS_COLLECT
-    + """
-
-function processMathAndMarkdown(text) {
-  var mathBlocks = [];
-  var placeholder = "MATHBLOCK";
-  var suffix = "END";
-  
-  // Display math $$ ... $$ -> \\[ ... \\]
-  text = text.replace(/\\$\\$([\\s\\S]*?)\\$\\$/g, function(match, content) {
-    var id = mathBlocks.length;
-    mathBlocks.push('\\\\[' + content + '\\\\]');
-    return placeholder + id + suffix;
+// Does the work of the add-on, and gives the answer to the same two functions
+function askProvider(request) {
+  var provider = PROVIDERS[CONFIG.service];
+  // A key with other characters, such as the "…" of a shortened one, cannot be sent.
+  if (!provider || !CONFIG.model || !/^[!-~]+$/.test(CONFIG.apiKey)) {
+    window.sheets2ankiAIError(
+      'Set up AI Assistance in Anki on your computer, then synchronize.', request);
+    return;
+  }
+  var headers = {'Content-Type': 'application/json'};
+  Object.keys(provider.headers).forEach(function(name) {
+    headers[name] = provider.headers[name];
   });
-  
-  // Inline math $ ... $ -> \\( ... \\)
-  text = text.replace(/([^\\\\$]|^)\\$([^\\s$\\n](?:[^$\\n]*?[^\\s$\\n])?)\\$(?!\\d)/g, function(match, prefix, content) {
-    var id = mathBlocks.length;
-    mathBlocks.push('\\\\(' + content + '\\\\)');
-    return prefix + placeholder + id + suffix;
+  fetch(provider.url, {
+    method: 'POST',
+    headers: headers,
+    body: JSON.stringify(provider.body(buildPrompt(request)))
+  }).then(function(response) {
+    return response.text().then(function(body) { return readAnswer(response, body); });
+  }, function(error) {
+    throw new Error('Connection error: ' + error.message);
+  }).then(function(answer) {
+    var input = answer.input || 0;
+    var output = answer.output || 0;
+    var price = CONFIG.price;
+    window.sheets2ankiAIResponse(answer.text, {
+      input_tokens: input,
+      output_tokens: output,
+      cost: price && (input * price[0] + output * price[1]) / 1000000,
+      truncated: answer.truncated
+    }, request);
+  }).catch(function(error) {
+    window.sheets2ankiAIError(error.message, request);
   });
-  
-  var html = (typeof marked !== 'undefined') ? marked.parse(text) : text;
-  
-  for (var i = 0; i < mathBlocks.length; i++) {
-    var regex = new RegExp(placeholder + i + suffix, 'g');
-    html = html.replace(regex, mathBlocks[i]);
-  }
-  
-  return html;
 }
-
 """
-    + _AI_JS_RENDER
-    + """
 
-function showAIHelpResponse(response, usageInfo) {
-  var btn = document.getElementById('ai-help-btn');
-  if (btn) btn.classList.remove('loading');
-  var askBtn = document.getElementById('ai-ask-btn');
-  if (askBtn) askBtn.classList.remove('loading');
-  var checkerBtn = document.getElementById('ai-checker-btn');
-  if (checkerBtn) checkerBtn.classList.remove('loading');
-  
-  if (typeof resetAIAskInput === 'function') resetAIAskInput();
-  
-  var html = processMathAndMarkdown(response);
-  
-  if (usageInfo && (usageInfo.input_tokens || usageInfo.output_tokens)) {
-    var totalTokens = usageInfo.input_tokens + usageInfo.output_tokens;
-    var cost = usageInfo.cost || 0;
-    var costStr = cost < 0.01 ? cost.toFixed(6) : cost.toFixed(4);
-    html += '<div class="ai-help-usage">';
-    html += '<span>📊 Tokens: ' + totalTokens + ' (' + usageInfo.input_tokens + ' in / ' + usageInfo.output_tokens + ' out)</span>';
-    html += '<span>💰 Cost: $' + costStr + '</span>';
-    html += '</div>';
-  }
-  
-  // On mobile (no pycmd), show inline; on desktop, use modal
-  if (typeof pycmd === 'undefined') {
-    var inline = document.getElementById('ai-help-inline');
-    if (inline) {
-      var titleHtml = window._aiModalTitle ? '<h3>' + window._aiModalTitle + '</h3>' : '';
-      inline.innerHTML = titleHtml + sanitizeHtml(html);
-      inline.classList.add('show');
-    }
-  } else {
-    var modal = document.getElementById('ai-help-modal');
-    var body = document.getElementById('ai-help-modal-body');
-    if (!modal || !body) return;
-    var titleEl = document.querySelector('.ai-help-modal-title');
-    if (titleEl && window._aiModalTitle) titleEl.textContent = window._aiModalTitle;
-    body.innerHTML = sanitizeHtml(html);
-    modal.classList.add('show');
-  }
-  
-  // Trigger MathJax
-  setTimeout(renderMathJax, 10);
+_AI_JS_SEND_DESKTOP = r"""
+var send = sendToAddOn;
+
+// Where the add-on does not run, nobody would answer.
+if (typeof pycmd === 'undefined') {
+  document.querySelector('.ai-help-container').style.display = 'none';
 }
+"""
 
-function showAIHelpError(error) {
-  var btn = document.getElementById('ai-help-btn');
-  if (btn) btn.classList.remove('loading');
-  var askBtn = document.getElementById('ai-ask-btn');
-  if (askBtn) askBtn.classList.remove('loading');
-  var checkerBtn = document.getElementById('ai-checker-btn');
-  if (checkerBtn) checkerBtn.classList.remove('loading');
-  
-  if (typeof resetAIAskInput === 'function') resetAIAskInput();
-  
-  var errorHtml = '<div class="ai-help-error">⚠️ ' + escapeHtml(error) + '</div>';
-  
-  // On mobile (no pycmd), show inline; on desktop, use modal
-  if (typeof pycmd === 'undefined') {
-    var inline = document.getElementById('ai-help-inline');
-    if (inline) {
-      var titleHtml = window._aiModalTitle ? '<h3>' + window._aiModalTitle + '</h3>' : '';
-      inline.innerHTML = titleHtml + errorHtml;
-      inline.classList.add('show');
-    }
-  } else {
-    var modal = document.getElementById('ai-help-modal');
-    var body = document.getElementById('ai-help-modal-body');
-    if (!modal || !body) return;
-    var titleEl = document.querySelector('.ai-help-modal-title');
-    if (titleEl && window._aiModalTitle) titleEl.textContent = window._aiModalTitle;
-    body.innerHTML = errorHtml;
-    modal.classList.add('show');
-  }
-}"""
-    + _AI_JS_TAIL
+_AI_JS_SEND_MOBILE = r"""
+var send = typeof pycmd === 'undefined' ? askProvider : sendToAddOn;
+"""
+
+# What the buttons and the add-on call
+_AI_JS_START = r"""
+window.requestAIHelp = requestAIHelp;
+window.requestAIChecker = requestAIChecker;
+window.openAIAskInput = openAIAskInput;
+window.closeAIAskInput = closeAIAskInput;
+window.submitAIAsk = submitAIAsk;
+window.closeAIHelpModal = closeAIHelpModal;
+window.sheets2ankiAIResponse = sheets2ankiAIResponse;
+window.sheets2ankiAIError = sheets2ankiAIError;
+byId('ai-ask-textarea').onkeydown = onQuestionKey;
+byId('ai-ask-input-modal').onmousedown = rememberPressed;
+byId('ai-help-modal').onmousedown = rememberPressed;
+captureOriginalContent();
+"""
+
+
+def _ai_script(*parts: str) -> str:
+    # In a function, because the page is shared with the cards of all other decks.
+    return f"\n<script>\n(function() {{{''.join(parts)}}})();\n</script>\n"
+
+
+# For computers only: contains no settings
+AI_HELP_JS_DESKTOP = _ai_script(
+    _AI_JS_CORE, _AI_JS_ADD_ON, _AI_JS_SEND_DESKTOP, _AI_JS_START
+)
+
+# For all devices: ``generate_ai_assistance_js`` fills in the settings, API key included
+AI_HELP_JS_MOBILE_TEMPLATE = _ai_script(
+    _AI_JS_CORE, _AI_JS_ADD_ON, _AI_JS_PROVIDERS, _AI_JS_SEND_MOBILE, _AI_JS_START
 )
 
 # Keep old constant for backward compatibility (desktop-only mode)

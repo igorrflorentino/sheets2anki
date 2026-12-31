@@ -1,15 +1,24 @@
-# Arquivos gerados automaticamente pelo Anki
+# Settings of the add-on with the connected decks and API keys, and copies of them.
+# Anki creates them in the folder of the add-on.
 meta.json
+meta.json.*
 
 # Build artifacts
 build/
+dist/
 *.ankiaddon
 *.zip
 
-# Python cache
+# Python
+.venv/
 __pycache__/
 *.pyc
 *.pyo
+
+# Tests and coverage
+.coverage
+.coverage.*
+htmlcov/
 
 # IDE
 .vscode/
@@ -23,14 +32,11 @@ Thumbs.db
 *.tmp
 *.bak
 *.log
+*.log.*
 
 # Root-level scratch JS (rendered template snapshots used during debugging)
 /debug_*.js
 /temp_*.js
-
-# Scripts de desenvolvimento (manter no versionamento)
-# scripts/ - pasta com todos os scripts de build
-.DS_Store
 
 # Image Processor Script - Security (never commit these!)
 scripts/credentials.json

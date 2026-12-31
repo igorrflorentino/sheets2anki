@@ -7,10 +7,12 @@ All backward compatibility code has been removed.
 
 from typing import Any
 from typing import Optional
+from typing import TypeVar
 
 # =============================================================================
 # ANKI IMPORTS
 # =============================================================================
+from aqt import gui_hooks
 from aqt import mw
 from aqt.qt import QAbstractItemView
 from aqt.qt import QAction
@@ -18,8 +20,11 @@ from aqt.qt import QApplication
 from aqt.qt import QButtonGroup
 from aqt.qt import QCheckBox
 from aqt.qt import QComboBox
+from aqt.qt import QCursor
 from aqt.qt import QDialog
 from aqt.qt import QDialogButtonBox
+from aqt.qt import QEvent
+from aqt.qt import QEventLoop
 from aqt.qt import QFileDialog
 from aqt.qt import QFont
 from aqt.qt import QFormLayout
@@ -30,12 +35,14 @@ from aqt.qt import QHBoxLayout
 from aqt.qt import QInputDialog
 from aqt.qt import QKeySequence
 from aqt.qt import QLabel
+from aqt.qt import QLayout
 from aqt.qt import QLineEdit
 from aqt.qt import QListWidget
 from aqt.qt import QListWidgetItem
 from aqt.qt import QMenu
 from aqt.qt import QMessageBox
 from aqt.qt import QPalette
+from aqt.qt import QPoint
 from aqt.qt import QProgressBar
 from aqt.qt import QProgressDialog
 from aqt.qt import QPushButton
@@ -45,6 +52,8 @@ from aqt.qt import QSize
 from aqt.qt import QSizePolicy
 from aqt.qt import QSpinBox
 from aqt.qt import QSplitter
+from aqt.qt import QStyle
+from aqt.qt import QStyleOptionButton
 from aqt.qt import Qt
 from aqt.qt import QTabWidget
 from aqt.qt import QTextBrowser
@@ -52,8 +61,12 @@ from aqt.qt import QTextCursor
 from aqt.qt import QTextEdit
 from aqt.qt import QTimer
 from aqt.qt import QVBoxLayout
+from aqt.qt import QWheelEvent
 from aqt.qt import QWidget
+from aqt.qt import pyqtSignal
 from aqt.qt import qconnect
+from aqt.theme import theme_manager
+from aqt.utils import openFolder
 from aqt.utils import showCritical
 from aqt.utils import showInfo
 from aqt.utils import showWarning
@@ -83,6 +96,12 @@ Key_Escape = Qt.Key.Key_Escape
 # Text format constants
 TextFormat_RichText = Qt.TextFormat.RichText
 TextFormat_PlainText = Qt.TextFormat.PlainText
+
+# Focus policy constants
+NoFocus = Qt.FocusPolicy.NoFocus
+
+# Text elide constants
+ElideMiddle = Qt.TextElideMode.ElideMiddle
 
 # Orientation constants
 Horizontal = Qt.Orientation.Horizontal
@@ -151,6 +170,12 @@ Frame_Sunken = QFrame.Shadow.Sunken
 Frame_Raised = QFrame.Shadow.Raised
 Frame_Plain = QFrame.Shadow.Plain
 
+# QStyle constants
+CheckBoxContents = QStyle.SubElement.SE_CheckBoxContents
+
+# QEvent constants
+LayoutRequest = QEvent.Type.LayoutRequest
+
 # QFont constants
 Font_Bold = QFont.Weight.Bold
 Font_Normal = QFont.Weight.Normal
@@ -165,8 +190,26 @@ ScrollBarAsNeeded = Qt.ScrollBarPolicy.ScrollBarAsNeeded
 # UTILITY FUNCTIONS
 # =============================================================================
 
+_T = TypeVar("_T")
 
-def safe_exec_dialog(dialog) -> int:
+
+def not_none(value: _T | None) -> _T:  # noqa: UP047 (would need Python 3.12)
+    """
+    Returns a value that is never None where this is used.
+
+    PyQt declares many results as optional, such as ``QTextEdit.document()``, because
+    Qt returns a pointer. The type checker cannot know that they always exist.
+    """
+    assert value is not None
+    return value
+
+
+def copy_text(text: str) -> None:
+    """Puts a text on the clipboard."""
+    not_none(QApplication.clipboard()).setText(text)
+
+
+def safe_exec_dialog(dialog: QDialog) -> int:
     """
     Executes a dialog.
 
@@ -179,7 +222,7 @@ def safe_exec_dialog(dialog) -> int:
     return dialog.exec()
 
 
-def safe_exec_menu(menu, position) -> Any:
+def safe_exec_menu(menu: QMenu, position: QPoint) -> QAction | None:
     """
     Executes a context menu.
 

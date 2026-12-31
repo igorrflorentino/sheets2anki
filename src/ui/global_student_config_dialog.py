@@ -1,14 +1,14 @@
-"""
-Global student configuration dialog for the Sheets2Anki addon.
+"""Settings of the students: whose notes are synchronized, and what happens to the rest."""
 
-This module implements an interface for globally configuring which students
-should be synchronized across all remote decks.
-"""
+from collections.abc import Callable
+from collections.abc import Iterable
+from functools import partial
+from typing import Any
 
+from ..background import OperationCancelled
 from ..compat import CustomContextMenu
 from ..compat import DialogAccepted
-from ..compat import Horizontal
-from ..compat import QAction
+from ..compat import ExtendedSelection
 from ..compat import QCheckBox
 from ..compat import QDialog
 from ..compat import QFrame
@@ -19,14 +19,20 @@ from ..compat import QLabel
 from ..compat import QListWidget
 from ..compat import QMenu
 from ..compat import QPushButton
-from ..compat import QSplitter
 from ..compat import QVBoxLayout
-from ..compat import QWidget
+from ..compat import mw
+from ..compat import not_none
 from ..compat import safe_exec_dialog
 from ..compat import safe_exec_menu
 from ..config_manager import get_global_student_config
 from ..config_manager import save_global_student_config
-from ..config_manager import update_available_students_from_discovery
+from ..config_manager import unique_names
+from ..debug import add_debug_message
+from ..meta_store import MetaStoreError
+from ..screen_fit import fill_dialog
+from ..screen_fit import resize_within_screen
+from ..student_manager import MISSING_STUDENTS
+from ..student_manager import discover_all_students
 from ..styled_messages import StyledMessageBox
 from ..templates_and_definitions import DEFAULT_STUDENT
 from ..theme import base_dialog_qss
@@ -34,519 +40,337 @@ from ..theme import get_colors
 from ..theme import make_header
 from ..theme import primary_button_qss
 from ..theme import secondary_button_qss
+from .after_saving import show_settings_not_saved
 
 
 class GlobalStudentConfigDialog(QDialog):
-    """
-    Dialog for global student configuration.
+    """Lets the user choose the students to synchronize, for all remote decks."""
 
-    Allows the user to:
-    - Select which students to synchronize
-    - Add/remove students manually
-    """
-
-    def __init__(self, parent=None):
+    def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Global Student Configuration - Sheets2Anki")
-        self.setMinimumSize(650, 550)
-        self.resize(750, 600)
-
-        # List of available students (loaded from configuration)
-        self.available_students = set()
-
-        self._setup_colors()
-        self._setup_ui()
-        self._apply_styles()
-        self.setStyleSheet(self.styleSheet() + base_dialog_qss(self.colors))
-        self._load_current_config()
-
-    def _setup_colors(self):
-        """Sets up color scheme based on theme."""
+        resize_within_screen(self, 750, 680)
         self.colors = get_colors()
+        self.setStyleSheet(self._stylesheet() + base_dialog_qss(self.colors))
+        config = get_global_student_config()
 
-    def _apply_styles(self):
-        """Applies styles to the dialog."""
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {self.colors['bg']};
-                color: {self.colors['text']};
-            }}
-            QListWidget {{
-                background-color: {self.colors['list_bg']};
-                border: 1px solid {self.colors['border']};
-                border-radius: 6px;
-                padding: 5px;
-                font-size: 12pt;
-            }}
-            QListWidget::item {{
-                padding: 8px;
-                border-radius: 4px;
-            }}
-            QListWidget::item:selected {{
-                background-color: {self.colors['accent_primary']};
-                color: white;
-            }}
-            QListWidget::item:hover {{
-                background-color: {self.colors['button_hover']};
-            }}
-
-        """)
-
-    def _setup_ui(self):
-        """Sets up the user interface."""
         layout = QVBoxLayout()
         layout.setSpacing(15)
-        layout.setContentsMargins(20, 20, 20, 20)
-
-        # Header section
         layout.addWidget(
             make_header(
                 self.colors,
                 "Global Student Configuration",
-                "Select which students should be synchronized across all remote decks. Notes will be created for each selected student.",
+                "Select which students should be synchronized across all remote decks. "
+                "Notes will be created for each selected student.",
             )
         )
+        layout.addWidget(self._make_options(config))
+        layout.addWidget(self._make_students(config), 1)
+        fill_dialog(self, layout, self._make_buttons())
 
-        # Options section
-        options_group = QGroupBox("Sync Options")
-        options_layout = QVBoxLayout()
-        options_layout.setSpacing(10)
+    # =========================================================================
+    # INTERFACE
+    # =========================================================================
 
-        # Auto-remove checkbox
+    def _stylesheet(self) -> str:
+        c = self.colors
+        return f"""
+            QDialog {{ background-color: {c['bg']}; }}
+            QFrame#studentsFrame {{
+                background-color: {c['card_bg']};
+                border: 1px solid {c['border']};
+                border-radius: 8px;
+            }}
+            QCheckBox {{
+                color: {c['text']};
+                background-color: {c['background_secondary']};
+                border-radius: 6px;
+                padding: 10px;
+                font-size: 12pt;
+            }}
+            QCheckBox::indicator {{ width: 18px; height: 18px; }}
+            QCheckBox#danger {{
+                color: {c['accent_danger']};
+                background-color: {c['error_light']};
+                font-weight: bold;
+            }}
+            QListWidget {{
+                background-color: {c['list_bg']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
+                border-radius: 6px;
+                padding: 5px;
+                font-size: 12pt;
+            }}
+            QListWidget::item {{ padding: 6px; border-radius: 4px; }}
+            QListWidget::item:hover {{ background-color: {c['button_hover']}; }}
+            QListWidget::item:selected {{
+                background-color: {c['accent_primary']};
+                color: white;
+            }}
+        """
+
+    def _make_options(self, config: dict[str, Any]) -> QGroupBox:
         self.auto_remove_checkbox = QCheckBox(
             "⚠️ Automatically remove data from students removed from synchronization"
         )
+        self.auto_remove_checkbox.setObjectName("danger")
         self.auto_remove_checkbox.setToolTip(
-            "CAUTION: If enabled, when a student is removed from the sync list,\n"
-            "all their data (notes, cards, note types and decks) will be PERMANENTLY deleted\n"
-            "on the next synchronization. This action is irreversible!"
+            "CAUTION: If enabled, all data of a student that you remove from the list\n"
+            "of selected students (notes, cards, note types and decks) is deleted at the\n"
+            "next synchronization, once you confirm it. This cannot be undone!\n\n"
+            "Notes are also deleted when their row in the spreadsheet loses the name of\n"
+            "the student, or the text of the reverse card."
         )
-        self.auto_remove_checkbox.setStyleSheet(f"""
-            QCheckBox {{
-                color: {self.colors['accent_danger']};
-                font-weight: bold;
-                padding: 10px;
-                background-color: rgba(229, 57, 53, 0.1);
-                border-radius: 6px;
-            }}
-        """)
-        options_layout.addWidget(self.auto_remove_checkbox)
-
-        # Sync missing checkbox
+        self.auto_remove_checkbox.setChecked(config["auto_remove_disabled_students"])
         self.sync_missing_checkbox = QCheckBox(
             f"Synchronize notes without specific students to {DEFAULT_STUDENT} deck"
         )
         self.sync_missing_checkbox.setToolTip(
             "If enabled, notes that don't have defined students (empty STUDENTS column)\n"
-            f"will be synchronized to a subdeck called {DEFAULT_STUDENT} inside the remote deck.\n"
-            "If disabled, these notes will stop being synchronized and will be removed."
+            f"are synchronized to a subdeck called {DEFAULT_STUDENT} inside the remote\n"
+            "deck. If disabled, they are not synchronized. Those that are already in Anki\n"
+            "stay, unless the automatic removal above is enabled."
         )
-        self.sync_missing_checkbox.setStyleSheet(f"""
-            QCheckBox {{
-                color: {self.colors['text']};
-                padding: 10px;
-                background-color: {self.colors['background_secondary']};
-                border-radius: 6px;
-            }}
-        """)
-        options_layout.addWidget(self.sync_missing_checkbox)
+        self.sync_missing_checkbox.setChecked(config["sync_missing_students_notes"])
 
-        options_group.setLayout(options_layout)
-        layout.addWidget(options_group)
+        group = QGroupBox("Sync Options")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(10)
+        layout.addWidget(self.auto_remove_checkbox)
+        layout.addWidget(self.sync_missing_checkbox)
+        return group
 
-        # Students section with splitter
-        students_frame = QFrame()
-        students_frame.setObjectName("studentsFrame")
-        students_frame.setStyleSheet(f"""
-            QFrame#studentsFrame {{
-                background-color: {self.colors['card_bg']};
-                border: 1px solid {self.colors['border']};
-                border-radius: 8px;
-                padding: 10px;
-            }}
-        """)
-        students_layout = QVBoxLayout(students_frame)
+    def _make_students(self, config: dict[str, Any]) -> QFrame:
+        enabled = unique_names(config["enabled_students"])
+        available = unique_names(config["available_students"])
+        self.available_list = self._make_list(n for n in available if n not in enabled)
+        self.selected_list = self._make_list(enabled)
 
-        splitter = QSplitter(Horizontal)
+        frame = QFrame()
+        frame.setObjectName("studentsFrame")
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(20, 15, 20, 20)
+        layout.setSpacing(20)
+        layout.addLayout(
+            self._make_panel(
+                ("Available Students", "text"),
+                ("Add Selected →", "success"),
+                self.available_list,
+                self.selected_list,
+            )
+        )
+        layout.addLayout(
+            self._make_panel(
+                ("✅ Selected for Sync", "accent_success"),
+                ("← Remove Selected", "danger"),
+                self.selected_list,
+                self.available_list,
+            )
+        )
+        return frame
 
-        # Left panel - Available students
-        left_panel = self._create_available_students_panel()
-        splitter.addWidget(left_panel)
+    @staticmethod
+    def _make_list(names: Iterable[str]) -> QListWidget:
+        students = QListWidget()
+        students.setSortingEnabled(True)
+        students.setSelectionMode(ExtendedSelection)
+        students.setContextMenuPolicy(CustomContextMenu)
+        students.setToolTip(
+            "Double-click to move a student to the other list\n"
+            "Right-click to delete a student"
+        )
+        students.addItems(names)
+        return students
 
-        # Right panel - Selected students
-        right_panel = self._create_selected_students_panel()
-        splitter.addWidget(right_panel)
-
-        splitter.setSizes([300, 300])
-        students_layout.addWidget(splitter)
-
-        layout.addWidget(students_frame, 1)  # Give stretch factor
-
-        # Action buttons
-        action_layout = QHBoxLayout()
-        action_layout.setSpacing(10)
-
-        btn_style = f"""
-            QPushButton {{
-                background-color: {self.colors['button_bg']};
-                color: {self.colors['text']};
-                border: 1px solid {self.colors['border']};
-                border-radius: 6px;
-                padding: 10px 18px;
-                font-size: 12pt;
-            }}
-            QPushButton:hover {{
-                background-color: {self.colors['button_hover']};
-                border-color: {self.colors['accent_primary']};
-            }}
+    def _make_panel(
+        self,
+        title: tuple[str, str],
+        button: tuple[str, str],
+        source: QListWidget,
+        target: QListWidget,
+    ) -> QVBoxLayout:
         """
+        Creates one of the two lists with its title and its button.
 
-        auto_discover_btn = QPushButton("Auto-Discover Students")
-        auto_discover_btn.setStyleSheet(btn_style)
-        auto_discover_btn.setToolTip(
+        Args:
+            title: Text and color of the title.
+            button: Text and kind of the button.
+            source: The list.
+            target: The list the button moves students to.
+        """
+        text, color = title
+        label = QLabel(text)
+        label.setStyleSheet(
+            f"font-weight: bold; font-size: 12pt; color: {self.colors[color]};"
+        )
+        text, kind = button
+        move = partial(self._move, source, target)
+        source.itemDoubleClicked.connect(lambda _: move())
+        source.customContextMenuRequested.connect(
+            partial(self._show_menu, source, text.strip("→← "), move)
+        )
+        layout = QVBoxLayout()
+        layout.setSpacing(8)
+        layout.addWidget(label)
+        layout.addWidget(source, 1)
+        layout.addWidget(
+            self._make_button(text, move, primary_button_qss(self.colors, kind))
+        )
+        return layout
+
+    @staticmethod
+    def _make_button(
+        text: str, function: Callable[[], Any], stylesheet: str
+    ) -> QPushButton:
+        button = QPushButton(text)
+        button.setStyleSheet(stylesheet)
+        button.clicked.connect(lambda _: function())
+        return button
+
+    def _make_buttons(self) -> QHBoxLayout:
+        secondary = secondary_button_qss(self.colors)
+        self.discover_button = self._make_button(
+            "Auto-Discover Students", self._discover_students, secondary
+        )
+        self.discover_button.setToolTip(
             "Discover students from all configured remote decks"
         )
-        auto_discover_btn.clicked.connect(self._auto_discover_students)
-        action_layout.addWidget(auto_discover_btn)
-
-        add_manual_btn = QPushButton("Add Student...")
-        add_manual_btn.setStyleSheet(btn_style)
-        add_manual_btn.setToolTip("Add a student not listed automatically")
-        add_manual_btn.clicked.connect(self._add_manual_student)
-        action_layout.addWidget(add_manual_btn)
-
-        action_layout.addStretch()
-
-        # OK/Cancel buttons
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.setStyleSheet(secondary_button_qss(self.colors))
-        cancel_btn.clicked.connect(self.reject)
-        action_layout.addWidget(cancel_btn)
-
-        ok_btn = QPushButton("✓ Save")
-        ok_btn.setStyleSheet(primary_button_qss(self.colors, "success"))
-        ok_btn.clicked.connect(self.accept)
-        action_layout.addWidget(ok_btn)
-
-        layout.addLayout(action_layout)
-        self.setLayout(layout)
-
-    def _create_available_students_panel(self):
-        """Creates the available students panel."""
-        panel = QWidget()
-        layout = QVBoxLayout()
-        layout.setSpacing(8)
-
-        title = QLabel("Available Students")
-        title.setStyleSheet(
-            f"font-weight: bold; font-size: 12pt; color: {self.colors['text']};"
+        add_button = self._make_button("Add Student...", self._add_students, secondary)
+        add_button.setToolTip("Add a student not listed automatically")
+        save_button = self._make_button(
+            "✓ Save", self.accept, primary_button_qss(self.colors, "success")
         )
-        layout.addWidget(title)
+        save_button.setDefault(True)
+        row = QHBoxLayout()
+        row.addWidget(self.discover_button)
+        row.addWidget(add_button)
+        row.addStretch()
+        row.addWidget(self._make_button("Cancel", self.reject, secondary))
+        row.addWidget(save_button)
+        return row
 
-        self.available_list = QListWidget()
-        self.available_list.setToolTip(
-            "Double-click to add to selected list\n"
-            "Right-click for edit/delete options"
-        )
-        self.available_list.itemDoubleClicked.connect(self._move_to_selected)
-        self.available_list.setContextMenuPolicy(CustomContextMenu)
-        self.available_list.customContextMenuRequested.connect(
-            self._show_available_context_menu
-        )
-        layout.addWidget(self.available_list, 1)
+    # =========================================================================
+    # STUDENTS
+    # =========================================================================
 
-        add_btn = QPushButton("Add Selected →")
-        add_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self.colors['accent_success']};
-                color: white;
-                border: none;
-                border-radius: 6px;
-                padding: 8px 16px;
-                font-size: 12pt;
-            }}
-            QPushButton:hover {{
-                background-color: {self.colors['success_dark']};
-            }}
-        """)
-        add_btn.clicked.connect(self._move_to_selected)
-        layout.addWidget(add_btn)
+    @staticmethod
+    def _names(students: QListWidget) -> list[str]:
+        return [not_none(students.item(i)).text() for i in range(students.count())]
 
-        panel.setLayout(layout)
-        return panel
+    def _add_new(self, names: Iterable[str]) -> list[str]:
+        """Adds the students that are not in one of the lists yet, and returns them."""
+        known = {*self._names(self.available_list), *self._names(self.selected_list)}
+        new = [n for n in unique_names(names) if n not in known | MISSING_STUDENTS]
+        self.available_list.addItems(new)
+        return new
 
-    def _create_selected_students_panel(self):
-        """Creates the selected students panel."""
-        panel = QWidget()
-        layout = QVBoxLayout()
-        layout.setSpacing(8)
+    @staticmethod
+    def _move(source: QListWidget, target: QListWidget) -> None:
+        """Moves the students that are marked to the other list."""
+        for item in source.selectedItems():
+            target.addItem(source.takeItem(source.row(item)))
 
-        title = QLabel("✅ Selected for Sync")
-        title.setStyleSheet(
-            f"font-weight: bold; font-size: 12pt; color: {self.colors['accent_success']};"
-        )
-        layout.addWidget(title)
-
-        self.selected_list = QListWidget()
-        self.selected_list.setToolTip(
-            "Double-click to remove from selection\n"
-            "Right-click for edit/delete options"
-        )
-        self.selected_list.itemDoubleClicked.connect(self._move_to_available)
-        self.selected_list.setContextMenuPolicy(CustomContextMenu)
-        self.selected_list.customContextMenuRequested.connect(
-            self._show_selected_context_menu
-        )
-        layout.addWidget(self.selected_list, 1)
-
-        remove_btn = QPushButton("← Remove Selected")
-        remove_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self.colors['accent_danger']};
-                color: white;
-                border: none;
-                border-radius: 6px;
-                padding: 8px 16px;
-                font-size: 12pt;
-            }}
-            QPushButton:hover {{
-                background-color: {self.colors['danger_dark']};
-            }}
-        """)
-        remove_btn.clicked.connect(self._move_to_available)
-        layout.addWidget(remove_btn)
-
-        panel.setLayout(layout)
-        return panel
-
-    def _auto_discover_students(self):
-        """Automatically discovers students from all remote decks."""
-        try:
-            discovered_students, new_count = update_available_students_from_discovery()
-            self._load_current_config()
-
-            if new_count > 0:
-                message = f"Search completed!\nFound {new_count} new students.\nTotal available students: {len(discovered_students)}"
-            else:
-                message = f"Search completed!\nNo new students found.\nTotal available students: {len(discovered_students)}"
-
-            StyledMessageBox.information(
-                self,
-                "Automatic Search",
-                "Search completed!",
-                detailed_text=message.replace("Search completed!\n", ""),
-            )
-
-        except Exception as e:
-            StyledMessageBox.warning(
-                self, "Search Error", f"Error discovering students: {str(e)}"
-            )
-
-    def _load_current_config(self):
-        """Loads current configuration."""
-        self.available_list.clear()
-        self.selected_list.clear()
-
-        config = get_global_student_config()
-
-        available_students = set(config.get("available_students", []))
-        enabled_students = set(config.get("enabled_students", []))
-
-        auto_remove = config.get("auto_remove_disabled_students", False)
-        self.auto_remove_checkbox.setChecked(auto_remove)
-
-        sync_missing = config.get("sync_missing_students_notes", False)
-        self.sync_missing_checkbox.setChecked(sync_missing)
-
-        self.available_students = available_students.copy()
-
-        for student in sorted(available_students - enabled_students):
-            self.available_list.addItem(student)
-
-        for student in sorted(enabled_students):
-            self.selected_list.addItem(student)
-
-    def _move_to_selected(self):
-        """Moves student from available to selected list."""
-        current_item = self.available_list.currentItem()
-        if current_item:
-            student_name = current_item.text()
-            row = self.available_list.row(current_item)
-            self.available_list.takeItem(row)
-            self._add_to_selected_sorted(student_name)
-
-    def _move_to_available(self):
-        """Moves student from selected to available list."""
-        current_item = self.selected_list.currentItem()
-        if current_item:
-            student_name = current_item.text()
-            row = self.selected_list.row(current_item)
-            self.selected_list.takeItem(row)
-            self._add_to_available_sorted(student_name)
-
-    def _add_to_selected_sorted(self, student_name):
-        """Adds student to selected list maintaining alphabetical order."""
-        insert_pos = 0
-        for i in range(self.selected_list.count()):
-            item = self.selected_list.item(i)
-            if item and item.text() > student_name:
-                insert_pos = i
-                break
-            insert_pos = i + 1
-        self.selected_list.insertItem(insert_pos, student_name)
-
-    def _add_to_available_sorted(self, student_name):
-        """Adds student to available list maintaining alphabetical order."""
-        insert_pos = 0
-        for i in range(self.available_list.count()):
-            item = self.available_list.item(i)
-            if item and item.text() > student_name:
-                insert_pos = i
-                break
-            insert_pos = i + 1
-        self.available_list.insertItem(insert_pos, student_name)
-
-    def _add_manual_student(self):
-        """Allows adding a student manually."""
-        student_name, ok = QInputDialog.getText(self, "Add Student", "Student name:")
-
-        if ok and student_name.strip():
-            clean_name = student_name.strip()
-
-            if self._student_name_exists(clean_name):
-                StyledMessageBox.warning(
-                    self,
-                    "Student Exists",
-                    f"Student '{clean_name}' is already in the list.",
-                )
-                return
-
-            self.available_students.add(clean_name)
-            self._add_to_available_sorted(clean_name)
-
-    def _show_available_context_menu(self, position):
-        """Shows context menu for available students list."""
-        item = self.available_list.itemAt(position)
-        if not item:
+    def _show_menu(
+        self,
+        source: QListWidget,
+        move_text: str,
+        move: Callable[[], None],
+        position: Any,
+    ) -> None:
+        if source.itemAt(position) is None:
             return
-
         menu = QMenu(self)
-
-        add_action = QAction("Add to Selected", self)
-        add_action.triggered.connect(self._move_to_selected)
-        menu.addAction(add_action)
-
+        not_none(menu.addAction(move_text)).triggered.connect(lambda _: move())
         menu.addSeparator()
-
-        delete_action = QAction("Delete Student", self)
-        delete_action.triggered.connect(
-            lambda: self._delete_student(self.available_list)
+        not_none(menu.addAction("Delete Student")).triggered.connect(
+            lambda _: self._delete_students(source)
         )
-        menu.addAction(delete_action)
+        safe_exec_menu(menu, not_none(source.viewport()).mapToGlobal(position))
 
-        safe_exec_menu(menu, self.available_list.mapToGlobal(position))
-
-    def _show_selected_context_menu(self, position):
-        """Shows context menu for selected students list."""
-        item = self.selected_list.itemAt(position)
-        if not item:
-            return
-
-        menu = QMenu(self)
-
-        remove_action = QAction("Remove from Selected", self)
-        remove_action.triggered.connect(self._move_to_available)
-        menu.addAction(remove_action)
-
-        menu.addSeparator()
-
-        delete_action = QAction("Delete Student", self)
-        delete_action.triggered.connect(
-            lambda: self._delete_student(self.selected_list)
-        )
-        menu.addAction(delete_action)
-
-        safe_exec_menu(menu, self.selected_list.mapToGlobal(position))
-
-    def _delete_student(self, list_widget):
-        """Allows deleting a student from the list."""
-        current_item = list_widget.currentItem()
-        if not current_item:
-            return
-
-        student_name = current_item.text()
-
+    def _delete_students(self, source: QListWidget) -> None:
+        items = source.selectedItems()
+        names = ", ".join(f"'{item.text()}'" for item in items)
         if StyledMessageBox.question(
             self,
             "Confirm Deletion",
-            f"Are you sure you want to delete student '{student_name}'?",
+            f"Are you sure you want to delete {names} from the list?",
+            (
+                "The next synchronization also asks to delete their notes, because the "
+                "automatic removal is enabled."
+                if self.auto_remove_checkbox.isChecked()
+                else "Their notes stay in Anki, but they are no longer synchronized."
+            ),
             yes_text="Delete",
             no_text="Cancel",
             destructive=True,
         ):
-            self.available_students.discard(student_name)
-            row = list_widget.row(current_item)
-            list_widget.takeItem(row)
+            for item in items:
+                source.takeItem(source.row(item))
 
-    def _student_name_exists(self, name):
-        """Checks if a student name already exists in any list."""
-        for i in range(self.available_list.count()):
-            item = self.available_list.item(i)
-            if item and item.text() == name:
-                return True
-
-        for i in range(self.selected_list.count()):
-            item = self.selected_list.item(i)
-            if item and item.text() == name:
-                return True
-
-        return False
-
-    def get_selected_config(self):
-        """Gets the configuration selected by the user."""
-        selected_students = []
-        for i in range(self.selected_list.count()):
-            item = self.selected_list.item(i)
-            if item:
-                selected_students.append(item.text())
-
-        filter_enabled = True
-        return selected_students, filter_enabled
-
-    def accept(self):
-        """Saves configuration and closes dialog."""
-        selected_students, filter_enabled = self.get_selected_config()
-
-        available_students = []
-        for i in range(self.available_list.count()):
-            item = self.available_list.item(i)
-            if item:
-                available_students.append(item.text())
-
-        available_students.extend(selected_students)
-
-        auto_remove_enabled = self.auto_remove_checkbox.isChecked()
-        sync_missing_enabled = self.sync_missing_checkbox.isChecked()
-
-        save_global_student_config(
-            selected_students,
-            available_students,
-            auto_remove_enabled,
-            sync_missing_enabled,
+    def _add_students(self) -> None:
+        # A comma separates students in the spreadsheet, so no name contains one.
+        text, confirmed = QInputDialog.getText(
+            self, "Add Student", "Student name (separate several names with commas):"
         )
+        names = [name.strip() for name in text.split(",") if name.strip()]
+        if not confirmed or not names:
+            return
+        added = self._add_new(names)
+        if refused := [n for n in unique_names(names) if n not in added]:
+            StyledMessageBox.warning(
+                self,
+                "Student Exists",
+                f"Already in the list, or reserved: {', '.join(refused)}",
+            )
 
+    def _discover_students(self) -> None:
+        """Adds the students of all connected spreadsheets to the list."""
+        self.discover_button.setEnabled(False)
+        self.discover_button.setText("Searching...")
+        try:
+            found, errors = discover_all_students(mw.col, lambda: not self.isVisible())
+        except OperationCancelled:
+            return  # The user closed the dialog.
+        except MetaStoreError as e:
+            StyledMessageBox.critical(self, "Automatic Search", str(e))
+            return
+        finally:
+            self.discover_button.setEnabled(True)
+            self.discover_button.setText("Auto-Discover Students")
+        new = self._add_new(sorted(found))
+        text = f"New students: {', '.join(new)}" if new else "No new students found."
+        if errors:
+            StyledMessageBox.warning(
+                self,
+                "Automatic Search",
+                f"{text}\n\nSome spreadsheets could not be read.",
+                "\n".join(errors),
+            )
+        else:
+            StyledMessageBox.information(self, "Automatic Search", text)
+
+    # =========================================================================
+    # SAVING
+    # =========================================================================
+
+    def accept(self) -> None:
+        """Saves the settings and closes the dialog."""
+        enabled = self._names(self.selected_list)
+        try:
+            save_global_student_config(
+                enabled,
+                self._names(self.available_list) + enabled,
+                self.auto_remove_checkbox.isChecked(),
+                self.sync_missing_checkbox.isChecked(),
+            )
+        except MetaStoreError as e:
+            add_debug_message(f"Students were not saved: {e}", "CONFIG")
+            show_settings_not_saved(self)
+            return
         super().accept()
 
 
-def show_global_student_config_dialog(parent=None):
-    """
-    Shows the global student configuration dialog.
-
-    Args:
-        parent: Parent widget (optional)
-
-    Returns:
-        bool: True if user confirmed, False if cancelled
-    """
-    dialog = GlobalStudentConfigDialog(parent)
-    return safe_exec_dialog(dialog) == DialogAccepted
+def show_global_student_config_dialog(parent: Any = None) -> bool:
+    """Shows the dialog. Returns whether the user saved the settings."""
+    return safe_exec_dialog(GlobalStudentConfigDialog(parent)) == DialogAccepted
