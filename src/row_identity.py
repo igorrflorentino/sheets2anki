@@ -59,21 +59,6 @@ _NO_OTHER_TEXTS = (
     cols.sanity_check,
 )
 _OTHER_TEXTS = [name for name in cols.NOTE_FIELDS if name not in _NO_OTHER_TEXTS]
-# What a card is about, the most specific first. That is on its front, next to the question.
-_SUBJECTS = (cols.hierarchy_4, cols.hierarchy_3, cols.hierarchy_2)
-# What is on the back next to the answer, without what only sorts the cards
-_BACK = (
-    cols.info_1,
-    cols.info_2,
-    cols.example_1,
-    cols.example_2,
-    cols.mnemonic,
-    cols.multimedia_1,
-    cols.multimedia_2,
-    cols.extra_field_1,
-    cols.extra_field_2,
-    cols.extra_field_3,
-)
 
 # Such answers never tell which card they belong to, even if a small spreadsheet only has one
 # of each. These are the ones of the languages whose words the column SYNC may contain.
@@ -131,7 +116,9 @@ class Content:
     @cached_property
     def subjects(self) -> Identity:
         """The concept, the subtopic and the topic. Each of them may be empty."""
-        return tuple(comparable(self._text_of(name)).casefold() for name in _SUBJECTS)
+        return tuple(
+            comparable(self._text_of(name)).casefold() for name in cols.SUBJECTS
+        )
 
     @property
     def subject(self) -> str:
@@ -156,7 +143,7 @@ class Content:
     @cached_property
     def back(self) -> Identity:
         """The texts next to the answer. Each of them may be empty."""
-        return tuple(comparable(self._text_of(name)) for name in _BACK)
+        return tuple(comparable(self._text_of(name)) for name in cols.DETAILS)
 
     @cached_property
     def others(self) -> Identity:

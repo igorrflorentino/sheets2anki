@@ -141,6 +141,7 @@ Each module starts with a docstring that says what it does and which rules it fo
 - **`note_sync.py`** — `NoteSync`: creates, updates and removes the notes of one deck.
 - **`row_identity.py`** — which notes belong to which rows, by what is in them: whether the
   user has numbered the rows again (`Identities`, `renumbered()`).
+- **`blank_cards.py`** — suspends cards that have nothing to ask yet, and brings them back.
 - **`cloze.py`** — recognizes cloze markup the way Anki does.
 - **`sync_stats.py`**, **`sync_report.py`** — what happened, and the HTML of the summary.
 
@@ -252,6 +253,31 @@ history:
 - **Notes of other note types are never changed or deleted.** They belong to the user, or to
   another spreadsheet. The same is true for notes the user made with a note type of the
   add-on: their ID does not start with the name of a student.
+- **A card that has nothing to ask is suspended.** The user may prepare rows that are already
+  marked, but have no question yet. They get notes like all others, because all notes together
+  tell which spreadsheet or tab a deck belongs to. But their cards would be blank, so
+  `blank_cards.py` suspends them until there is a question. Without one, a card can still ask
+  about a concept, a subtopic or a topic, because its front shows these, too, but only if the
+  back has an answer or another text about it. What only sorts the cards does not count, nor
+  does the column `SANITY CHECK`.
+  - Anki keeps a mark in these cards, in their `custom_data`. So every computer knows that it
+    was the add-on that has suspended them. Cards without the mark were suspended by the user,
+    and never come back on their own. If the user brings a blank card back, the next sync
+    suspends it again. Nothing tells if they suspend one that already has the mark, for
+    example together with its whole deck. Once it has a question, it comes up like the card of
+    a new row.
+  - A card that already has reviews keeps them. The summary names such notes, and those that
+    had a question before: the user may have deleted it by mistake, or miss the card. For the
+    same reason, a cloze note without a question stays one, whatever else is in its row
+    (`NoteSync._without_losing_cards()`). With another note type, it would only keep one of
+    its cards. Until then, all are suspended: a concept is no question for them, because
+    without clozes, Anki only shows an error. So if the new question has fewer clozes, the
+    cards of the others stay suspended. If it only has others, the card with most reviews goes
+    on with the first one, or the best of those that the user has not suspended.
+  - Version 3.0.3 also made cloze notes of rows that only have clozes in their `ANSWER`. These
+    do not wait for a question: they become basic notes, and may ask about a concept.
+  - Cards of card types that the user has added are left alone, and so are reverse cards: they
+    have a question of their own.
 - **A note is deleted if its row is gone.** If the row is just not marked for
   synchronization any more, the note stays, also if a row of another student has the same ID.
   If the row lost the name of the student or its `REVERSE`, or if the user disabled the

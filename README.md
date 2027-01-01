@@ -82,6 +82,7 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 | :--- | :--- |
 | A new row | A new note. |
 | A changed row | The note changes and keeps its review history. |
+| A row without a `QUESTION` | Its card would be blank, so it is suspended until there is a question. Then it comes back on its own, with the review history that it may already have. But if there is a `TOPIC`, `SUBTOPIC` or `CONCEPT`, and something about it on the back, such as an `ANSWER`, `COMPLEMENTARY INFO` or an image, the card asks about that, and is not suspended. Cloze cards always need their question. |
 | Several questions have other IDs now, other rows have their IDs, or almost all questions or rows are others | The add-on asks before it changes anything, because the review history belongs to the question. This may also mean that you put another tab in front: the link of the button `Share` always leads to the first one. |
 | `SYNC` is no longer marked | The note stays as it is, as long as the row keeps its `ID`. |
 | A row is deleted | The note is deleted. The add-on asks first if that would affect many notes at once, or if they may be those of another spreadsheet. Notes that you keep get the tag `sheets2anki::kept`, and stay as they are, even if a new row gets their ID. The next sync asks again, unless you move them to a deck of your own. Those that already are in one stay without a question. If the rows are in another tab now, keep the notes, disconnect the deck without its local data, and add that tab: they go on there with their review history, if the rows have the same IDs, and you have not studied them there yet. |
@@ -89,6 +90,8 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 | The spreadsheet is renamed | The deck is renamed, unless you gave it a name of your own in Anki. |
 
 The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay. Cards that you moved out of the deck of their spreadsheet stay where they are, and still get the changes of their rows. If you moved a card to another subdeck of it, it goes back as soon as its row changes, unless that is only its `SANITY CHECK`.
+
+Only a sync brings back the cards of rows without a question. In Anki's browser, the search `prop:cds:s2a=blank` finds them. If you disconnect their deck, bring them back yourself, with `Cards → Toggle Suspend`. While the question of a card that you have studied is missing, do not use Anki's `Tools → Empty Cards`, because that may delete the card.
 
 To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck. Only one tab of a spreadsheet can be connected at a time. Another one with other rows gets a deck of its own. So does a copy of a spreadsheet, for example for the next year, even if both have the same title.
 

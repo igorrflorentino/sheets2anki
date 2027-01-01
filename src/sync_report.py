@@ -83,6 +83,12 @@ def _metric_rows(stats: SyncStats) -> Iterable[tuple[str, str, int, str]]:
             highlight(stats.updated, "warning-bold"),
         ),
         ("🗑️", "Deleted notes", stats.deleted, highlight(stats.deleted, "error-bold")),
+        (
+            "⬜",
+            "Blank notes (Suspended, no question yet)",
+            stats.blank_notes,
+            highlight(stats.blank_notes, "warning-bold"),
+        ),
         ("⚠️", "Warnings", warnings, highlight(warnings, "warning-bold")),
         ("❌", "Errors", stats.errors, highlight(stats.errors, "error-bold")),
     )
