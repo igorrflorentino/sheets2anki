@@ -39,7 +39,7 @@ Sheets2Anki 3.x targets the modern Anki runtime only. Users on older Anki releas
 ### From AnkiWeb (recommended)
 
 1. In Anki, open `Tools → Add-ons → Get Add-ons…`.
-2. Enter the Sheets2Anki add-on code (see the [AnkiWeb listing](https://ankiweb.net/shared/addons/)).
+2. Enter the code `271833721`, which is the one of [Sheets2Anki on AnkiWeb](https://ankiweb.net/shared/info/271833721).
 3. Restart Anki. A new `Sheets2Anki` entry appears under the `Tools` menu.
 
 ### Manual installation
@@ -47,6 +47,12 @@ Sheets2Anki 3.x targets the modern Anki runtime only. Users on older Anki releas
 1. Download `sheets2anki-standalone.ankiaddon` from the [latest release](https://github.com/igorrflorentino/sheets2anki/releases/latest).
 2. In Anki, open `Tools → Add-ons → Install from file…` and select the downloaded file.
 3. Restart Anki.
+
+### Use only one of both
+
+For Anki, the add-on from AnkiWeb and the one from the file are two different add-ons, each with settings of its own. If both are turned on, the shortcuts that they have in common do not work. So when you install one of them, Anki turns the other one off. If both are on anyway, the add-on tells you when Anki starts.
+
+To take your spreadsheets and settings along, press `Ctrl+Shift+B` in the new one, choose **Restore Settings**, and select the last backup of the former one: before each sync, one is created in `Documents/Sheets2Anki/AutoBackups`. Only API keys have to be entered again, because backups leave them out. Your cards and their review history stay as they are.
 
 ## Getting started
 
@@ -200,6 +206,8 @@ All actions are available under `Tools → Sheets2Anki`. On macOS, press `⌘` i
 ## Troubleshooting
 
 - **No cards appear.** Check that `SYNC` is marked in the rows, and that their students are selected in `Configure Students Globally` (`Ctrl+Shift+G`). The summary after a sync shows warnings, too.
+- **Shortcuts do nothing, and the menu is there twice.** Two copies of the add-on are turned on: see [Use only one of both](#use-only-one-of-both).
+- **The add-on does not know your spreadsheets any more.** If you have installed a second copy of it, the other one still has them: see [Use only one of both](#use-only-one-of-both).
 - **Verify sheet access.** A failed download usually means the sheet is not shared as "Anyone with the link – Viewer".
 - **The wrong tab is synchronized.** A deck uses the tab that was open when you copied its link from the address bar. The link of the button `Share` names no tab, so it uses the first one, also after you put another tab in front. Decks added with version 3.0.3 or earlier do the same. To change it, disconnect the deck and add the link of the right tab. If its rows are different ones, it gets a deck of its own. Notes from its rows that you kept in the old deck go on there, with their review history. If the old deck has none of these, you can select "Delete local data" when you disconnect it.
 - **Anki asks whether to upload or download.** AnkiWeb cannot merge changes to note types, nor the cards of a restored backup. The add-on says when that happens, and what to choose. Before you restore a complete backup, synchronize your other devices with AnkiWeb, and then this computer, so that no reviews are lost.

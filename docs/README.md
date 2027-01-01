@@ -184,6 +184,8 @@ Each module starts with a docstring that says what it does and which rules it fo
 ### Other
 - **`menu.py`** — the menu with its shortcuts, the hook for the cards, and the message for
   unexpected errors.
+- **`second_copy.py`** — warns if the add-on is turned on twice, once from AnkiWeb and once
+  from a file.
 - **`background.py`** — runs downloads and other slow calls on a worker thread.
 - **`ankiweb_sync.py`** — optional AnkiWeb sync at the end.
 - **`image_processor.py`**, **`image_processor_script.py`** — the client of the Image
@@ -714,7 +716,7 @@ mklink /J "%APPDATA%\Anki2\addons21\sheets2anki_dev" "%CD%"
 ```
 
 - All profiles share the add-ons. If Sheets2Anki is installed, disable it in
-  `Tools → Add-ons`: with two copies, no shortcut works.
+  `Tools → Add-ons`: with two copies, no shortcut works. The add-on warns you if you forget it.
 - Use a profile of its own, with cards you can afford to lose.
 - In the repository, `IS_DEVELOPMENT_MODE` adds **Import Test Deck** (`Ctrl+Shift+Y`) to the
   menu, which connects the public template.
@@ -768,6 +770,16 @@ folder), a valid `manifest.json`, and **no `__pycache__`/`.pyc`**. The packages 
 fixed list of files, and are checked after they are built. The AnkiWeb variant has a manifest
 with the mandatory fields and the version; the standalone has the full manifest. See
 [`scripts/README.md`](../scripts/README.md) for details, and for how to release a version.
+
+**Two copies.** Anki installs the package from AnkiWeb into the folder `271833721`, and the
+standalone into `sheets2anki`. For Anki, these are two add-ons. So the manifest of the
+standalone names the other one in `conflicts`: when you install one of them, Anki turns the
+other one off, whichever was there first. If both are on, the next update of one of them does
+that, too. The package for AnkiWeb has no `conflicts`: with an automatic update, it would turn
+off standalone copies of earlier versions, which may have the settings of the user. So both
+stay on if it is installed next to such a copy, and also if the user turns the second one on
+again. Anki says nothing then. That is why the add-on itself looks for a second copy when a
+profile is opened (`second_copy.py`).
 
 > **`IS_DEVELOPMENT_MODE`** is defined `True` in `templates_and_definitions.py` and is
 > left `True` in the repo. The build script rewrites it to `False` in the packaged copy.

@@ -30,7 +30,9 @@ python scripts/build_packages.py both
 The **AnkiWeb** package is for the upload at
 [ankiweb.net](https://ankiweb.net/shared/addons/), and the **standalone** package for
 `Tools → Add-ons → Install from file…`. They only differ in their manifest: AnkiWeb itself
-supplies what Anki needs to know, so its package contains only the name and the version.
+supplies what Anki needs to know, so its package contains only the name and the version. The
+manifest of the standalone package also names the code of the other one, `271833721`, in
+`conflicts`. So Anki turns one of them off when the other one is installed.
 
 Both contain `__init__.py`, `manifest.json`, `config.json`, `README.md`, `LICENSE`, and the
 `.py` files in `src/`, and nothing else. So caches, logs and the settings of the developer

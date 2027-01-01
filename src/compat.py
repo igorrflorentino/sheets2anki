@@ -14,6 +14,7 @@ from typing import TypeVar
 # =============================================================================
 from aqt import gui_hooks
 from aqt import mw
+from aqt.addons import AddonMeta
 from aqt.qt import QAbstractItemView
 from aqt.qt import QAction
 from aqt.qt import QApplication

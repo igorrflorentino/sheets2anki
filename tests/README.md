@@ -70,6 +70,7 @@ These have to be asked for:
 | `read_only` | Makes it impossible to write `meta.json`. |
 | `damage_settings` | Damages `meta.json` beyond repair: `damage_settings()`. |
 | `js_hook` | Anki's hook for messages from the cards. |
+| `addon_manager` | Anki's own manager of add-ons, with an empty folder. |
 
 ## Markers
 

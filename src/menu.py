@@ -23,6 +23,7 @@ from .deck_manager import import_test_deck
 from .deck_manager import removeRemoteDeck
 from .deck_manager import syncDecksWithSelection
 from .meta_store import MetaStoreError
+from .second_copy import watch_for_second_copy
 from .sheet_url import RemoteDeckError
 from .styled_messages import StyledMessageBox
 from .templates_and_definitions import DEFAULT_PARENT_DECK_NAME
@@ -134,3 +135,4 @@ def set_up(addon: str) -> None:
     # changing them has consequences for the cards.
     mw.addonManager.setConfigAction(addon, lambda: menu.popup(QCursor.pos()))
     gui_hooks.webview_did_receive_js_message.append(on_js_message)
+    watch_for_second_copy(addon)
