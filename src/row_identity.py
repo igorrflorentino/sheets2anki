@@ -48,8 +48,16 @@ from .remote_deck import comparable
 from .remote_deck import row_id
 from .remote_deck import row_students
 
-# REVERSE is no text. It tells how many notes a row has.
-_NO_OTHER_TEXTS = (cols.identifier, cols.question, cols.answer, cols.reverse)
+# REVERSE is no text. It tells how many notes a row has. SANITY CHECK tells what the user thinks
+# of a row, not which one it is. Versions up to 3.1.0 ignored this column of the template, so
+# many notes do not have its text yet.
+_NO_OTHER_TEXTS = (
+    cols.identifier,
+    cols.question,
+    cols.answer,
+    cols.reverse,
+    cols.sanity_check,
+)
 _OTHER_TEXTS = [name for name in cols.NOTE_FIELDS if name not in _NO_OTHER_TEXTS]
 # What a card is about, the most specific first. That is on its front, next to the question.
 _SUBJECTS = (cols.hierarchy_4, cols.hierarchy_3, cols.hierarchy_2)

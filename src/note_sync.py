@@ -63,6 +63,7 @@ from .note_types import matching_card_types
 from .note_types import restored_notes
 from .remote_deck import FEW_NOTES
 from .remote_deck import RemoteDeck
+from .remote_deck import column_words
 from .remote_deck import comparable
 from .remote_deck import has_reverse
 from .remote_deck import is_almost_none
@@ -349,8 +350,11 @@ class NoteSync:
                 f"counts."
             )
         headers = self.remote.headers
+        # Columns whose names only differ in signs count as the same one.
         repeated = [
-            name for name in cols.ALL_AVAILABLE_COLUMNS if headers.count(name) > 1
+            column_words(name)
+            for name in cols.ALL_AVAILABLE_COLUMNS
+            if headers.count(name) > 1
         ]
         if repeated:
             self.stats.warnings.append(
@@ -1383,14 +1387,19 @@ class NoteSync:
         # Its row is back, so it is like any other note again. That alone is no change.
         was_kept = note.has_tag(cols.KEPT_TAG)
         note.remove_tag(cols.KEPT_TAG)
-        content = _update_fields(note, wanted.field_values())
+        values = wanted.field_values()
+        opinion = {cols.sanity_check: values.pop(cols.sanity_check)}
+        content = _update_fields(note, values)
         content += _update_tags(note, wanted.row.get("tags", []))
-        if content or was_kept:
+        new_opinion = _update_fields(note, opinion)
+        if content or new_opinion or was_kept:
             self.col.update_note(note)
         changes += content
         if changes:
-            # The cards of an unchanged row stay where the user arranged them.
+            # The cards of an unchanged row stay where the user arranged them. What they think
+            # of the row now is no reason to move its cards.
             changes += self._move_cards(note, self._target_deck(wanted))
+        changes += new_opinion
         if replaced := self._instead_of.get(note.id):
             self.col.remove_notes([replaced])
             changes.append("Takes the place of a new note that you have not studied")
@@ -1752,6 +1761,9 @@ def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
     one row into the note of the other would lose a question, with its reviews.
     """
     values = wanted.field_values()
+    # Versions up to 3.1.0 ignored this column of the template. So its text may only be in the
+    # note that was synchronized since then, which the user may study less than the others.
+    del values[cols.sanity_check]
     fitting = sum(
         anki_ops.text_of(note, name) == _normalized(value)
         for name, value in values.items()

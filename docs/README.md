@@ -259,7 +259,7 @@ history:
 - **Cards that the user moved** out of the add-on's decks are updated where they are, and
   stay even if their row is deleted. Then the note gets the tag `sheets2anki::kept` (see
   below). Those that were moved to another subdeck of the same deck go back once their row
-  changes.
+  changes, but not if that is only what the user thinks of it (`SANITY CHECK`).
 - **A note in the deck comes before one elsewhere** with the same ID. If most notes of a
   student are in both places, the user did not move them. They are most likely from another
   spreadsheet with the same title, such as the one of last year: older versions used the same
@@ -377,7 +377,12 @@ history:
   2. The other texts on the back, if each of these rows has different ones. But if other cards
      have them now, they are only something like the number of the row or of the lesson.
   3. What a row is about: the concept, or else the subtopic or the topic.
-  4. Everything else in it.
+  4. Everything else in it, except `SANITY CHECK`: that only tells what the user thinks of the
+     row. Versions up to 3.1.0 ignored this column of the template, so many notes do not have
+     its text yet. For the same reason, it does not count when the sync chooses which of several
+     notes with the same ID goes on (`note_sync._fitness()`), nor when a restore looks for
+     unchanged copies of a note, if only one of both has a text there
+     (`backup_decks._Card.is_unchanged_copy()`).
 
   Any of these may be another one now, for example because the user has filled in a column. So
   the add-on compares all rows that still have the answer, the texts on the back or the concept
@@ -469,7 +474,8 @@ history:
 - **Columns** are centralized in `templates_and_definitions.py`:
   **25 available columns** (`ALL_AVAILABLE_COLUMNS`), of which **3 are required
   headers** (`REQUIRED_HEADERS = ID, QUESTION, ANSWER`). `ID` is the stable per-row key
-  — never regenerate it.
+  — never regenerate it. The template spells `SANITY CHECK` with other signs than the field in
+  Anki. So `parse_tsv_data()` ignores the signs in this name.
 - **Multi-student.** The `STUDENTS` column duplicates a row into per-student subdecks.
   Notes are matched/tracked by a composite **`{student}_{note_id}`** key, with `_REV` at
   the end for reverse notes. The `[MISSING_STUDENT]` and other `[MISSING_*]` sentinels are

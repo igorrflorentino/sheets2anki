@@ -73,6 +73,7 @@ from .templates_and_definitions import DEFAULT_STUDENT
 from .templates_and_definitions import KEPT_TAG
 from .templates_and_definitions import identifier
 from .templates_and_definitions import question
+from .templates_and_definitions import sanity_check
 
 # What Anki stores of a deck that does not belong to its options and texts
 _IDENTITY = ("id", "name", "mod", "usn")
@@ -189,14 +190,21 @@ class _Card(NamedTuple):
         """
         Checks whether the note has nothing that another one of the same row lacks: no other
         text, and no tag of the user.
+
+        It does not matter if only one of both has a text in SANITY CHECK: versions up to
+        3.1.0 ignored this column of the template, so the notes in their backups lack it.
         """
 
-        def texts(card: _Card) -> set[tuple[str, str]]:
+        def texts(card: _Card) -> dict[str, str]:
             texts = anki_ops.texts_by_field(card.fields, card.values)
-            return {(n, comparable(text)) for n, text in texts.items() if text.strip()}
+            return {n: comparable(text) for n, text in texts.items() if text.strip()}
 
+        mine, others = texts(self), texts(original)
+        if sanity_check not in mine.keys() & others.keys():
+            mine.pop(sanity_check, None)
+            others.pop(sanity_check, None)
         tags = {tag for tag in self.tags - original.tags if not is_managed_tag(tag)}
-        return not tags - {"leech"} and texts(self) == texts(original)
+        return not tags - {"leech"} and mine == others
 
     @property
     def content(self) -> tuple[str, str, int | str]:

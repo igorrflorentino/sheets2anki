@@ -343,6 +343,28 @@ def _parse_quoted(text: str, width: int) -> list[list[str]] | None:
     return rows if all(len(row) == width for row in rows) else None
 
 
+def column_words(name: str) -> str:
+    """Returns the name of a column without the signs in it, such as emojis."""
+    return " ".join(re.findall(r"\w+", name))
+
+
+def _column_names(header: list[str]) -> list[str]:
+    """
+    Returns the names of the columns as the add-on knows them.
+
+    The template calls its last column "✅ SANITY CHECK ✅", but the field in Anki has other
+    signs in its name. Changing that would force a one-way sync with AnkiWeb. So these signs
+    do not count, unless another column has the name of the field.
+    """
+    names = [name.strip() for name in header]
+    if cols.sanity_check in names:
+        return names
+    words = column_words(cols.sanity_check)
+    return [
+        cols.sanity_check if column_words(name) == words else name for name in names
+    ]
+
+
 def parse_tsv_data(tsv_data: str) -> dict[str, Any]:
     """
     Splits a TSV export into headers and rows.
@@ -369,7 +391,7 @@ def parse_tsv_data(tsv_data: str) -> dict[str, Any]:
     width = len(rows[0])
     if any(len(row) != width for row in rows):
         rows = _parse_quoted(text, width) or rows
-    headers = [header.strip() for header in rows[0]]
+    headers = _column_names(rows[0])
 
     missing = [h for h in cols.REQUIRED_HEADERS if h not in headers]
     if missing:

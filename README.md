@@ -82,7 +82,7 @@ Add questions and answers to the sheet, then press `Ctrl+Shift+S` (or `Tools →
 | A name is removed from `STUDENTS`, or `REVERSE` is emptied | The note stays as it is, unless you turned on the automatic removal in `Configure Students Globally`. |
 | The spreadsheet is renamed | The deck is renamed, unless you gave it a name of your own in Anki. |
 
-The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay. Cards that you moved out of the deck of their spreadsheet stay where they are, and still get the changes of their rows. If you moved a card to another subdeck of it, it goes back as soon as its row changes.
+The text of the notes always comes from the spreadsheet: what you change in Anki is overwritten, and so are changes to the design of the cards. Your own notes and tags stay. Cards that you moved out of the deck of their spreadsheet stay where they are, and still get the changes of their rows. If you moved a card to another subdeck of it, it goes back as soon as its row changes, unless that is only its `SANITY CHECK`.
 
 To stop synchronizing a spreadsheet, use `Disconnect a Remote Deck` (`Ctrl+Shift+K`). Its cards stay in Anki unless you ask to delete them, too. If you add the spreadsheet again, it continues with the same deck. Only one tab of a spreadsheet can be connected at a time. Another one with other rows gets a deck of its own. So does a copy of a spreadsheet, for example for the next year, even if both have the same title.
 
@@ -122,6 +122,7 @@ The template ships with a full set of columns, but only three are required in th
 | `BOARDS` / `LAST YEAR IN EXAM` / `CAREERS` | Exam metadata used for tagging. |
 | `OTHER TAGS` | Additional free-form tags, separated by commas or semicolons. |
 | `EXTRA FIELD 1/2/3` | Free-use fields. |
+| `✅ SANITY CHECK ✅` | What you think of the row, for example whether you have checked it. It is shown at the bottom of the back, and never sent to the AI. The signs around the name do not matter. |
 
 > Columns you do not use can be hidden in Google Sheets without affecting synchronization.
 
