@@ -4,6 +4,49 @@
 
 ---
 
+## 🔧 **v3.1.1** - January 2027 *(Maintenance)*
+
+Corrections for spreadsheets made from the template, and for users who have installed the add-on
+twice. If you use Anki on several computers, update the add-on on all of them: earlier versions
+do not bring suspended cards back. If you update from version 3.0.3 or earlier, read what is new
+in 3.1.0, too.
+
+### 🐛 Fixes
+- **Blank cards.** A row that is marked for `SYNC`, but has no `QUESTION` yet, got a card that
+  asks nothing, and it came up in the reviews. The template has such a row, and you may have
+  prepared others. Now these cards are suspended until there is a question. Then they come back
+  on their own. That is also so for the blank cards that you already have, except for those that
+  you have suspended yourself. The summary names the ones that you have studied. Cards that ask
+  about a `TOPIC`, `SUBTOPIC` or `CONCEPT`, with something about it on the back, stay as they
+  are.
+- **A deleted question.** If nothing else is left to ask, its cards are suspended, too, and
+  keep their review history. So nothing is lost if you did that by mistake: the summary names
+  them, and once the question is back, so are they. Before, a question with several clozes lost
+  all of its cards but one.
+- **The column `✅ SANITY CHECK ✅`** of the template was ignored, because the add-on expected
+  other signs in its name. They do not matter any more. The next sync shows its texts at the
+  bottom of the back of your cards. These keep their review history, and stay in their decks.
+- **Backups of version 3.0.3.** That version gave two spreadsheets with the same title the same
+  deck. If both also had a row in common, such as an example, restoring an old complete backup
+  could replace the present cards of the second one with those of the first one. Now both keep
+  theirs.
+- **Two copies of the add-on.** For Anki, the one from AnkiWeb and the one from the file are two
+  different add-ons. If both are turned on, the shortcuts that they have in common do nothing.
+  Now Anki turns one of them off when you install the other. If both are on anyway, the add-on
+  tells you when Anki starts. The [README](../README.md#use-only-one-of-both) says how to take
+  your spreadsheets and settings along.
+
+### 📖 Documentation
+- The README names the code of the add-on on AnkiWeb, `271833721`.
+
+### 🗂️ For developers
+- All tests also run with the newest version of Anki once a month. If they fail, an issue is
+  opened. All other checks still use the version in `uv.lock`.
+- `libs/` and `tools/` were removed: libraries that versions up to 3.0.3 used, and old copies of
+  the JavaScript of the cards. Nothing needed them any more.
+
+---
+
 ## 🚀 **v3.1.0** - December 2026
 
 A complete audit of the add-on. It corrects errors that could delete notes or reset their
