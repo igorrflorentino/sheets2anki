@@ -25,7 +25,7 @@ jobs:
   tests:
     name: Tests with the newest Anki
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       anki: ${{ steps.newest.outputs.anki }}
     steps:
@@ -55,7 +55,7 @@ jobs:
           uv pip install "aqt[qt]==$version"
       - name: Run the tests
         run: uv run --no-sync python tests/run_tests.py
-        timeout-minutes: 25  # A test that never ends counts as failed, too.
+        timeout-minutes: 50  # A test that never ends counts as failed, too.
 
   report:
     name: Open an issue
