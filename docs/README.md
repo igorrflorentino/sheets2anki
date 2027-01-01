@@ -68,9 +68,8 @@ Four layers, from the outside in:
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-**The add-on needs no other packages** than what Anki brings. `libs/` contains the libraries
-that earlier versions added to `sys.path`. Nothing uses them any more, and they are not in
-the packages.
+**The add-on needs no other packages** than what Anki brings, and does not change `sys.path`.
+All add-ons share it, so a copy of a library there would also be the one that the others get.
 
 **`src/compat.py` is the Qt/Anki gateway.** All Qt and Anki UI imports must go through
 `compat.py` (which re-exports widgets and defines Qt6 enum constants), never directly
@@ -101,12 +100,10 @@ sheets2anki/
 ├── pyproject.toml              # Dependencies, and the limits of all quality checks
 ├── src/                        # All add-on logic (see module map below)
 │   └── ui/                     # Windows and dialogs
-├── libs/                       # Vendored libraries, no longer used — never edit or lint
 ├── tests/                      # pytest suite, which runs with the real Anki libraries
 ├── scripts/                    # Packaging, and the check of file lengths
-├── tools/js-harnesses/         # Old card pages, replaced by tests/test_card_javascript.py
 ├── docs/                       # This guide, the changelog, and the AnkiWeb listing
-└── .github/workflows/ci.yml    # Checks for pull requests, merges and releases
+└── .github/workflows/          # Checks for pull requests and releases, and once a month
 ```
 
 ### Facade modules
@@ -141,6 +138,7 @@ Each module starts with a docstring that says what it does and which rules it fo
 - **`note_sync.py`** — `NoteSync`: creates, updates and removes the notes of one deck.
 - **`row_identity.py`** — which notes belong to which rows, by what is in them: whether the
   user has numbered the rows again (`Identities`, `renumbered()`).
+- **`blank_cards.py`** — suspends cards that have nothing to ask yet, and brings them back.
 - **`cloze.py`** — recognizes cloze markup the way Anki does.
 - **`sync_stats.py`**, **`sync_report.py`** — what happened, and the HTML of the summary.
 
@@ -184,6 +182,8 @@ Each module starts with a docstring that says what it does and which rules it fo
 ### Other
 - **`menu.py`** — the menu with its shortcuts, the hook for the cards, and the message for
   unexpected errors.
+- **`second_copy.py`** — warns if the add-on is turned on twice, once from AnkiWeb and once
+  from a file.
 - **`background.py`** — runs downloads and other slow calls on a worker thread.
 - **`ankiweb_sync.py`** — optional AnkiWeb sync at the end.
 - **`image_processor.py`**, **`image_processor_script.py`** — the client of the Image
@@ -250,6 +250,31 @@ history:
 - **Notes of other note types are never changed or deleted.** They belong to the user, or to
   another spreadsheet. The same is true for notes the user made with a note type of the
   add-on: their ID does not start with the name of a student.
+- **A card that has nothing to ask is suspended.** The user may prepare rows that are already
+  marked, but have no question yet. They get notes like all others, because all notes together
+  tell which spreadsheet or tab a deck belongs to. But their cards would be blank, so
+  `blank_cards.py` suspends them until there is a question. Without one, a card can still ask
+  about a concept, a subtopic or a topic, because its front shows these, too, but only if the
+  back has an answer or another text about it. What only sorts the cards does not count, nor
+  does the column `SANITY CHECK`.
+  - Anki keeps a mark in these cards, in their `custom_data`. So every computer knows that it
+    was the add-on that has suspended them. Cards without the mark were suspended by the user,
+    and never come back on their own. If the user brings a blank card back, the next sync
+    suspends it again. Nothing tells if they suspend one that already has the mark, for
+    example together with its whole deck. Once it has a question, it comes up like the card of
+    a new row.
+  - A card that already has reviews keeps them. The summary names such notes, and those that
+    had a question before: the user may have deleted it by mistake, or miss the card. For the
+    same reason, a cloze note without a question stays one, whatever else is in its row
+    (`NoteSync._without_losing_cards()`). With another note type, it would only keep one of
+    its cards. Until then, all are suspended: a concept is no question for them, because
+    without clozes, Anki only shows an error. So if the new question has fewer clozes, the
+    cards of the others stay suspended. If it only has others, the card with most reviews goes
+    on with the first one, or the best of those that the user has not suspended.
+  - Version 3.0.3 also made cloze notes of rows that only have clozes in their `ANSWER`. These
+    do not wait for a question: they become basic notes, and may ask about a concept.
+  - Cards of card types that the user has added are left alone, and so are reverse cards: they
+    have a question of their own.
 - **A note is deleted if its row is gone.** If the row is just not marked for
   synchronization any more, the note stays, also if a row of another student has the same ID.
   If the row lost the name of the student or its `REVERSE`, or if the user disabled the
@@ -259,7 +284,7 @@ history:
 - **Cards that the user moved** out of the add-on's decks are updated where they are, and
   stay even if their row is deleted. Then the note gets the tag `sheets2anki::kept` (see
   below). Those that were moved to another subdeck of the same deck go back once their row
-  changes.
+  changes, but not if that is only what the user thinks of it (`SANITY CHECK`).
 - **A note in the deck comes before one elsewhere** with the same ID. If most notes of a
   student are in both places, the user did not move them. They are most likely from another
   spreadsheet with the same title, such as the one of last year: older versions used the same
@@ -377,7 +402,12 @@ history:
   2. The other texts on the back, if each of these rows has different ones. But if other cards
      have them now, they are only something like the number of the row or of the lesson.
   3. What a row is about: the concept, or else the subtopic or the topic.
-  4. Everything else in it.
+  4. Everything else in it, except `SANITY CHECK`: that only tells what the user thinks of the
+     row. Versions up to 3.1.0 ignored this column of the template, so many notes do not have
+     its text yet. For the same reason, it does not count when the sync chooses which of several
+     notes with the same ID goes on (`note_sync._fitness()`), nor when a restore looks for
+     unchanged copies of a note, if only one of both has a text there
+     (`backup_decks._Card.is_unchanged_copy()`).
 
   Any of these may be another one now, for example because the user has filled in a column. So
   the add-on compares all rows that still have the answer, the texts on the back or the concept
@@ -469,7 +499,8 @@ history:
 - **Columns** are centralized in `templates_and_definitions.py`:
   **25 available columns** (`ALL_AVAILABLE_COLUMNS`), of which **3 are required
   headers** (`REQUIRED_HEADERS = ID, QUESTION, ANSWER`). `ID` is the stable per-row key
-  — never regenerate it.
+  — never regenerate it. The template spells `SANITY CHECK` with other signs than the field in
+  Anki. So `parse_tsv_data()` ignores the signs in this name.
 - **Multi-student.** The `STUDENTS` column duplicates a row into per-student subdecks.
   Notes are matched/tracked by a composite **`{student}_{note_id}`** key, with `_REV` at
   the end for reverse notes. The `[MISSING_STUDENT]` and other `[MISSING_*]` sentinels are
@@ -708,7 +739,7 @@ mklink /J "%APPDATA%\Anki2\addons21\sheets2anki_dev" "%CD%"
 ```
 
 - All profiles share the add-ons. If Sheets2Anki is installed, disable it in
-  `Tools → Add-ons`: with two copies, no shortcut works.
+  `Tools → Add-ons`: with two copies, no shortcut works. The add-on warns you if you forget it.
 - Use a profile of its own, with cards you can afford to lose.
 - In the repository, `IS_DEVELOPMENT_MODE` adds **Import Test Deck** (`Ctrl+Shift+Y`) to the
   menu, which connects the public template.
@@ -749,6 +780,12 @@ request, every merge into `main`, and every release:
 All limits are in `pyproject.toml`. [`CONTRIBUTING.md`](../CONTRIBUTING.md#checks) lists the
 commands to run the checks yourself.
 
+The CI always uses the version of Anki in `uv.lock`. So
+[`newest-anki.yml`](../.github/workflows/newest-anki.yml) runs all tests with the newest one
+once a month, and opens an issue if they fail.
+[`tests/README.md`](../tests/README.md#with-the-newest-anki) explains how to do the same on
+your computer, and what to do if GitHub turns the monthly run off.
+
 ## Building & packaging
 
 ```bash
@@ -762,6 +799,16 @@ folder), a valid `manifest.json`, and **no `__pycache__`/`.pyc`**. The packages 
 fixed list of files, and are checked after they are built. The AnkiWeb variant has a manifest
 with the mandatory fields and the version; the standalone has the full manifest. See
 [`scripts/README.md`](../scripts/README.md) for details, and for how to release a version.
+
+**Two copies.** Anki installs the package from AnkiWeb into the folder `271833721`, and the
+standalone into `sheets2anki`. For Anki, these are two add-ons. So the manifest of the
+standalone names the other one in `conflicts`: when you install one of them, Anki turns the
+other one off, whichever was there first. If both are on, the next update of one of them does
+that, too. The package for AnkiWeb has no `conflicts`: with an automatic update, it would turn
+off standalone copies of earlier versions, which may have the settings of the user. So both
+stay on if it is installed next to such a copy, and also if the user turns the second one on
+again. Anki says nothing then. That is why the add-on itself looks for a second copy when a
+profile is opened (`second_copy.py`).
 
 > **`IS_DEVELOPMENT_MODE`** is defined `True` in `templates_and_definitions.py` and is
 > left `True` in the repo. The build script rewrites it to `False` in the packaged copy.
@@ -792,12 +839,11 @@ renamed to `debug_sheets2anki.log.old`, and a new one starts.
   menu shows what a module raises.
 - **Text from outside is not HTML.** Names, questions and error messages are escaped before
   they are shown.
-- **Vendored `libs/`** is never edited, linted, or reformatted.
 - **Formatting, lint and types:** `black` (line length 88), `ruff` and `mypy` are
   **blocking** CI gates. The ruff config intentionally tolerates camelCase Anki-API names
   (`syncDecks`, `getRemoteDeck`) — see `[tool.ruff.lint]` in `pyproject.toml`. Run them (or
   the pre-commit hooks) before pushing.
-- **Version** is `3.1.0` in both `manifest.json` and `pyproject.toml`; keep them in sync
+- **Version** is `3.1.1` in both `manifest.json` and `pyproject.toml`; keep them in sync
   on release.
 
 ---

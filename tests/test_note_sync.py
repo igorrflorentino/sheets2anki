@@ -16,6 +16,7 @@ from src.note_sync import KeyParts
 from src.note_sync import is_mass_deletion
 from src.note_sync import split_key
 from tests.conftest import FULL
+from tests.conftest import HEADERS
 from tests.conftest import counts
 from tests.conftest import without_marks
 
@@ -143,6 +144,17 @@ class TestCreation:
 
         assert counts(stats) == {}
         assert "no 'SYNC' column" in stats.warnings[0]
+
+    def test_columns_that_only_differ_in_signs(self, deck):
+        """The template has signs in the name of this one, and the field others."""
+        headers = ("ID", "QUESTION", "ANSWER", "SYNC", "SANITY CHECK")
+        name = "✅ SANITY CHECK ✅"
+
+        stats = deck.sync(["1", "q", "a", "true", "x", "y"], headers=(*headers, name))
+
+        # Regression: the warning had the name of the field, which the spreadsheet lacks.
+        (warning,) = stats.warnings
+        assert "more than one column named SANITY CHECK." in warning
 
     def test_a_repeated_column_is_reported(self, deck):
         headers = ("ID", "QUESTION", "ANSWER", "SYNC", "ANSWER", "MINE", "MINE")
@@ -597,6 +609,34 @@ class TestPlacement:
 
         assert counts(deck.sync(self.MOVED, headers=FULL)) == {"updated": 1}
         assert "::New::" in deck_names(col, deck.notes()["Ana_1"]).pop()
+
+    def test_an_opinion_about_a_row_does_not_move_its_cards(self, col, deck):
+        """
+        Versions up to 3.1.0 ignored this column of the template, so the next sync adds its
+        texts to many notes whose rows have not changed.
+        """
+        headers = (*FULL, "✅ SANITY CHECK ✅")
+        deck.sync((*self.ROW, ""), headers=headers)
+        note = deck.notes()["Ana_1"]
+        difficult = "Sheets2Anki::Biology::Ana::Difficult"
+        col.set_deck(note.card_ids(), col.decks.id(difficult))
+
+        stats = deck.sync((*self.ROW, "✅"), headers=headers)
+
+        assert counts(stats) == {"updated": 1}
+        text = f"{cols.sanity_check}: '' → '✅'"
+        assert stats.update_details[0]["changes"] == [text]
+        note.load()
+        assert note[cols.sanity_check] == "✅"
+        assert deck_names(col, note) == {difficult}
+        assert counts(deck.sync((*self.ROW, "✅"), headers=headers)) == {"unchanged": 1}
+
+        stats = deck.sync((*self.MOVED, "❌"), headers=headers)
+
+        changes = stats.update_details[0]["changes"]
+        assert any(change.startswith("Moved to") for change in changes)
+        assert f"{cols.sanity_check}: '✅' → '❌'" in changes
+        assert "::New::" in deck_names(col, note).pop()
 
     def test_cards_the_user_moved_away_stay_there(self, col, deck):
         deck.sync(self.ROW, headers=FULL)
@@ -1559,6 +1599,30 @@ class TestOldInstallations:
         assert "Ana_1" in stats.warnings[0]
         questions = [col.get_note(note.id)["QUESTION"] for note in (original, copy)]
         assert questions == (["q", "new"] if studied == "copy" else ["new", "q"])
+
+    def test_copies_without_the_opinion_about_their_row(self, deck, add_by_hand, study):
+        """
+        Versions up to 3.1.0 ignored this column of the template, so only the note that was
+        synchronized since then has its text. That is no reason to prefer it.
+        """
+        headers = (*HEADERS, "✅ SANITY CHECK ✅")
+        row = ["1", "q", "a", "true", "Ana"]
+        deck.sync([*row, ""], headers=headers)
+        original = deck.notes()["Ana_1"]
+        copy = add_by_hand("Ana_1", "q")
+        copy.fields = list(original.fields)
+        copy.col.update_note(copy)
+        assert counts(deck.sync([*row, "✅"], headers=headers)) == {"updated": 1}
+        original.load()
+        assert original[cols.sanity_check] == "✅"
+        study(copy)
+
+        stats = deck.sync(["1", "new", *row[2:], "✅"], headers=headers)
+
+        assert counts(stats) == {"updated": 1}
+        original.load()
+        copy.load()
+        assert (original["QUESTION"], copy["QUESTION"]) == ("q", "new")
 
     def test_a_copy_with_another_question(self, deck, add_by_hand, study):
         """The question counts first: true or false are the answers of many rows."""

@@ -17,6 +17,7 @@ from src.backup_system import BackupError
 from src.deck_options import apply_automatic_deck_options_system
 from src.note_type_marks import Marks
 from src.note_types import update_existing_note_type_templates
+from src.templates_and_definitions import sanity_check
 from tests.backups import ROW
 from tests.backups import ROW_2
 from tests.backups import ROW_3
@@ -527,26 +528,34 @@ class TestFullRestore:
 
     @pytest.mark.parametrize("is_known", [True, False])
     @pytest.mark.parametrize(
-        ("changes", "tags", "kept"),
+        ("check", "changes", "tags", "kept"),
         [
-            ({}, [], 0),
-            ({}, ["leech", "SHEETS2ANKI::Topics::other"], 0),
-            ({}, ["marked"], 0),  # The older one has it, too.
-            ({}, ["exam"], 1),
-            ({"QUESTION": "another"}, [], 1),
-            ({"ANSWER": "another"}, [], 1),
-            ({"MNEMONIC": "my own"}, [], 1),
+            ("", {}, [], 0),
+            ("", {}, ["leech", "SHEETS2ANKI::Topics::other"], 0),
+            ("", {}, ["marked"], 0),  # The older one has it, too.
+            ("", {}, ["exam"], 1),
+            ("", {"QUESTION": "another"}, [], 1),
+            ("", {"ANSWER": "another"}, [], 1),
+            ("", {"MNEMONIC": "my own"}, [], 1),
+            # Versions up to 3.1.0 ignored this column of the template.
+            ("", {sanity_check: "✅"}, [], 0),
+            ("✅", {}, [], 0),
+            ("❌", {sanity_check: "✅"}, [], 1),
         ],
     )
     def test_a_copy_made_since(
-        self, col, deck, tmp_path, is_known, changes, tags, kept
+        self, col, deck, tmp_path, is_known, check, changes, tags, kept
     ):
         """
         Version 3.0.3 made notes again if it had lost track of them, sometimes in another
         deck. The backup has the older one.
+
+        Args:
+            check: What the older one has in the field SANITY CHECK.
         """
         original = deck.notes()["Ana_1"]
         original.tags.append("marked")
+        original[sanity_check] = check
         col.update_note(original)
         if not is_known:
             cm.update_deck_info(deck.key, note_types={})

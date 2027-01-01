@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sheets2anki"
-version = "3.1.0"
+version = "3.1.1"
 description = "Anki add-on that syncs flashcard decks from Google Sheets, with multi-student decks, hierarchical organization, and optional AI study assistance."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -127,7 +127,6 @@ extend-exclude = '''
     | \.venv
     | build
     | dist
-    | libs
 )/
 '''
 
@@ -138,7 +137,6 @@ extend-exclude = '''
 target-version = "py313"
 line-length = 88
 extend-exclude = [
-    "libs/",
     "build/",
     ".venv/",
     "__pycache__/",

@@ -9,6 +9,7 @@ This module centralizes:
 
 import base64
 import json
+from collections.abc import Iterable
 
 from .ai_service import get_pricing
 
@@ -137,6 +138,23 @@ NOTE_FIELDS = [
     sanity_check,  # Quality control field
 ]
 
+# What a card is about, the most specific first. That is on its front, next to the question.
+SUBJECTS = (hierarchy_4, hierarchy_3, hierarchy_2)
+
+# What is on the back next to the answer, without what only sorts the cards
+DETAILS = (
+    info_1,
+    info_2,
+    example_1,
+    example_2,
+    mnemonic,
+    multimedia_1,
+    multimedia_2,
+    extra_field_1,
+    extra_field_2,
+    extra_field_3,
+)
+
 # Every column the add-on understands
 ALL_AVAILABLE_COLUMNS = [*NOTE_FIELDS, students, is_sync]
 
@@ -253,7 +271,7 @@ def _labeled(icon: str, label: str, content: str) -> str:
     return f"<b>{icon} {label.capitalize()}</b><br>{content}<br><br>"
 
 
-def _sections(template: str, fields: list[str]) -> str:
+def _sections(template: str, fields: Iterable[str]) -> str:
     return "".join(
         template.format(field_name=field.capitalize(), field_value=field)
         for field in fields
@@ -358,21 +376,7 @@ def create_card_template(
 
     styles = (REVERSE_INDICATOR_CSS if is_reverse else "") + timer["css"]
     start = styles + timer["top"] + context + timer["middle"] + card
-    details = _sections(
-        CARD_SHOW_HIDE_TEMPLATE,
-        [
-            info_1,
-            info_2,
-            example_1,
-            example_2,
-            mnemonic,
-            multimedia_1,
-            multimedia_2,
-            extra_field_1,
-            extra_field_2,
-            extra_field_3,
-        ],
-    )
+    details = _sections(CARD_SHOW_HIDE_TEMPLATE, DETAILS)
     back = (
         start
         + answer_block

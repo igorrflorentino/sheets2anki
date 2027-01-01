@@ -1410,6 +1410,22 @@ class TestRenumbered:
         # That Ana still has the former version does not tell that these are other cards.
         assert self.count(ana + rows(11, "Bia", "x {}"), notes) == 0
 
+    @pytest.mark.parametrize(("before", "now"), [("", "✅"), ("❌", "✅"), ("✅", "")])
+    def test_what_the_user_thinks_of_the_rows(self, before, now):
+        """They have the same question and answer about one concept, but other topics."""
+
+        def rows(check, *topics):
+            texts = ((i, "Function?", "growth", "Hormone") for i in range(1, 9))
+            return [
+                SheetRow({**row.row, cols.hierarchy_2: topic, cols.sanity_check: check})
+                for topic, row in zip(topics, sheet(*texts), strict=False)
+            ]
+
+        notes = notes_for(rows(before, "Skin", "Bones", "Nerves"))
+
+        # Versions up to 3.1.0 ignored this column of the template, so its texts are new.
+        assert self.count(rows(now, "Hair", "Skin", "Bones", "Nerves"), notes) == 3
+
     @pytest.mark.parametrize("names", [("Flu", "Gout", "Cold", "Asthma"), "1234"])
     def test_another_column_that_was_empty(self, names):
         """Only the rows of Bia still have the same texts on the back as the notes of Ana."""

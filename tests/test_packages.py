@@ -6,16 +6,15 @@ import runpy
 import sys
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import aqt.addons
 import pytest
-from aqt.qt import QAction
 
 pytestmark = pytest.mark.integration
 
 ROOT = Path(__file__).parent.parent
 MODE_FILE = "src/templates_and_definitions.py"
+ANKIWEB_CODE = "271833721"
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +54,6 @@ def small_root(tmp_path):
         "src/.DS_Store": "SECRET",
         "src/notes.txt": "SECRET",
         "src/ui/__pycache__/x.cpython-313.pyc": "SECRET",
-        "libs/bs4/__init__.py": "",
         "tests/test_x.py": "",
     }
     for name, text in files.items():
@@ -154,6 +152,11 @@ def test_problems_are_errors(builder, small_root, tmp_path, file, text, message)
         ("manifest.json", "[]", "not a JSON object"),
         ("manifest.json", '{"name": "x"}', "'package' is missing"),
         ("manifest.json", '{"package": "x", "mod": "1"}', "'mod' has the wrong type"),
+        (
+            "manifest.json",
+            '{"conflicts": [271833721]}',
+            "'conflicts' has something else",
+        ),
     ],
 )
 def test_a_bad_package(
@@ -278,24 +281,26 @@ def test_validating_nothing(capsys):
 # =============================================================================
 
 
-@pytest.mark.parametrize("kind", ["ankiweb", "standalone"])
-def test_anki_installs_and_loads_it(builder, mw, js_hook, tmp_path, monkeypatch, kind):
-    folder = tmp_path / "addons21"
-    folder.mkdir()
-    window = SimpleNamespace(
-        pm=SimpleNamespace(addonFolder=lambda: str(folder)),
-        form=SimpleNamespace(actionAdd_ons=QAction()),
-    )
-    addons = aqt.addons.AddonManager(window)
-    package = builder.build(kind, tmp_path)
+FOLDERS = {"ankiweb": ANKIWEB_CODE, "standalone": "sheets2anki"}
 
+
+def install(builder, addon_manager, folder: Path, kind: str, is_update: bool = False):
+    """Installs a package as Anki does it for the user, or updates it."""
     # AnkiWeb sends its own information with the file.
-    sent = {"package": "123456", "mod": 5} if kind == "ankiweb" else None
-    result = addons.install(str(package), manifest=sent)
+    sent = {"package": ANKIWEB_CODE, "mod": 5} if kind == "ankiweb" else None
+    package = builder.build(kind, folder)
+    return addon_manager.install(str(package), sent, force_enable=not is_update)
 
-    name = "123456" if kind == "ankiweb" else "sheets2anki"
+
+@pytest.mark.parametrize("kind", FOLDERS)
+def test_anki_installs_and_loads_it(
+    builder, mw, js_hook, addon_manager, tmp_path, kind
+):
+    result = install(builder, addon_manager, tmp_path, kind)
+
+    name = FOLDERS[kind]
     assert result == aqt.addons.InstallOk("Sheets2Anki", set(), compatible=True)
-    assert addons.addon_meta(name).human_version == builder.read_version()
+    assert addon_manager.addon_meta(name).human_version == builder.read_version()
     try:
         importlib.import_module(name)
 
@@ -303,7 +308,31 @@ def test_anki_installs_and_loads_it(builder, mw, js_hook, tmp_path, monkeypatch,
         names = [action.text() for action in menu.actions()]
         assert "Add New Remote Deck" in names
         assert "Import Test Deck" not in names
-        assert mw.addonManager.setConfigAction.call_args.args[0] == name
+        assert addon_manager.configAction(name) is not None
     finally:
         for loaded in [n for n in sys.modules if n.split(".")[0] == name]:
             del sys.modules[loaded]
+
+
+@pytest.mark.parametrize(
+    "kinds", [("ankiweb", "standalone"), ("standalone", "ankiweb")]
+)
+def test_anki_turns_the_other_copy_off(builder, addon_manager, tmp_path, kinds):
+    """Regression: both stayed on, so that their shortcuts did nothing."""
+    before, after = (FOLDERS[kind] for kind in kinds)
+
+    results = [install(builder, addon_manager, tmp_path, kind) for kind in kinds]
+
+    assert [result.conflicts for result in results] == [set(), {before}]
+    assert not addon_manager.isEnabled(before)
+    assert addon_manager.isEnabled(after)
+    # Updates change nothing about that.
+    for kind in kinds:
+        assert not install(builder, addon_manager, tmp_path, kind, True).conflicts
+    assert not addon_manager.isEnabled(before)
+    assert addon_manager.isEnabled(after)
+    # But if the user has turned both on again, the next update turns the other one off.
+    addon_manager.toggleEnabled(before, enable=True)
+    assert addon_manager.isEnabled(after)
+    result = install(builder, addon_manager, tmp_path, kinds[0], True)
+    assert result.conflicts == {after}

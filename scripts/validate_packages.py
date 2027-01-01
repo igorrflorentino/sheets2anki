@@ -58,6 +58,9 @@ def _check_manifest(data: bytes) -> list[str]:
         for field, kind in _MANIFEST_TYPES.items()
         if field in manifest and not isinstance(manifest[field], kind)
     ]
+    conflicts = manifest.get("conflicts")
+    if isinstance(conflicts, list) and {type(name) for name in conflicts} - {str}:
+        problems.append("manifest.json: 'conflicts' has something else than texts")
     return problems
 
 

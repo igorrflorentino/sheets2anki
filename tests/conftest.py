@@ -51,12 +51,14 @@ import aqt
 import aqt.addons
 import aqt.main
 import aqt.profiles
+import aqt.progress
 import aqt.taskman
 import pytest
 from anki.collection import Collection
 from anki.httpclient import HttpClient
 from aqt import gui_hooks
 from aqt.qt import QAbstractButton
+from aqt.qt import QAction
 from aqt.qt import QApplication
 from aqt.qt import QDeadlineTimer
 from aqt.qt import QDialog
@@ -101,6 +103,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.app = _APP
         self.taskman = aqt.taskman.TaskManager(self)
+        self.progress = aqt.progress.ProgressManager(self)
         self.start(None)
 
     def weakref(self):
@@ -400,11 +403,27 @@ def mw():
 
 @pytest.fixture
 def js_hook():
-    """The hook for messages from the cards. Forgets what a test connected to it."""
-    hook = gui_hooks.webview_did_receive_js_message
-    before = list(hook._hooks)
-    yield hook
-    hook._hooks[:] = before
+    """The hook for messages from the cards. Forgets what a test connected to Anki."""
+    hooks = gui_hooks.webview_did_receive_js_message, gui_hooks.profile_did_open
+    before = [list(hook._hooks) for hook in hooks]
+    yield hooks[0]
+    for hook, functions in zip(hooks, before, strict=True):
+        hook._hooks[:] = functions
+
+
+@pytest.fixture
+def addon_manager(mw, tmp_path, monkeypatch):
+    """Anki's own list of add-ons, with an empty folder."""
+    folder = tmp_path / "addons21"
+    folder.mkdir()
+    monkeypatch.setattr(sys, "path", [*sys.path])  # Anki adds the folder to it.
+    monkeypatch.setattr(aqt.addons, "send_to_trash", shutil.rmtree)
+    window = types.SimpleNamespace(
+        pm=types.SimpleNamespace(addonFolder=lambda: str(folder)),
+        form=types.SimpleNamespace(actionAdd_ons=QAction()),
+    )
+    mw.addonManager = aqt.addons.AddonManager(window)
+    return mw.addonManager
 
 
 @pytest.fixture

@@ -22,6 +22,9 @@ if they have the question of a row. If there are none, the note type gets its ma
 
 A restored backup may also bring back notes of another spreadsheet into the area (see
 ``backup_decks``). The same holds for them, and in other decks they are never touched.
+
+A row without a question gets its notes, too, but their cards are suspended until there is
+something to ask (see ``blank_cards``).
 """
 
 from collections import defaultdict
@@ -30,12 +33,14 @@ from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import replace
 from functools import cached_property
 from functools import partial
 from itertools import chain
 from typing import Any
 
 from . import anki_ops
+from . import blank_cards
 from . import naming
 from . import templates_and_definitions as cols
 from .cloze import clean_cloze_formatting
@@ -63,6 +68,7 @@ from .note_types import matching_card_types
 from .note_types import restored_notes
 from .remote_deck import FEW_NOTES
 from .remote_deck import RemoteDeck
+from .remote_deck import column_words
 from .remote_deck import comparable
 from .remote_deck import has_reverse
 from .remote_deck import is_almost_none
@@ -183,6 +189,11 @@ class WantedNote:
         is_reverse = self.kind == naming.REVERSE
         return Entry(self.student, row_id(self.row), self.content, is_reverse)
 
+    @property
+    def is_blank(self) -> bool:
+        """Checks whether its card has nothing to ask yet (see ``blank_cards``)."""
+        return blank_cards.is_blank(self.kind, self._text_of)
+
     def is_like(self, parts: KeyParts) -> bool:
         """
         Checks whether a note with this ID was made for the same student, and for the same
@@ -284,6 +295,9 @@ class NoteSync:
         self._by_question: set[int] = set()
         # Warnings about notes that do not matter if the user refuses the synchronization
         self._remarks: list[str] = []
+        # Notes with cards that are suspended because they had nothing to ask
+        self._suspended = blank_cards.marked_notes(col)
+        self._missed: list[str] = []  # see ``_report_missed``
         # The question about another tab has announced one about the old notes.
         self._must_ask = False
         self._subdeck_ids: dict[str, int] = {}
@@ -324,14 +338,19 @@ class NoteSync:
         self._report_left_behind(wanted, existing)
         self.note_types.save()
         self.synced_students = {note.student for note in wanted.values()}
-        for done, note in enumerate(wanted.values(), 1):
-            self._apply(note, next(iter(existing.get(note.key, ())), None))
-            self.progress(done, len(wanted))
-        self._report_copies({k: v for k, v in wanted.items() if k not in existing})
-        if outdated and self.remote.valid_note_lines == 0:
-            self._report_empty_sheet(len(outdated))
-        else:
-            self._remove(wanted, doomed, moved, len(outdated) + in_use)
+        try:
+            for done, note in enumerate(wanted.values(), 1):
+                self._apply(note, next(iter(existing.get(note.key, ())), None))
+                self.progress(done, len(wanted))
+            self._report_copies({k: v for k, v in wanted.items() if k not in existing})
+            if outdated and self.remote.valid_note_lines == 0:
+                self._report_empty_sheet(len(outdated))
+            else:
+                self._remove(wanted, doomed, moved, len(outdated) + in_use)
+            self._refresh_cards_without_rows(outdated)
+        finally:
+            # Also if the user cancels: the next synchronization finds nothing new there.
+            self._report_missed()
         self.note_types.mark()
         update_deck_info(self._deck_key, note_types_checked=True)
         return self.stats
@@ -349,8 +368,11 @@ class NoteSync:
                 f"counts."
             )
         headers = self.remote.headers
+        # Columns whose names only differ in signs count as the same one.
         repeated = [
-            name for name in cols.ALL_AVAILABLE_COLUMNS if headers.count(name) > 1
+            column_words(name)
+            for name in cols.ALL_AVAILABLE_COLUMNS
+            if headers.count(name) > 1
         ]
         if repeated:
             self.stats.warnings.append(
@@ -1347,8 +1369,7 @@ class NoteSync:
                 return
             changes = self._update(wanted, note)
         except Exception as e:
-            add_debug_message(f"Error processing {wanted.key}: {e!r}", "NOTE_SYNC")
-            self.stats.add_error(f"Error processing {wanted.key}: {e}")
+            self._report_error(wanted.key, e)
             return
         if changes:
             self.stats.updated += 1
@@ -1356,12 +1377,17 @@ class NoteSync:
         else:
             self.stats.unchanged += 1
 
+    def _report_error(self, key: str, error: Exception) -> None:
+        add_debug_message(f"Error processing {key}: {error!r}", "NOTE_SYNC")
+        self.stats.add_error(f"Error processing {key}: {error}")
+
     def _create(self, wanted: WantedNote) -> None:
         note = self.col.new_note(self.note_types.get(wanted.student, wanted.kind))
         for name, value in wanted.field_values().items():
             note[name] = value
         note.tags = list(wanted.row.get("tags", []))
         self.col.add_note(note, self._target_deck(wanted))
+        self._refresh_cards(wanted.key, note, wanted.kind)
 
     def _update(self, wanted: WantedNote, note: Any) -> list[str]:
         """Brings a note up to date and returns a description of each change."""
@@ -1371,6 +1397,8 @@ class NoteSync:
                 "then sync again."
             )
         changes = []
+        wanted = self._without_losing_cards(wanted, note)
+        was_blank = _is_blank(note, wanted.kind)
         note_type = self.note_types.get(wanted.student, wanted.kind, note.mid)
         if note.mid != note_type["id"]:
             changes.append(
@@ -1379,22 +1407,102 @@ class NoteSync:
             note = self._change_note_type(note, note_type, wanted)
         elif len(note.fields) != len(note_type["flds"]):
             note.load()  # Another note got this type, and brought a field with it.
+        if was_blank:
+            self._go_on_with_other_clozes(note, wanted)
 
         # Its row is back, so it is like any other note again. That alone is no change.
         was_kept = note.has_tag(cols.KEPT_TAG)
         note.remove_tag(cols.KEPT_TAG)
-        content = _update_fields(note, wanted.field_values())
+        values = wanted.field_values()
+        opinion = {cols.sanity_check: values.pop(cols.sanity_check)}
+        content = _update_fields(note, values)
         content += _update_tags(note, wanted.row.get("tags", []))
-        if content or was_kept:
+        new_opinion = _update_fields(note, opinion)
+        if content or new_opinion or was_kept:
             self.col.update_note(note)
         changes += content
         if changes:
-            # The cards of an unchanged row stay where the user arranged them.
+            # The cards of an unchanged row stay where the user arranged them. What they think
+            # of the row now is no reason to move its cards.
             changes += self._move_cards(note, self._target_deck(wanted))
+        changes += new_opinion
         if replaced := self._instead_of.get(note.id):
             self.col.remove_notes([replaced])
             changes.append("Takes the place of a new note that you have not studied")
-        return changes
+        return changes + self._refresh_cards(wanted.key, note, wanted.kind, was_blank)
+
+    def _without_losing_cards(self, wanted: WantedNote, note: Any) -> WantedNote:
+        """
+        Lets a cloze note without a question stay one. With another note type, it would only
+        keep one of its cards, and the question that is missing may have clozes again.
+        """
+        as_cloze = replace(wanted, kind=naming.CLOZE)
+        # Also if the add-on does not know the note type, such as one that 3.0.3 forgot
+        has_clozes = note.note_type()["type"] == 1 and wanted.kind != naming.REVERSE
+        if has_clozes and as_cloze.is_blank and not _only_answer_has_clozes(note):
+            return as_cloze
+        return wanted
+
+    def _go_on_with_other_clozes(self, note: Any, wanted: WantedNote) -> None:
+        """
+        Lets the card with most reviews go on with the first cloze of the new question, if none
+        of the cards has a number that is in it. Otherwise, all of them would stay suspended,
+        with all reviews.
+
+        A card that the user has suspended only goes on if there is no other one, because the
+        question would never come up. Not even then if version 3.0.3 made it because of a cloze
+        in the answer: that was a blank card, so the question gets a new one.
+        """
+        numbers = self._cloze_numbers(wanted.row.get(cols.question, ""))
+        cards = note.cards()
+        if not numbers or any(card.ord + 1 in numbers for card in cards):
+            return
+        others = [card for card in cards if not blank_cards.is_suspended_by_user(card)]
+        if others or not _only_answer_has_clozes(note):
+            self._go_on_with_best_card(others or cards, numbers[0] - 1)
+
+    def _refresh_cards(
+        self, key: str, note: Any, kind: str, was_blank: bool = True
+    ) -> list[str]:
+        """
+        Suspends the cards of a note as long as they have nothing to ask, and brings them back
+        after that (see ``blank_cards``). Returns a description of what changed.
+        """
+        if _is_blank(note, kind):
+            self.stats.blank_notes += 1
+            suspended = blank_cards.suspend(self.col, note, kind)
+            if suspended and (not was_blank or any(card.reps for card in suspended)):
+                self._missed.append(key)
+            return ["Cards suspended until there is a question"] if suspended else []
+        if note.id in self._suspended and blank_cards.resume(self.col, note):
+            return ["Cards are not suspended any more"]
+        return []
+
+    def _refresh_cards_without_rows(self, notes: Iterable[KeyedNote]) -> None:
+        """
+        Does the same for notes that no row asks for, unless they were deleted. Earlier
+        versions have also made blank ones, and the user may not want these rows to be
+        synchronized any more.
+        """
+        for key, note in notes:
+            _, kind = self.note_types.owner_of(note.mid)
+            if kind and note.card_ids():
+                try:
+                    self._refresh_cards(key, note, kind)
+                except Exception as e:
+                    self._report_error(key, e)
+
+    def _report_missed(self) -> None:
+        """
+        Names the notes that the user may miss in the reviews now: their question is gone, or
+        they have studied the blank cards of an earlier version.
+        """
+        if self._missed:
+            self.stats.warnings.append(
+                f"{len(self._missed)} note(s) have nothing to ask, because they have no "
+                f"question: {_listed(self._missed)}. Their cards are suspended until there "
+                f"is one, and keep their review history."
+            )
 
     def _change_note_type(self, note: Any, new_type: Any, wanted: WantedNote) -> Any:
         """
@@ -1407,7 +1515,7 @@ class NoteSync:
         was_cloze = note.note_type()["type"] == 1
         is_cloze = wanted.kind == naming.CLOZE
         if was_cloze and not is_cloze:
-            self._go_on_with_best_card(note, 0)
+            self._go_on_with_best_card(note.cards(), 0)
 
         new_type = add_fields_of(self.col, note, new_type)
         info = self.col.models.change_notetype_info(
@@ -1429,12 +1537,11 @@ class NoteSync:
         note = self.col.get_note(note.id)
         if is_cloze and not was_cloze:
             numbers = self._cloze_numbers(wanted.row[cols.question])
-            self._go_on_with_best_card(note, numbers[0] - 1)
+            self._go_on_with_best_card(note.cards(), numbers[0] - 1)
         return note
 
-    def _go_on_with_best_card(self, note: Any, ordinal: int) -> None:
+    def _go_on_with_best_card(self, cards: list[Any], ordinal: int) -> None:
         """Gives this ordinal to the card with most reviews, in exchange for its own."""
-        cards = note.cards()
         best = max(cards, key=lambda card: (card.reps, card.ivl), default=None)
         if best is None or best.ord == ordinal:
             return
@@ -1725,6 +1832,19 @@ def _homes_of(note: Any) -> set[int]:
     return {anki_ops.home_deck_id(card) for card in note.cards()}
 
 
+def _is_blank(note: Any, kind: str) -> bool:
+    return blank_cards.is_blank(kind, partial(anki_ops.text_of, note))
+
+
+def _only_answer_has_clozes(note: Any) -> bool:
+    """
+    Checks whether version 3.0.3 made a cloze note of a row that only has clozes in its answer.
+    Its cards may ask about the concept, for example, so it need not wait for a question.
+    """
+    answer = anki_ops.text_of(note, cols.answer)
+    return has_cloze_deletion(answer) and not has_cloze_deletion(_question_of(note))
+
+
 def _reviews_of(note: Any) -> int:
     return sum(card.reps for card in note.cards())
 
@@ -1732,14 +1852,19 @@ def _reviews_of(note: Any) -> int:
 def _is_unused(note: Any) -> bool:
     """
     Checks whether the user has neither studied a note, nor added anything of their own to
-    it, such as a flag, a tag or a text in a field that the add-on does not know.
+    it, such as a flag, a tag or a text in a field that the add-on does not know. The add-on
+    may have suspended its cards, because they are blank.
     """
     own_fields = (name for name in note.keys() if name not in cols.NOTE_FIELDS)
     return (
         not any(anki_ops.text_of(note, name) for name in own_fields)
         and all(map(is_managed_tag, note.tags))
         and not any(
-            card.reps or card.queue or card.flags or card.odid for card in note.cards()
+            card.reps
+            or card.flags
+            or card.odid
+            or (card.queue and not blank_cards.is_suspended(card))
+            for card in note.cards()
         )
     )
 
@@ -1752,6 +1877,9 @@ def _fitness(note: Any, wanted: WantedNote) -> tuple[bool, int, int]:
     one row into the note of the other would lose a question, with its reviews.
     """
     values = wanted.field_values()
+    # Versions up to 3.1.0 ignored this column of the template. So its text may only be in the
+    # note that was synchronized since then, which the user may study less than the others.
+    del values[cols.sanity_check]
     fitting = sum(
         anki_ops.text_of(note, name) == _normalized(value)
         for name, value in values.items()

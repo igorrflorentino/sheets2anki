@@ -87,6 +87,31 @@ class TestParsing:
         with pytest.raises(RemoteDeckError, match=r"\['ID', 'ANSWER'\]"):
             parse_tsv_data("QUESTION\tid\nq\t1")
 
+    @pytest.mark.parametrize(
+        "name", ["✅ SANITY CHECK ✅", "SANITY CHECK", "[✅/❌]  SANITY  CHECK:"]
+    )
+    def test_signs_around_the_sanity_check(self, name):
+        """The template has others than the field in Anki, so its texts got lost."""
+        parsed = parse_tsv_data(f"{HEAD}\t {name} \n1\tq\ta\tOK")
+
+        assert build_remote_deck_from_tsv(parsed, "url").notes == [
+            {"ID": "1", "QUESTION": "q", "ANSWER": "a", cols.sanity_check: "OK"}
+        ]
+
+    @pytest.mark.parametrize(
+        "name", ["Sanity check", "SANITY CHECK 2", "SANITY", "✅ TOPIC ✅", "✅"]
+    )
+    def test_other_names_with_signs(self, name):
+        assert parse_tsv_data(f"{HEAD}\t{name}")["headers"][-1] == name
+
+    def test_two_columns_for_the_sanity_check(self):
+        """The one with the name of the field counts, wherever it is."""
+        names = [cols.sanity_check, "✅ SANITY CHECK ✅"]
+
+        for headers in (names, names[::-1]):
+            parsed = parse_tsv_data("\t".join([HEAD, *headers]))
+            assert parsed["headers"][3:] == headers
+
 
 class TestRows:
     @pytest.mark.parametrize("value", ["TRUE", " true ", "1", "Sim", "VERDADEIRO"])

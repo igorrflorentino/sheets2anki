@@ -10,7 +10,6 @@ root. There is no server and no `main()`; all code runs inside Anki's Python/Qt6
 
 - `__init__.py` — entry point for Anki. It only starts `src/menu.py`.
 - `src/` — all add-on logic (sync, data processing, dialogs, config, AI, …).
-- `libs/` — **vendored** third-party code, which nothing uses any more. Never edit or lint it.
 - `tests/` — the pytest suite, which runs with the real Anki libraries.
 - `scripts/` — build/packaging tooling for `.ankiaddon` files, and the check of file lengths.
 - `docs/` — changelog and the long-form developer guide.

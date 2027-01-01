@@ -1070,6 +1070,20 @@ class TestKeptNotesInsteadOfNewOnes:
         assert col.note_count() == 22
         assert counts(deck.sync(*self.ROWS)) == {"unchanged": 12}
 
+    def test_one_without_a_question(self, monkeypatch, keep, switch_to):
+        """It is not the user who has suspended the new one."""
+        rows = (*self.ROWS[:-1], ["12", "", "", "true", "Ana"])
+        monkeypatch.setattr(type(self), "ROWS", rows)
+        old = keep()
+        deck = switch_to("7", *rows)
+        new = deck.notes()["Ana_12"]
+        assert new.id != old["Ana_12"].id
+
+        assert counts(deck.sync(*rows)) == {"updated": 12}
+
+        assert self.ids(deck.notes()) == self.ids(old)
+        assert [note.cards()[0].reps for note in deck.notes().values()] == [9] * 12
+
     @pytest.mark.parametrize(
         "use",
         ["study", "forget", "suspend", "flag", "filter", "move", "tag", "field"],

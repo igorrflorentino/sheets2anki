@@ -1112,6 +1112,28 @@ class TestCancelling:
         assert syncDecks().total_stats.created == 26
         assert len(decks[1].notes()) == 50
 
+    def test_while_questions_disappear(self, decks, publish, monkeypatch):
+        """Only this summary can name them: the next sync finds nothing new there."""
+        rows = [(str(n), f"q{n}", f"a{n}") for n in range(50)]
+        publish("SHEET2", *rows)
+        assert syncDecks().total_stats.created == 52
+        publish("SHEET2", ("0", "", "a0"), *rows[1:49], ("49", "", "a49"))
+        original = SyncProgressDialog.set_value
+
+        def cancel_halfway(dialog, value):
+            original(dialog, value)
+            if value == 150:
+                dialog.reject()
+
+        monkeypatch.setattr(SyncProgressDialog, "set_value", cancel_halfway)
+
+        report = syncDecks()
+
+        assert report.was_cancelled
+        [warning] = report.deck_results[1].stats.warnings
+        assert "1 note(s) have nothing to ask" in warning
+        assert "no question: [MISSING_STUDENT]_0. Their cards are suspended" in warning
+
     def test_before_the_first_deck(self, decks, monkeypatch):
         monkeypatch.setattr(
             sync,

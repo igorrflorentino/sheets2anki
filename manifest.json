@@ -1,11 +1,11 @@
 {
     "package": "sheets2anki",
     "name": "Sheets2Anki",
-    "version": "3.1.0",
+    "version": "3.1.1",
     "author": "Igor Florentino",
     "description": "Synchronize Anki decks with Google Sheets in TSV format. Ideal for exam preparation.",
     "homepage": "https://github.com/igorrflorentino/sheets2anki",
     "min_point_version": 250700,
     "max_point_version": 260000,
-    "conflicts": []
+    "conflicts": ["271833721"]
 }

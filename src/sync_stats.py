@@ -16,6 +16,8 @@ class SyncStats:
     errors: int = 0
     unchanged: int = 0
     skipped: int = 0
+    # Notes whose cards are suspended, because they have nothing to ask yet
+    blank_notes: int = 0
     # Decks that were not changed, because the user said no to ``ConfirmReplacement``
     refused: int = 0
 
