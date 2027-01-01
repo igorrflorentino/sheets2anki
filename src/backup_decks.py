@@ -47,6 +47,7 @@ from .config_manager import spreadsheet_of
 from .config_manager import tab_in_use
 from .config_manager import tab_of
 from .config_manager import unclear_notes
+from .config_manager import was_never_synchronized
 from .decks import deck_owners
 from .decks import existing_local_decks
 from .decks import local_deck
@@ -1593,7 +1594,12 @@ def _tabs_to_keep(
             unclear[owners[card.deck_id]].append(card)
     # If a tab in the backup has no notes now, nothing would be lost, and those in the
     # backup may be its own after all. The next synchronization will tell.
-    certain = plan.in_use - {card.origin.tab for card in imported}
+    having_own = {card.origin.tab for card in imported}
+    # One that was never synchronized had none then. If a note seems to be its own, both
+    # spreadsheets have that row, such as an example.
+    then = decks_by_tab(plan.stored)
+    having_own -= {tab for tab in then if was_never_synchronized(then[tab])}
+    certain = plan.in_use - having_own
     return {
         tab
         for tab, cards in unclear.items()

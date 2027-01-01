@@ -78,31 +78,40 @@ def sheet(col, connect, students, study, tmp_path):
     return connected
 
 
-@pytest.fixture(params=["created", "overwritten"])
-def history(request, col, connect, study, sheet, tmp_path):
+@pytest.fixture
+def make_history(col, connect, study, sheet, tmp_path):
     """
     The second one replaced the notes of the first one: they were deleted, and others
     created, or they got another content. Each of its cards was reviewed twice.
     """
-    [note_type_id] = sheet.info["note_types"]
-    notes = list(sheet.notes().values())
-    sheet.forget()
-    old_backup(col, tmp_path / "before.zip")
-    second = connect("SHEET2")
-    old_backup(col, tmp_path / "after.zip")
 
-    if request.param == "created":
-        col.remove_notes([note.id for note in notes])
-    for note, row in zip(notes, SECOND, strict=True):
-        note["ID"], note["QUESTION"], note["ANSWER"] = f"Ana_{row[0]}", *row[1:3]
-        if request.param == "overwritten":
-            col.update_note(note)
-    register(second, note_type_id)
-    assert second.sync(*SECOND).deleted == 0
-    for note in second.notes().values():
-        study(note, reviews=2)
-    assert notes_in(col) == studied(SECOND, 2)
-    return History(second, tmp_path / "before.zip", tmp_path / "after.zip")
+    def make(notes_were: str, rows=SECOND) -> History:
+        [note_type_id] = sheet.info["note_types"]
+        notes = list(sheet.notes().values())
+        sheet.forget()
+        old_backup(col, tmp_path / "before.zip")
+        second = connect("SHEET2")
+        old_backup(col, tmp_path / "after.zip")
+
+        if notes_were == "created":
+            col.remove_notes([note.id for note in notes])
+        for note, row in zip(notes, rows, strict=True):
+            note["ID"], note["QUESTION"], note["ANSWER"] = f"Ana_{row[0]}", *row[1:3]
+            if notes_were == "overwritten":
+                col.update_note(note)
+        register(second, note_type_id)
+        assert second.sync(*rows).deleted == 0
+        for note in second.notes().values():
+            study(note, reviews=2)
+        assert notes_in(col) == studied(rows, 2)
+        return History(second, tmp_path / "before.zip", tmp_path / "after.zip")
+
+    return make
+
+
+@pytest.fixture(params=["created", "overwritten"])
+def history(request, make_history):
+    return make_history(request.param)
 
 
 @pytest.fixture
@@ -231,6 +240,26 @@ class TestForgottenSpreadsheet:
 
         assert history.second.sync(*SECOND).deleted == 0
         assert {*present} <= {*notes_in(col, "Sheets2Anki")}
+
+
+@pytest.mark.parametrize("backup", ["before", "after"])
+@pytest.mark.parametrize("notes_were", ["created", "overwritten"])
+def test_both_begin_with_the_same_row(col, make_history, notes_were, backup):
+    """Such as an example. If the notes were overwritten, both even have the same one."""
+    example, others = FIRST[:1], SECOND[1:]
+    rows = example + others
+    history = make_history(notes_were, rows)
+
+    # Regression: then the second one seemed to have notes in the backup. So all of them
+    # replaced its present ones, and not only the example.
+    assert bs.restore_backup(getattr(history, backup)).deleted_cards == 0
+
+    expected = studied(FIRST, 1) + studied(others, 2)
+    if notes_were == "created":
+        expected += studied(example, 2)
+    for _ in range(2):
+        assert notes_in(col, "Sheets2Anki") == sorted(expected)
+        assert history.second.sync(*rows).unchanged == 5
 
 
 def test_a_later_backup_has_others_with_the_same_guids(col, history, study, tmp_path):

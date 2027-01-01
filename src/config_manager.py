@@ -213,10 +213,7 @@ def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
             if note_type_id.isdecimal() and _is_id(int(note_type_id))
         }
         is_old = "other_deck_ids" not in deck_info
-        # Version 3.0.3 sometimes lost ``last_sync``, but only a synchronization gave a deck
-        # its note types.
-        is_new = deck_info.get("last_sync", 0) is None and not deck_info["note_types"]
-        if is_old and is_new:
+        if is_old and was_never_synchronized(deck_info):
             # That version connected it to the deck with its title. That deck may have the
             # notes of another spreadsheet, so the next synchronization looks for the right
             # one.
@@ -241,6 +238,14 @@ def _deck_entries(stored: Any) -> dict[str, dict[str, Any]]:
         for name in ("remote_deck_name", "local_deck_name", "remote_deck_url"):
             deck_info[name] = str(deck_info.get(name) or "")
     return entries
+
+
+def was_never_synchronized(deck_info: dict[str, Any]) -> bool:
+    """
+    Checks whether a spreadsheet was only connected. Version 3.0.3 sometimes lost
+    ``last_sync``, but only a synchronization gave a deck its note types.
+    """
+    return deck_info.get("last_sync", 0) is None and not deck_info["note_types"]
 
 
 def _complete_decks(stored: Any) -> dict[str, dict[str, Any]]:
