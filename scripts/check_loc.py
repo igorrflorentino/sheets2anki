@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 _SUFFIXES = (".py", ".js", ".css", ".html")
 # Folders with third-party or generated files. Hidden folders are left out, too.
-_OTHER_FOLDERS = {"libs", "build", "dist", "htmlcov", "venv"}  # in the root folder
+_OTHER_FOLDERS = {"build", "dist", "htmlcov", "venv"}  # in the root folder
 _OTHER_FOLDERS_ANYWHERE = {"node_modules"}
 
 

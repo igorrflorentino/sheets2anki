@@ -33,7 +33,6 @@ def project(tmp_path):
         "__init__.py": "",
         "src/ui/dialog.py": "1\n2\n3\n",
         "README.md": "1\n2\n3\n4\n",
-        "libs/bs4/builder.py": "1\n2\n3\n4\n",
         ".venv/lib/site.py": "1\n2\n3\n4\n",
         "htmlcov/index.html": "1\n2\n3\n4\n",
         "tools/node_modules/x/index.js": "1\n2\n3\n4\n",

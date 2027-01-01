@@ -68,9 +68,8 @@ Four layers, from the outside in:
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-**The add-on needs no other packages** than what Anki brings. `libs/` contains the libraries
-that earlier versions added to `sys.path`. Nothing uses them any more, and they are not in
-the packages.
+**The add-on needs no other packages** than what Anki brings, and does not change `sys.path`.
+All add-ons share it, so a copy of a library there would also be the one that the others get.
 
 **`src/compat.py` is the Qt/Anki gateway.** All Qt and Anki UI imports must go through
 `compat.py` (which re-exports widgets and defines Qt6 enum constants), never directly
@@ -101,10 +100,8 @@ sheets2anki/
 ├── pyproject.toml              # Dependencies, and the limits of all quality checks
 ├── src/                        # All add-on logic (see module map below)
 │   └── ui/                     # Windows and dialogs
-├── libs/                       # Vendored libraries, no longer used — never edit or lint
 ├── tests/                      # pytest suite, which runs with the real Anki libraries
 ├── scripts/                    # Packaging, and the check of file lengths
-├── tools/js-harnesses/         # Old card pages, replaced by tests/test_card_javascript.py
 ├── docs/                       # This guide, the changelog, and the AnkiWeb listing
 └── .github/workflows/          # Checks for pull requests and releases, and once a month
 ```
@@ -842,7 +839,6 @@ renamed to `debug_sheets2anki.log.old`, and a new one starts.
   menu shows what a module raises.
 - **Text from outside is not HTML.** Names, questions and error messages are escaped before
   they are shown.
-- **Vendored `libs/`** is never edited, linted, or reformatted.
 - **Formatting, lint and types:** `black` (line length 88), `ruff` and `mypy` are
   **blocking** CI gates. The ruff config intentionally tolerates camelCase Anki-API names
   (`syncDecks`, `getRemoteDeck`) — see `[tool.ruff.lint]` in `pyproject.toml`. Run them (or

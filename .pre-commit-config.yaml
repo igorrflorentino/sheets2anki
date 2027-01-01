@@ -2,9 +2,9 @@
 #   Install:  uv sync --extra dev, then: uv run pre-commit install
 #   Refresh:  uv run pre-commit autoupdate (then use the same versions in pyproject.toml)
 #
-# Vendored third-party code and the old copies in tools/js-harnesses are never linted or
-# reformatted. In the sample spreadsheet, a tab at the end of a line is an empty cell.
-exclude: '^(libs|tests/data|tools/js-harnesses|sample data)/'
+# The library in tests/data must stay as it was published. In the sample spreadsheet, a tab at
+# the end of a line is an empty cell.
+exclude: '^(tests/data|sample data)/'
 
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit

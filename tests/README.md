@@ -124,4 +124,3 @@ def test_a_removed_row_removes_its_note(connect):
   computer, and the CI has others than you.
 - Do not depend on the system. On Windows, paths, line endings and the texts of errors are
   others, and a file that is open cannot be deleted.
-- The vendored code in `libs/` is not tested.

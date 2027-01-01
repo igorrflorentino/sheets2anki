@@ -54,7 +54,6 @@ def small_root(tmp_path):
         "src/.DS_Store": "SECRET",
         "src/notes.txt": "SECRET",
         "src/ui/__pycache__/x.cpython-313.pyc": "SECRET",
-        "libs/bs4/__init__.py": "",
         "tests/test_x.py": "",
     }
     for name, text in files.items():

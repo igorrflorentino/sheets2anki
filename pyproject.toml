@@ -127,7 +127,6 @@ extend-exclude = '''
     | \.venv
     | build
     | dist
-    | libs
 )/
 '''
 
@@ -138,7 +137,6 @@ extend-exclude = '''
 target-version = "py313"
 line-length = 88
 extend-exclude = [
-    "libs/",
     "build/",
     ".venv/",
     "__pycache__/",
