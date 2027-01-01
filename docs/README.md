@@ -106,7 +106,7 @@ sheets2anki/
 ├── scripts/                    # Packaging, and the check of file lengths
 ├── tools/js-harnesses/         # Old card pages, replaced by tests/test_card_javascript.py
 ├── docs/                       # This guide, the changelog, and the AnkiWeb listing
-└── .github/workflows/ci.yml    # Checks for pull requests, merges and releases
+└── .github/workflows/          # Checks for pull requests and releases, and once a month
 ```
 
 ### Facade modules
@@ -782,6 +782,12 @@ request, every merge into `main`, and every release:
 
 All limits are in `pyproject.toml`. [`CONTRIBUTING.md`](../CONTRIBUTING.md#checks) lists the
 commands to run the checks yourself.
+
+The CI always uses the version of Anki in `uv.lock`. So
+[`newest-anki.yml`](../.github/workflows/newest-anki.yml) runs all tests with the newest one
+once a month, and opens an issue if they fail.
+[`tests/README.md`](../tests/README.md#with-the-newest-anki) explains how to do the same on
+your computer, and what to do if GitHub turns the monthly run off.
 
 ## Building & packaging
 

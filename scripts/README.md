@@ -65,8 +65,8 @@ The limit is `max-file-lines` in the section `[tool.sheets2anki]` of `pyproject.
 1. Enter the new version in `manifest.json` and `pyproject.toml`, and run `uv lock`.
 2. In `docs/CHANGELOG.md`, turn "Unreleased" into the new version.
 3. Merge this into `main`.
-4. Start the CI by hand (`Actions → CI → Run workflow`). Only then do the tests run on macOS,
-   too.
+4. Start "CI" and "Newest Anki" by hand (`Actions → … → Run workflow`). Only then do the
+   tests run on macOS and with the newest Anki, too.
 5. Publish a release on GitHub with the tag `vX.Y.Z`. The CI runs all checks again, compares
    the tag with the version, and attaches both packages to the release.
 6. Upload `sheets2anki.ankiaddon` from the release to AnkiWeb. The range of Anki versions is

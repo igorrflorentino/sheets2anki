@@ -1,0 +1,99 @@
+name: Newest Anki
+
+# Runs all tests with the newest Anki once a month, and opens an issue if they fail. The CI
+# always uses the version in uv.lock, so it does not notice when Anki changes something that
+# the add-on needs.
+#
+# This is not a part of ci.yml, because GitHub turns off workflows with a schedule if nothing
+# happens in the repository for 60 days. That must not happen to the checks of pull requests
+# and releases. To turn this one on again: Actions > Newest Anki > Enable workflow.
+on:
+  schedule:
+    - cron: "17 5 3 * *"
+  workflow_dispatch:
+  # A change of this file has to prove that it works.
+  pull_request:
+    paths: [.github/workflows/newest-anki.yml]
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.11.32"
+
+jobs:
+  tests:
+    name: Tests with the newest Anki
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      anki: ${{ steps.newest.outputs.anki }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+      - name: Install the system libraries of Qt
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2t64 libdbus-1-3 libegl1 libgl1 libnss3 libxcomposite1 \
+            libxdamage1 libxkbcommon0 libxkbfile1 libxrandr2 libxtst6
+      - name: Install the tools
+        run: |
+          python -m pip install "uv==$UV_VERSION"
+          uv sync --locked --extra dev
+      - name: Install the newest Anki, with the version of Qt that belongs to it
+        id: newest
+        shell: bash  # stops if a part of a pipe fails
+        # Without a version, uv would install an older one if the newest needs another Python.
+        run: |
+          version=$(curl --fail --silent --show-error https://pypi.org/pypi/aqt/json |
+            jq --raw-output .info.version)
+          echo "Anki $version" | tee "$GITHUB_STEP_SUMMARY"
+          echo "anki=Anki $version" >> "$GITHUB_OUTPUT"
+          uv pip install "aqt[qt]==$version"
+      - name: Run the tests
+        run: uv run --no-sync python tests/run_tests.py
+        timeout-minutes: 25  # A test that never ends counts as failed, too.
+
+  report:
+    name: Open an issue
+    needs: tests
+    if: >-
+      ${{ !cancelled() && needs.tests.result != 'success'
+      && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, or add a comment to the one that is still open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUES: repos/${{ github.repository }}/issues
+          OWNER: ${{ github.repository_owner }}
+          TITLE: The tests fail with the newest Anki
+          # Each paragraph becomes one line, and two empty lines become one.
+          TEXT: >-
+            The tests failed with ${{ needs.tests.outputs.anki || 'the newest Anki' }}:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+
+            If the log shows failed tests, Anki has changed something that the add-on needs. If
+            it says that Anki needs a newer Python, change `.python-version`. After any other
+            error, such as a failed download, start the workflow again:
+            **Actions → Newest Anki → Run workflow**.
+
+
+            "With the newest Anki" in `tests/README.md` explains how to run the tests with this
+            version on your computer.
+        run: |
+          open=$(gh api "$ISSUES?state=open&per_page=100" \
+            --jq "map(select(.title == \"$TITLE\"))[0].number // empty")
+          if [ "$open" ]; then
+            gh api "$ISSUES/$open/comments" -f body="$TEXT" --jq .html_url
+          else
+            gh api "$ISSUES" -f title="$TITLE" -f body="$TEXT" -f "assignees[]=$OWNER" \
+              --jq .html_url
+          fi

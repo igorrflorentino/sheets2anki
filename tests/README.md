@@ -35,6 +35,22 @@ On Linux, Qt needs a few system libraries. The job "Tests and coverage" in
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) lists them. The CI also runs the
 tests on Windows, and on macOS if you start it by hand.
 
+### With the newest Anki
+
+The tests use the version of Anki that `uv.lock` names, so that they give the same results
+everywhere. To run them with the newest one, and the version of Qt that belongs to it:
+
+```bash
+uv pip install --upgrade "aqt[qt]"           # or a certain version: "aqt[qt]==25.9.2"
+uv run --no-sync python tests/run_tests.py
+uv sync --extra dev                          # back to the version in uv.lock
+```
+
+[`newest-anki.yml`](../.github/workflows/newest-anki.yml) does that once a month, and opens an
+issue if the tests fail. GitHub turns it off if nothing happens in the repository for 60 days.
+Then turn it on again: `Actions → Newest Anki → Enable workflow`. With `Run workflow`, you can
+start it at any time.
+
 ## Coverage
 
 The tests have to cover at least **95 %** of `src/` and `scripts/`, including both ways out
